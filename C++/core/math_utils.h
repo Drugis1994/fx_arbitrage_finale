@@ -58,6 +58,7 @@ static inline double fee_multiplier(double fee_bps) {
  * Compute combined fee multiplier for multiple legs.
  * fee_multiplier_3x(f1, f2, f3) = fee_multiplier(f1) * fee_multiplier(f2) * fee_multiplier(f3)
  */
+[[maybe_unused]]
 static inline double fee_multiplier_3x(double fee_bps_1, double fee_bps_2, double fee_bps_3) {
     return fee_multiplier(fee_bps_1) * fee_multiplier(fee_bps_2) * fee_multiplier(fee_bps_3);
 }
@@ -194,6 +195,7 @@ static inline bool is_profitable_edge(double edge) {
  * Calculate triangle arbitrage final value.
  * final = start_qty * p1 * p2 * p3 * fee_multiplier
  */
+[[maybe_unused]]
 static inline double calc_triangle_final(double start_qty, double p1, double p2, double p3,
                                          double tri_fee_mult) {
     return start_qty * p1 * p2 * p3 * tri_fee_mult;
@@ -203,6 +205,7 @@ static inline double calc_triangle_final(double start_qty, double p1, double p2,
  * Calculate triangle edge directly from prices and fees.
  * Returns edge as a decimal (not bps).
  */
+[[maybe_unused]]
 static inline double calc_triangle_edge(double p1, double p2, double p3, double tri_fee_mult) {
     return (p1 * p2 * p3 * tri_fee_mult) - 1.0;
 }
