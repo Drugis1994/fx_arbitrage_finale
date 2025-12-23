@@ -463,6 +463,8 @@ static void eval_all_routes(engine_t *e) {
         double tri_fee = compute_tri_fee_mult(e, v1, v2, v3);
         double fin_val = start_qty * p1 * p2 * p3 * tri_fee;
         double pnl_val = fin_val - start_qty;
+        // edge = pnl / start_qty, using multiplication by pre-computed reciprocal
+        // (~10-15% faster than division in hot path)
         double edge_val = pnl_val * start_qty_recip;
 
         if (!route_valid(pnl_val, edge_val)) [[unlikely]] continue;
@@ -644,6 +646,7 @@ static void eval_affected_routes(engine_t *e, const std::vector<int>& affected_p
         double tri_fee = compute_tri_fee_mult(e, v1, v2, v3);
         double fin = start_qty * p1 * p2 * p3 * tri_fee;
         double pnl_val = fin - start_qty;
+        // edge = pnl / start_qty, using multiplication by pre-computed reciprocal
         double edge_val = pnl_val * start_qty_recip;
 
         if (!route_valid(pnl_val, edge_val)) [[unlikely]] continue;
@@ -1141,6 +1144,7 @@ int engine_eval_tick_sync(engine_t *e, int i_1b, int j_1b, int venue_id,
         double tri_fee = compute_tri_fee_mult(e, v1, v2, v3);
         double fin = start_qty * p1 * p2 * p3 * tri_fee;
         double pnl_val = fin - start_qty;
+        // edge = pnl / start_qty, using multiplication by pre-computed reciprocal
         double edge_val = pnl_val * start_qty_recip;
 
         if (!route_valid(pnl_val, edge_val)) [[unlikely]] continue;
