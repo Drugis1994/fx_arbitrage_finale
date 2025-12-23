@@ -17,6 +17,7 @@
 #include "binance_ws_api.h"
 #include "../optimizations/cpu_affinity.h"
 #include "../core/ticks.h"
+#include "../core/math_utils.h"
 
 #include <thread>
 #include <cstdio>
@@ -101,14 +102,11 @@ order_result_t order_execute(const order_request_t* req) {
     }
 
     // 2. LOT_SIZE rounding (if step_size provided)
-    double valid_qty = req->qty;
-    if (req->step_size > 0.0) {
-        valid_qty = floor(req->qty / req->step_size) * req->step_size;
-        if (!(valid_qty > 0.0)) {
-            result.rc = ORDER_ERR_QTY_ZERO;
-            result.error_msg = "Quantity rounds to zero";
-            return result;
-        }
+    double valid_qty = round_qty_down(req->qty, req->step_size);
+    if (req->step_size > 0.0 && !(valid_qty > 0.0)) {
+        result.rc = ORDER_ERR_QTY_ZERO;
+        result.error_msg = "Quantity rounds to zero";
+        return result;
     }
     result.valid_qty = valid_qty;
 

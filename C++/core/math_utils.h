@@ -206,3 +206,31 @@ static inline double calc_triangle_final(double start_qty, double p1, double p2,
 static inline double calc_triangle_edge(double p1, double p2, double p3, double tri_fee_mult) {
     return (p1 * p2 * p3 * tri_fee_mult) - 1.0;
 }
+
+// =============================================================================
+// ROUNDING HELPERS
+// =============================================================================
+
+/**
+ * Round quantity DOWN to lot step (exchange requirement).
+ * All exchanges require qty to be floor-rounded to step size.
+ *
+ * @param qty Raw quantity
+ * @param step Lot size step (must be > 0)
+ * @return Rounded quantity, or qty if step <= 0
+ */
+static inline double round_qty_down(double qty, double step) {
+    return (step > 0.0) ? std::floor(qty / step) * step : qty;
+}
+
+/**
+ * Round price to NEAREST tick (exchange requirement).
+ * Most exchanges accept nearest-tick rounding for prices.
+ *
+ * @param price Raw price
+ * @param tick Price tick size (must be > 0)
+ * @return Rounded price, or price if tick <= 0
+ */
+static inline double round_price_nearest(double price, double tick) {
+    return (tick > 0.0) ? std::round(price / tick) * tick : price;
+}

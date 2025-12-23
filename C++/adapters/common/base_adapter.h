@@ -9,6 +9,7 @@
 #include "../../core/runtime.h"
 #include "../../core/logger.h"
 #include "../../core/timer.h"
+#include "../../core/math_utils.h"
 #include "http_client.h"
 #include "ws_client_async.h"
 #include "fast_parser.h"
@@ -16,6 +17,7 @@
 #include "flat_orderbook.h"
 
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -38,6 +40,7 @@ template<typename Derived>
 struct AdapterTraits {
     // Must be specialized with:
     // static constexpr const char* name;
+    // static constexpr const char* venue_key;
     // static constexpr const char* default_rest_url;
     // static constexpr const char* default_ws_url;
 };
@@ -164,9 +167,21 @@ protected:
 public:
     virtual ~BaseAdapter() = default;
 
+    // Default symbol normalization (override only if venue needs custom mapping)
+    std::string symbol_to_venue(std::string_view canonical) const {
+        return sym_to_venue(canonical, Traits::venue_key);
+    }
+
+    std::string symbol_from_venue(std::string_view venue_sym) const {
+        return sym_from_venue(venue_sym, Traits::venue_key);
+    }
+
     // Access state (for trampolines)
     CommonState& get_state() { return state_; }
     const CommonState& get_state() const { return state_; }
+
+    // Default no-op extra state init (override if needed)
+    void init_extra_state(const venue_config_t* /*cfg*/) {}
 
     // =========================================================================
     // Rate Limiting (shared implementation)
@@ -272,12 +287,9 @@ public:
         }
 
         const auto &m = it->second;
-        double q = qty;
 
         // Round to lot step
-        if (m.lot_step > 0.0) {
-            q = std::floor(q / m.lot_step) * m.lot_step;
-        }
+        double q = round_qty_down(qty, m.lot_step);
         if (q <= 0.0) return false;
 
         // Check min/max qty
@@ -330,6 +342,42 @@ public:
             quote.j0 = -1;
             quote.indices_valid = 0;
         }
+    }
+
+    void fill_symbol_fields(std::string_view venue_sym, const SymbolEntry* entry,
+                            char* symbol_out, size_t symbol_out_len,
+                            char* canonical_out, size_t canonical_out_len) {
+        if (entry) {
+            std::memcpy(symbol_out, entry->venue_sym, entry->venue_sym_len + 1);
+            std::memcpy(canonical_out, entry->canonical, entry->canonical_len + 1);
+            return;
+        }
+
+        fast_parse::copy_to_buffer(venue_sym, symbol_out, symbol_out_len);
+        std::string canon = derived().symbol_from_venue(venue_sym);
+        fast_parse::copy_to_buffer(canon, canonical_out, canonical_out_len);
+    }
+
+    void init_quote(venue_quote_t& quote, std::string_view venue_sym, const SymbolEntry* entry) {
+        quote.venue_id = state_.venue_id;
+        quote.instrument_id = entry ? entry->instrument_id : -1;
+        fill_symbol_fields(venue_sym, entry, quote.symbol, sizeof(quote.symbol),
+                           quote.canonical, sizeof(quote.canonical));
+        fill_quote_indices(quote, entry);
+    }
+
+    void init_trade(venue_trade_t& trade, std::string_view venue_sym, const SymbolEntry* entry) {
+        trade.venue_id = state_.venue_id;
+        trade.instrument_id = entry ? entry->instrument_id : -1;
+        fill_symbol_fields(venue_sym, entry, trade.symbol, sizeof(trade.symbol),
+                           trade.canonical, sizeof(trade.canonical));
+    }
+
+    void init_depth(venue_depth_t& depth, std::string_view venue_sym, const SymbolEntry* entry) {
+        depth.venue_id = state_.venue_id;
+        depth.instrument_id = entry ? entry->instrument_id : -1;
+        fill_symbol_fields(venue_sym, entry, depth.symbol, sizeof(depth.symbol),
+                           depth.canonical, sizeof(depth.canonical));
     }
 
     bool feed_stale(uint64_t stale_timeout_ms) {
@@ -604,10 +652,8 @@ public:
     }
 
     // =========================================================================
-    // Required Hooks (derived must implement)
+    // Required Hooks (derived must implement unless default is provided)
     // =========================================================================
-    // std::string symbol_to_venue(const std::string &canonical);
-    // std::string symbol_from_venue(const std::string &venue_sym);
     // std::string build_ws_url(const std::vector<std::string> &symbols, int channels);
     // std::string build_subscribe_payload(const std::vector<std::string> &symbols, int channels);
     // int64_t fetch_server_time_ms();
@@ -626,6 +672,36 @@ public:
     // int place_fok(...);   // Fill-or-Kill - fill completely or reject
     // int cancel_order(...);
     // int get_open_orders(...);
+
+    // =========================================================================
+    // Default IOC/FOK implementations (can be overridden by derived)
+    // =========================================================================
+
+    // =========================================================================
+    // Default Balance Implementation (shared - calls derived get_balances_impl)
+    // =========================================================================
+
+    /**
+     * Default get_balance_impl - looks up a single currency from get_balances_impl.
+     * Most adapters use this exact pattern. Override only if special handling needed.
+     * Note: get_balances_impl() handles mutex internally, no double-locking here.
+     */
+    int get_balance_impl(const char* ccy, double* free, double* locked) {
+        venue_balance_t balances[100];
+        size_t n = 0;
+        if (derived().get_balances_impl(balances, 100, &n) != 0) return -1;
+        for (size_t i = 0; i < n; ++i) {
+            if (strcmp(balances[i].currency, ccy) == 0) {
+                if (free) *free = balances[i].free;
+                if (locked) *locked = balances[i].locked;
+                return 0;
+            }
+        }
+        // Currency not found in balances
+        if (free) *free = 0.0;
+        if (locked) *locked = 0.0;
+        return -1;
+    }
 
     // =========================================================================
     // Default IOC/FOK implementations (can be overridden by derived)
@@ -697,6 +773,27 @@ public:
     void free_async_order_impl(async_order_t* order) {
         delete order;
     }
+
+    // =========================================================================
+    // Default Dynamic Subscription (optional)
+    // =========================================================================
+    int subscribe_impl(const char** /*symbols*/, size_t /*n*/, int /*channels*/) { return -1; }
+    int unsubscribe_impl(const char** /*symbols*/, size_t /*n*/, int /*channels*/) { return -1; }
+    int subscribe_all_impl(const char* /*filter*/, int /*channels*/) { return -1; }
+
+    // =========================================================================
+    // Default WebSocket URL (optional)
+    // =========================================================================
+    std::string build_ws_url(const std::vector<std::string>& /*symbols*/, int /*channels*/) const {
+        if (!state_.ws_url.empty()) return state_.ws_url;
+        return Traits::default_ws_url;
+    }
+
+    // =========================================================================
+    // Default Exchange Metadata (optional)
+    // =========================================================================
+    void load_exchange_info(const std::vector<std::string>& /*symbols*/) {}
+    void load_trading_fees() {}
 };
 
 // =============================================================================
@@ -715,8 +812,8 @@ void init_adapter_state(AdapterClass *adapter, const venue_config_t *cfg) {
     s.api_passphrase = cfg->api_passphrase ? cfg->api_passphrase : "";
     s.ws_ping_sec = cfg->ws_ping_interval_sec > 0 ? cfg->ws_ping_interval_sec : 30;
     s.depth_levels = cfg->depth_levels > 0 ? cfg->depth_levels : 20;
-    s.rest_rate = cfg->rate_limit_per_sec > 0 ? cfg->rate_limit_per_sec : 20;
-    s.rest_burst = cfg->rate_limit_burst > 0 ? cfg->rate_limit_burst : 40;
+    s.rest_rate = cfg->rate_limit_per_sec > 0 ? cfg->rate_limit_per_sec : Traits::default_rate_limit;
+    s.rest_burst = cfg->rate_limit_burst > 0 ? cfg->rate_limit_burst : Traits::default_rate_burst;
     s.msg_count_start.store(timer::mono_ns());
 
     // HFT: Use shared io_context if provided
