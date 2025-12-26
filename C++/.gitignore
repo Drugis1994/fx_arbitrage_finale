@@ -14,6 +14,10 @@ cmake-build-*/
 .env*
 *.env
 configs/config.json
+*.pem
+configs/*.pem
+*_private*
+*_secret*
 
 # Backup files
 *.backup
