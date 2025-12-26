@@ -1,0 +1,17 @@
+.DS_Store
+.venv/
+__pycache__/
+*.pyc
+
+# C++ build outputs
+C++/build/
+C++/build_release/
+C++/build_ninja/
+C++/CMakeFiles/
+C++/Makefile
+C++/CMakeCache.txt
+
+# Generated data / experiments
+C++/data/replay*/
+C++/data/ticks.csv
+C++/experiments/

@@ -2,151 +2,55 @@
 // BaseAdapter - CRTP base class for exchange adapters
 // Eliminates ~60% duplicate code across adapters
 // Zero virtual overhead on hot path using CRTP pattern
+//
+// This file has been modularized. Components are in:
+// - adapter_utils.h    : Utility classes (hash, dedup, histogram, cpu affinity)
+// - adapter_traits.h   : AdapterTraits template
+// - adapter_state.h    : CommonState struct
+// - adapter_init.h     : init_adapter_state helper
 
-#include "../../core/venue_stream.h"
-#include "../../core/venue_types.h"
-#include "../../core/venue_symbol_normalizer.h"
-#include "../../core/runtime.h"
-#include "../../core/logger.h"
-#include "../../core/timer.h"
-#include "../../core/math_utils.h"
+#include "venue/venue_stream.h"
+#include "venue/venue_types.h"
+#include "venue/venue_symbol_normalizer.h"
+#include "runtime/runtime.h"
+#include "utils/logger.h"
+#include "utils/timer.h"
+#include "utils/math_utils.h"
 #include "http_client.h"
+#include "order_event_bus.h"
+#include "../order_event_bus/order_event_bus_core.h"
 #include "ws_client_async.h"
 #include "fast_parser.h"
 #include "symbol_cache.h"
 #include "flat_orderbook.h"
+#include "hft_orderbook.h"
+#include "async_order_pool.h"
+
+// Modular components
+#include "adapter_utils.h"
+#include "adapter_traits.h"
+#include "adapter_state.h"
 
 #include <string>
 #include <string_view>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
+#include <deque>
 #include <mutex>
 #include <atomic>
 #include <thread>
 #include <memory>
 #include <chrono>
 #include <cstring>
+#include <condition_variable>
+#include <utility>
 #include <cmath>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/post.hpp>
 
 namespace adapter {
-
-// =============================================================================
-// Adapter Traits - Specialized by each exchange
-// =============================================================================
-template<typename Derived>
-struct AdapterTraits {
-    // Must be specialized with:
-    // static constexpr const char* name;
-    // static constexpr const char* venue_key;
-    // static constexpr const char* default_rest_url;
-    // static constexpr const char* default_ws_url;
-};
-
-// =============================================================================
-// CommonState - Shared state for all adapters
-// =============================================================================
-struct CommonState {
-    // Config
-    int venue_id{0};
-    std::string rest_url;
-    std::string ws_url;
-    std::string api_key;
-    std::string api_secret;
-    std::string api_passphrase;  // Coinbase/KuCoin
-    int ws_ping_sec{30};
-    int depth_levels{20};
-    double taker_fee_bps{0.0};
-    double maker_fee_bps{0.0};
-
-    // Connection - HFT-grade async WebSocket
-    std::atomic<venue_conn_status_t> status{VENUE_DISCONNECTED};
-    boost::asio::io_context *ioc{nullptr};
-    bool owns_ioc{false};
-    using work_guard_t = boost::asio::executor_work_guard<boost::asio::io_context::executor_type>;
-    std::unique_ptr<work_guard_t> ioc_work;
-    std::shared_ptr<WsClientAsync> ws_client;
-    std::vector<std::thread> io_threads;
-    std::atomic<bool> running{false};
-
-    // Subscriptions
-    std::unordered_set<std::string> subscribed_symbols;
-    int subscribed_channels{0};
-    std::mutex sub_mtx;
-
-    // Order books (flat_map for cache-friendly access)
-    struct OrderBook {
-        uint64_t last_update_id{0};
-        bool ready{false};
-        flat_book::bids_t bids;
-        flat_book::asks_t asks;
-        OrderBook() { flat_book::reserve_levels(bids, asks, 50); }
-    };
-    std::unordered_map<std::string, OrderBook> books;
-    std::mutex books_mtx;
-
-    // Statistics
-    std::atomic<uint64_t> last_activity_ns{0};
-    std::atomic<uint64_t> msg_count{0};
-    std::atomic<uint64_t> msg_count_start{0};
-
-    // Callbacks
-    on_quote_cb cb_quote{nullptr};
-    void *cb_quote_user{nullptr};
-    on_trade_cb cb_trade{nullptr};
-    void *cb_trade_user{nullptr};
-    on_depth_cb cb_depth{nullptr};
-    void *cb_depth_user{nullptr};
-    on_balance_cb cb_balance{nullptr};
-    void *cb_balance_user{nullptr};
-    on_order_cb cb_order{nullptr};
-    void *cb_order_user{nullptr};
-    on_fill_cb cb_fill{nullptr};
-    void *cb_fill_user{nullptr};
-    on_error_cb cb_error{nullptr};
-    void *cb_error_user{nullptr};
-    on_status_cb cb_status{nullptr};
-    void *cb_status_user{nullptr};
-    on_message_cb cb_message{nullptr};
-    void *cb_message_user{nullptr};
-
-    // Rate limiting (token bucket)
-    double rest_tokens{0.0};
-    uint64_t rest_last_ms{0};
-    int rest_rate{20};
-    int rest_burst{40};
-    int rl_backoff_ms{0};
-    std::mutex rl_mtx;
-
-    // Time synchronization
-    std::atomic<int64_t> time_offset_ms{0};
-    std::atomic<uint64_t> last_time_sync_ms{0};
-
-    // Instrument metadata for validation
-    struct InstrumentMeta {
-        double min_qty{0.0};
-        double max_qty{0.0};
-        double lot_step{0.0};
-        double min_notional{0.0};
-        double price_tick{0.0};
-    };
-    std::unordered_map<std::string, InstrumentMeta> meta;
-    std::mutex meta_mtx;
-
-    // HFT: Pre-computed symbol cache
-    FastSymbolCache<64> sym_cache;
-
-    // Zero-string hot path: Runtime context for resolving pair indices
-    // Set this BEFORE calling connect() to enable pre-resolved indices
-    runtime_ctx *runtime_ctx_ptr{nullptr};
-
-    // Preload state: tracks whether blocking HTTP ops have been done
-    // (sync_time, load_exchange_info, load_trading_fees)
-    std::atomic<bool> metadata_preloaded{false};
-    std::vector<std::string> preload_symbols;  // Symbols for deferred use in connect
-};
 
 // =============================================================================
 // BaseAdapter - CRTP Base Class
@@ -157,15 +61,281 @@ protected:
     using Traits = AdapterTraits<Derived>;
     CommonState state_;
 
+    enum class RestAsyncType { Market, Ioc };
+
+    struct RestAsyncTask {
+        RestAsyncType type{RestAsyncType::Market};
+        std::string symbol;
+        std::string side;
+        double size{0.0};
+        double price{0.0};
+        async_order_t* order{nullptr};
+        on_async_order_cb callback{nullptr};
+        void* user{nullptr};
+    };
+
+    std::atomic<bool> rest_async_running_{false};
+    std::mutex rest_async_mtx_;
+    std::condition_variable rest_async_cv_;
+    std::deque<RestAsyncTask> rest_async_queue_;
+    std::thread rest_async_thread_;
+
+    // Object pool for async_order_t - eliminates heap allocation overhead
+    AsyncOrderPool<8> order_pool_;
+
     // CRTP helper
     Derived& derived() { return static_cast<Derived&>(*this); }
     const Derived& derived() const { return static_cast<const Derived&>(*this); }
 
+    static void publish_on_ioc(const order_bus::OrderEvent& ev, void* user) {
+        auto* ioc = static_cast<boost::asio::io_context*>(user);
+        if (!ioc) return;
+        boost::asio::post(*ioc, [ev]() {
+            order_bus::publish_unchecked(ev);
+        });
+    }
+
     // Optional hook for per-venue WebSocket tuning (no-op by default)
     void configure_ws_client(WsClientAsync&) {}
+    void on_disconnect() {}
+
+    void start_rest_async_worker() {
+        bool expected = false;
+        if (!rest_async_running_.compare_exchange_strong(expected, true, std::memory_order_relaxed)) {
+            return;
+        }
+        rest_async_thread_ = std::thread([this]() { rest_async_worker_loop(); });
+    }
+
+    void stop_rest_async_worker() {
+        if (!rest_async_running_.exchange(false, std::memory_order_relaxed)) {
+            return;
+        }
+        rest_async_cv_.notify_all();
+        if (rest_async_thread_.joinable()) {
+            rest_async_thread_.join();
+        }
+
+        std::deque<RestAsyncTask> pending;
+        {
+            std::lock_guard<std::mutex> lock(rest_async_mtx_);
+            pending.swap(rest_async_queue_);
+        }
+        for (auto& task : pending) {
+            if (!task.order) continue;
+            task.order->complete_time_ns = timer::mono_ns();
+            task.order->error_msg = "REST async worker stopped";
+            async_order_status_update(task.order, ASYNC_ORDER_REJECTED);
+            if (task.callback) {
+                task.callback(task.order, task.user);
+            }
+        }
+    }
+
+    void rest_async_worker_loop() {
+        for (;;) {
+            RestAsyncTask task;
+            {
+                std::unique_lock<std::mutex> lock(rest_async_mtx_);
+                rest_async_cv_.wait(lock, [this]() {
+                    return !rest_async_running_.load(std::memory_order_relaxed) ||
+                           !rest_async_queue_.empty();
+                });
+                if (!rest_async_running_.load(std::memory_order_relaxed) && rest_async_queue_.empty()) {
+                    break;
+                }
+                task = std::move(rest_async_queue_.front());
+                rest_async_queue_.pop_front();
+            }
+
+            if (!task.order) continue;
+
+            venue_fill_t fill{};
+            int rc = -1;
+            if (task.type == RestAsyncType::Market) {
+                rc = derived().place_market_impl(task.symbol.c_str(), task.side.c_str(),
+                                                 task.size, &fill);
+            } else {
+                rc = derived().place_ioc_impl(task.symbol.c_str(), task.side.c_str(),
+                                              task.size, task.price, &fill);
+            }
+
+            if (fill.venue_id == 0) {
+                fill.venue_id = state_.venue_id;
+            }
+
+            const bool have_fill = (fill.size > 0.0 && fill.price > 0.0);
+            const int64_t ts_local = timer::mono_ns();
+
+            OrderEvent ev{};
+            ev.venue_id = state_.venue_id;
+            ev.ts_ns_local = ts_local;
+            if (fill.order_id[0]) {
+                ev.venue_order_id = fill.order_id;
+            }
+
+            if (rc != 0) {
+                task.order->complete_time_ns = ts_local;
+                task.order->error_msg = "REST order failed";
+                async_order_status_update(task.order, ASYNC_ORDER_REJECTED);
+                ev.type = OrderEventType::REJECTED;
+                ev.error_code = -1;
+            } else if (have_fill) {
+                task.order->complete_time_ns = ts_local;
+                task.order->fill = fill;
+                async_order_status_update(task.order, ASYNC_ORDER_FILLED);
+                ev.type = OrderEventType::FILLED;
+                ev.filled_qty = fill.size;
+                ev.avg_price = fill.price;
+                ev.last_fill_qty = fill.size;
+                ev.last_fill_price = fill.price;
+            } else {
+                ev.type = OrderEventType::ACKED;
+            }
+
+            queue_order_event(ev);
+
+            if (task.callback && async_order_status_load(task.order) != ASYNC_ORDER_PENDING) {
+                task.callback(task.order, task.user);
+            }
+        }
+    }
+
+    void emit_order_event(OrderEventType type) {
+        OrderEvent ev{};
+        ev.venue_id = state_.venue_id;
+        ev.type = type;
+        ev.ts_ns_local = timer::mono_ns();
+        queue_order_event(ev);
+    }
+
+    void queue_order_event(const OrderEvent& ev) {
+        if (!state_.ioc || !state_.running.load(std::memory_order_relaxed)) {
+            return;
+        }
+        // Convert adapter::OrderEvent to order_bus::OrderEvent and publish to per-venue bus
+        // This eliminates the single-thread constraint of the old global bus
+        order_bus::OrderEvent new_ev{};
+        if (state_.order_bus_id < 0 || state_.order_bus_id >= order_bus::VENUE_COUNT) {
+            return;
+        }
+        new_ev.venue_id = state_.order_bus_id;
+        new_ev.ts_local = ev.ts_ns_local;
+
+        // Convert event type (adapter -> order_bus)
+        switch (ev.type) {
+            case OrderEventType::ACKED:      new_ev.type = order_bus::EventType::ACKED; break;
+            case OrderEventType::REJECTED:   new_ev.type = order_bus::EventType::REJECTED; break;
+            case OrderEventType::FILLED:     new_ev.type = order_bus::EventType::FILLED; break;
+            case OrderEventType::PARTIAL:    new_ev.type = order_bus::EventType::PARTIAL; break;
+            case OrderEventType::CANCELED:   new_ev.type = order_bus::EventType::CANCELED; break;
+            case OrderEventType::DISCONNECT: new_ev.type = order_bus::EventType::DISCONNECT; break;
+            case OrderEventType::RECONNECT:  new_ev.type = order_bus::EventType::RECONNECT; break;
+            case OrderEventType::SNAPSHOT:
+            case OrderEventType::RESYNC_BEGIN:
+            case OrderEventType::RESYNC_DONE:
+                // These event types don't exist in per-venue bus, skip silently
+                return;
+            default: return;
+        }
+
+        new_ev.error_code = static_cast<int16_t>(ev.error_code);
+        new_ev.side = ev.side;
+        new_ev.filled_qty = ev.filled_qty;
+        new_ev.remaining_qty = ev.remaining_qty;
+        new_ev.avg_price = ev.avg_price;
+        new_ev.last_fill_qty = ev.last_fill_qty;
+        new_ev.last_fill_price = ev.last_fill_price;
+        new_ev.commission = ev.commission;
+        new_ev.cumulative_quote = ev.cumulative_quote;
+        new_ev.ts_exchange = ev.ts_ns_exchange;
+
+        // Copy string fields (use order_bus helper)
+        order_bus::copy_str(ev.client_order_id.c_str(), new_ev.client_order_id, sizeof(new_ev.client_order_id));
+        order_bus::copy_str(ev.venue_order_id.c_str(), new_ev.venue_order_id, sizeof(new_ev.venue_order_id));
+        if (!ev.symbol.empty()) {
+            order_bus::copy_str(ev.symbol.c_str(), new_ev.symbol, sizeof(new_ev.symbol));
+        }
+
+        // Publish on the venue io_context thread to keep SPSC invariant
+        boost::asio::post(*state_.ioc, [new_ev]() {
+            order_bus::publish_unchecked(new_ev);
+        });
+    }
+
+    bool start_resync() {
+        bool expected = false;
+        if (!state_.resync_in_progress.compare_exchange_strong(expected, true,
+                                                               std::memory_order_relaxed)) {
+            log_warn(Traits::name, "resync_skip", "already in progress");
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(state_.resync_mtx);
+            if (state_.resync_thread.joinable()) {
+                state_.resync_thread.join();
+            }
+            state_.resync_thread = std::thread([this]() {
+                constexpr size_t kMaxResyncOrders = 256;
+                std::vector<venue_order_t> orders(kMaxResyncOrders);
+                size_t n = 0;
+                int rc = derived().get_open_orders_impl(orders.data(), orders.size(), &n);
+                if (rc != 0) {
+                    log_warn(Traits::name, "resync_open_orders", "not supported or failed");
+                } else {
+                    for (size_t i = 0; i < n; ++i) {
+                        OrderEvent ev{};
+                        ev.venue_id = state_.venue_id;
+                        ev.client_order_id = orders[i].client_order_id;
+                        ev.venue_order_id = orders[i].order_id;
+                        ev.type = OrderEventType::SNAPSHOT;
+                        ev.filled_qty = orders[i].filled;
+                        ev.avg_price = orders[i].avg_price;
+                        ev.ts_ns_local = timer::mono_ns();
+                        queue_order_event(ev);
+                    }
+                }
+
+                OrderEvent done{};
+                done.venue_id = state_.venue_id;
+                done.type = OrderEventType::RESYNC_DONE;
+                done.ts_ns_local = timer::mono_ns();
+                queue_order_event(done);
+                state_.resync_in_progress.store(false, std::memory_order_relaxed);
+            });
+        }
+
+        return true;
+    }
+
+    void handle_ws_connected() {
+        bool was_ever = state_.ws_ever_connected.exchange(true, std::memory_order_relaxed);
+        state_.ws_connected.store(true, std::memory_order_relaxed);
+
+        // Record connection time for 24-hour rotation tracking
+        state_.connect_time_ns.store(timer::mono_ns(), std::memory_order_relaxed);
+
+        if (was_ever) {
+            emit_order_event(OrderEventType::RECONNECT);
+            if (start_resync()) {
+                emit_order_event(OrderEventType::RESYNC_BEGIN);
+            }
+        }
+    }
+
+    void handle_ws_error(std::string_view err) {
+        emit_error(err);  // Zero-copy: uses string_view overload
+        bool was_connected = state_.ws_connected.exchange(false, std::memory_order_relaxed);
+        if (was_connected) {
+            emit_order_event(OrderEventType::DISCONNECT);
+        }
+    }
 
 public:
-    virtual ~BaseAdapter() = default;
+    virtual ~BaseAdapter() {
+        stop_rest_async_worker();
+    }
 
     // Default symbol normalization (override only if venue needs custom mapping)
     std::string symbol_to_venue(std::string_view canonical) const {
@@ -179,6 +349,9 @@ public:
     // Access state (for trampolines)
     CommonState& get_state() { return state_; }
     const CommonState& get_state() const { return state_; }
+
+    // Allow helper classes (e.g., user WS handlers) to route order events safely
+    void submit_order_event(const OrderEvent& ev) { queue_order_event(ev); }
 
     // Default no-op extra state init (override if needed)
     void init_extra_state(const venue_config_t* /*cfg*/) {}
@@ -207,13 +380,41 @@ public:
         return false;
     }
 
+    /**
+     * Called when receiving HTTP 429 (rate limited).
+     * Uses exponential backoff with adaptive delay increase.
+     */
     void backoff_on_429() {
         std::lock_guard<std::mutex> lock(state_.rl_mtx);
+        state_.consecutive_429s++;
+
+        // Exponential backoff for immediate retry
         if (state_.rl_backoff_ms == 0)
             state_.rl_backoff_ms = 150;
         else
-            state_.rl_backoff_ms = std::min(state_.rl_backoff_ms * 2, 1200);
-        log_event(Traits::name, "backoff_429", "ms=%d", state_.rl_backoff_ms);
+            state_.rl_backoff_ms = std::min(state_.rl_backoff_ms * 2, 5000);
+
+        // Adaptive: increase base delay between requests
+        state_.adaptive_delay_ms = std::min(state_.adaptive_delay_ms * 2,
+                                            static_cast<int>(CommonState::ADAPTIVE_MAX_MS));
+
+        log_event(Traits::name, "backoff_429", "backoff=%dms adaptive=%dms consecutive=%d",
+                  state_.rl_backoff_ms, state_.adaptive_delay_ms, state_.consecutive_429s);
+    }
+
+    /**
+     * Called on successful REST request.
+     * Gradually reduces adaptive delay.
+     */
+    void on_rest_success() {
+        std::lock_guard<std::mutex> lock(state_.rl_mtx);
+        state_.consecutive_429s = 0;
+
+        // Slowly reduce adaptive delay (1ms at a time for smooth ramp-down)
+        if (state_.adaptive_delay_ms > CommonState::ADAPTIVE_MIN_MS) {
+            state_.adaptive_delay_ms = std::max(CommonState::ADAPTIVE_MIN_MS,
+                                                state_.adaptive_delay_ms - 1);
+        }
     }
 
     void decay_backoff() {
@@ -221,9 +422,19 @@ public:
         if (state_.rl_backoff_ms > 0) state_.rl_backoff_ms /= 2;
     }
 
+    int get_adaptive_delay_ms() const {
+        std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(state_.rl_mtx));
+        return state_.adaptive_delay_ms;
+    }
+
     void sleep_backoff() {
         int ms;
         { std::lock_guard<std::mutex> lock(state_.rl_mtx); ms = state_.rl_backoff_ms; }
+        if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
+
+    void sleep_adaptive() {
+        int ms = get_adaptive_delay_ms();
         if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
     }
 
@@ -240,7 +451,7 @@ public:
         int64_t server_ms = derived().fetch_server_time_ms();
         if (server_ms <= 0) return false;
 
-        decay_backoff();
+        on_rest_success();  // Adaptive rate limiting: track successful request
 
         uint64_t t1 = timer::wall_ms();
         uint64_t rtt_ms = t1 - t0;
@@ -316,15 +527,103 @@ public:
     }
 
     void emit_error(const char *msg) {
+        state_.health.on_error();  // Track error in health scoring
         if (state_.cb_error) {
             state_.cb_error(state_.venue_id, msg, state_.cb_error_user);
         }
         log_event(Traits::name, "error", "%s", msg);
     }
 
+    // Zero-copy overload: uses stack buffer for null-termination
+    void emit_error(std::string_view msg) {
+        char buf[256];
+        size_t len = std::min(msg.size(), sizeof(buf) - 1);
+        std::memcpy(buf, msg.data(), len);
+        buf[len] = '\0';
+        emit_error(buf);
+    }
+
     void record_activity() {
         state_.last_activity_ns.store(timer::mono_ns(), std::memory_order_relaxed);
-        state_.msg_count.fetch_add(1, std::memory_order_relaxed);
+        uint64_t count = state_.msg_count.fetch_add(1, std::memory_order_relaxed);
+
+        // Update venue health on successful message
+        state_.health.on_success();
+
+        // Check for 24-hour connection rotation every ~1000 messages (avoid checking every tick)
+        if ((count & 0x3FF) == 0) {
+            check_connection_rotation();
+        }
+    }
+
+    /**
+     * Check if WebSocket connection needs rotation (24-hour limit on some venues).
+     * Triggers graceful reconnect if connection age exceeds MAX_CONNECTION_AGE_NS.
+     * Called periodically from record_activity() to avoid per-message overhead.
+     */
+    void check_connection_rotation() {
+        if (!state_.should_rotate_connection()) return;
+
+        uint64_t age_hrs = (timer::mono_ns() - state_.connect_time_ns.load(std::memory_order_relaxed))
+                           / (3600ULL * 1'000'000'000ULL);
+        log_event(Traits::name, "conn_rotate", "connection age %llu hours, triggering reconnect",
+                  static_cast<unsigned long long>(age_hrs));
+
+        // Reset connect time to prevent repeated rotation attempts
+        state_.connect_time_ns.store(0, std::memory_order_relaxed);
+
+        // Trigger graceful reconnect via WebSocket client
+        if (state_.ws_client) {
+            // Stop and restart - the WsClientAsync handles automatic reconnection
+            state_.ws_client->stop();
+            state_.ws_client->start();
+        }
+    }
+
+    void request_book_resync(const char* reason, const char* symbol = nullptr) {
+        constexpr uint64_t kMinIntervalNs = 1'000'000'000ULL;  // 1s throttle
+        uint64_t now = timer::mono_ns();
+        uint64_t last = state_.last_md_resync_ns.load(std::memory_order_relaxed);
+        if (now - last < kMinIntervalNs) {
+            return;
+        }
+        if (!state_.last_md_resync_ns.compare_exchange_strong(
+                last, now, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            return;
+        }
+
+        const char* sym = (symbol && *symbol) ? symbol : "*";
+        const char* why = (reason && *reason) ? reason : "unknown";
+        log_warn(Traits::name, "book_resync", "reason=%s symbol=%s", why, sym);
+
+        {
+            std::lock_guard<std::mutex> lock(state_.books_mtx);
+            if (symbol && *symbol) {
+                auto it = state_.books.find(symbol);
+                if (it != state_.books.end() && it->second) {
+                    it->second->clear();
+                }
+            } else {
+                for (auto& kv : state_.books) {
+                    if (kv.second) {
+                        kv.second->clear();
+                    }
+                }
+            }
+        }
+
+        if (state_.ws_client && state_.ioc) {
+            auto ws = state_.ws_client;
+            boost::asio::post(*state_.ioc, [ws]() {
+                if (ws) {
+                    ws->stop();
+                    ws->start();
+                }
+            });
+        } else if (state_.ws_client) {
+            state_.ws_client->stop();
+            state_.ws_client->start();
+        }
     }
 
     /**
@@ -398,9 +697,10 @@ public:
     // =========================================================================
     // This performs all blocking HTTP operations that would otherwise happen
     // during connect(). Call this from main thread before starting io_context.
-    void preload_metadata(const char **symbols, size_t n_symbols) {
+    // Returns: PRELOAD_OK on success, or negative error code on failure
+    int preload_metadata(const char **symbols, size_t n_symbols) {
         if (state_.metadata_preloaded.load(std::memory_order_relaxed)) {
-            return;  // Already preloaded
+            return PRELOAD_OK;  // Already preloaded
         }
 
         log_event(Traits::name, "preload", "starting HTTP operations for %zu symbols", n_symbols);
@@ -412,17 +712,27 @@ public:
             state_.preload_symbols.push_back(symbols[i]);
         }
 
+        int result = PRELOAD_OK;
+
         // Initial time sync (blocking HTTP)
-        sync_time();
+        if (!sync_time()) {
+            log_warn(Traits::name, "preload_time_sync", "time sync failed");
+            result = PRELOAD_ERR_TIME_SYNC;
+            // Continue anyway - some venues work without time sync
+        }
 
         // Load exchange info (blocking HTTP)
         derived().load_exchange_info(state_.preload_symbols);
+        // Note: load_exchange_info doesn't return status, but metadata_preloaded
+        // will be set regardless. Future improvement: add return code.
 
         // Load trading fees (blocking HTTP)
         derived().load_trading_fees();
+        // Note: Same as above for fees
 
         state_.metadata_preloaded.store(true, std::memory_order_release);
-        log_event(Traits::name, "preload", "completed - HTTP operations done");
+        log_event(Traits::name, "preload", "completed - HTTP operations done (result=%d)", result);
+        return result;
     }
 
     // =========================================================================
@@ -438,13 +748,10 @@ public:
             sym_list.push_back(symbols[i]);
         }
 
-        // If not preloaded, do blocking HTTP ops now (legacy path)
-        // WARNING: This blocks the io_context if it's already running!
+        // Require preload to avoid blocking the io_context with HTTP ops.
         if (!state_.metadata_preloaded.load(std::memory_order_acquire)) {
-            log_event(Traits::name, "connect", "WARNING: preload not called, doing blocking HTTP ops");
-            sync_time();
-            derived().load_exchange_info(sym_list);
-            derived().load_trading_fees();
+            log_warn(Traits::name, "connect", "preload_metadata must be called before connect");
+            return -1;
         }
 
         // Build symbol cache with pre-resolved indices for zero-string hot path
@@ -468,11 +775,16 @@ public:
                     }
                 }
 
-                state_.sym_cache.add(canonical, venue_sym, static_cast<int32_t>(i),
-                                     state_.venue_id, i0, j0, resolved);
-                log_event(Traits::name, "cache_add", "%s -> %s (id=%d, i0=%d, j0=%d, resolved=%d)",
-                          canonical.c_str(), venue_sym.c_str(), static_cast<int>(i),
-                          i0, j0, resolved);
+                int cache_idx = state_.sym_cache.add(canonical, venue_sym, static_cast<int32_t>(i),
+                                                     state_.venue_id, i0, j0, resolved);
+                if (cache_idx < 0) {
+                    log_warn(Traits::name, "sym_cache_full", "capacity=%zu symbol=%s",
+                             state_.sym_cache.capacity(), canonical.c_str());
+                } else {
+                    log_event(Traits::name, "cache_add", "%s -> %s (id=%d, i0=%d, j0=%d, resolved=%d)",
+                              canonical.c_str(), venue_sym.c_str(), static_cast<int>(i),
+                              i0, j0, resolved);
+                }
             }
             state_.subscribed_channels = channels;
         }
@@ -490,15 +802,19 @@ public:
             state_.ioc_work = std::make_unique<CommonState::work_guard_t>(
                 state_.ioc->get_executor());
         }
+        if (state_.order_bus_id >= 0 && state_.ioc) {
+            order_bus::set_publish_router(state_.order_bus_id, &BaseAdapter::publish_on_ioc, state_.ioc);
+        }
 
         // Create async WebSocket client (HFT-grade)
         state_.ws_client = std::make_shared<WsClientAsync>(
             *state_.ioc,
             ws_url,
             [this](std::string_view msg) { derived().handle_ws_message(msg); },
-            [this](std::string_view err) { emit_error(std::string(err).c_str()); }
+            [this](std::string_view err) { handle_ws_error(err); }
         );
         state_.ws_client->set_ping_interval(state_.ws_ping_sec);
+        state_.ws_client->set_on_connect([this]() { handle_ws_connected(); });
         derived().configure_ws_client(*state_.ws_client);
 
         // Handle newline-separated payloads (for exchanges requiring multiple messages)
@@ -532,14 +848,19 @@ public:
 
         // Start async connection
         state_.running.store(true);
+        state_.ws_connected.store(false, std::memory_order_relaxed);
         state_.ws_client->start();
         set_status(VENUE_CONNECTED);
 
         // Run io_context in worker threads (only if we own it)
         if (state_.owns_ioc) {
-            const int num_threads = 2;
+            const int num_threads = 1;
             for (int i = 0; i < num_threads; ++i) {
-                state_.io_threads.emplace_back([this]() {
+                state_.io_threads.emplace_back([this, i]() {
+                    // CPU affinity: pin IO thread to configured core (Linux only)
+                    if (state_.io_thread_core >= 0) {
+                        pin_to_core(state_.io_thread_core + i);
+                    }
                     try {
                         state_.ioc->run();
                     } catch (const std::exception &e) {
@@ -558,10 +879,28 @@ public:
     }
 
     void disconnect_impl() {
+        derived().on_disconnect();
+        stop_rest_async_worker();
         if (state_.ws_client) {
             state_.ws_client->stop();
+            if (state_.ioc) {
+                state_.ioc->poll();
+            }
+            state_.ws_client.reset();
         }
 
+        {
+            std::lock_guard<std::mutex> lock(state_.resync_mtx);
+            if (state_.resync_thread.joinable()) {
+                state_.resync_thread.join();
+            }
+        }
+        state_.resync_in_progress.store(false, std::memory_order_relaxed);
+        state_.ws_connected.store(false, std::memory_order_relaxed);
+
+        if (state_.order_bus_id >= 0) {
+            order_bus::set_publish_router(state_.order_bus_id, nullptr, nullptr);
+        }
         if (state_.owns_ioc) {
             state_.ioc_work.reset();
             if (state_.ioc) {
@@ -574,7 +913,6 @@ public:
             delete state_.ioc;
         }
         state_.ioc = nullptr;
-        state_.ws_client.reset();
         state_.running.store(false);
         set_status(VENUE_DISCONNECTED);
     }
@@ -585,6 +923,22 @@ public:
     int is_connected() const { return state_.running.load() ? 1 : 0; }
     venue_conn_status_t get_status() const { return state_.status.load(); }
     uint64_t last_activity_ns() const { return state_.last_activity_ns.load(); }
+
+    // Venue health status (for graceful degradation)
+    int get_health_score() const { return state_.health.score.load(std::memory_order_relaxed); }
+    bool is_venue_healthy() const { return state_.health.is_healthy(); }
+    bool is_venue_degraded() const { return state_.health.is_degraded(); }
+    bool is_venue_unhealthy() const { return state_.health.is_unhealthy(); }
+
+    // Latency histogram access
+    const LatencyHistogram& latency_histogram() const { return state_.latency_hist; }
+    void record_latency_us(uint64_t latency_us) { state_.latency_hist.record(latency_us); }
+
+    // Message deduplication
+    void set_dedup_enabled(bool enabled) { state_.dedup_enabled = enabled; }
+    bool is_duplicate_message(std::string_view msg) {
+        return state_.dedup_enabled && state_.dedup.is_duplicate(msg);
+    }
 
     double messages_per_sec() const {
         uint64_t count = state_.msg_count.load();
@@ -606,32 +960,84 @@ public:
     void submit_depth_image(const char *symbol, const venue_depth_level_t *bids, size_t n_bids,
                             const venue_depth_level_t *asks, size_t n_asks) {
         std::string venue_sym = derived().symbol_to_venue(symbol);
-        std::lock_guard<std::mutex> lock(state_.books_mtx);
-        auto &book = state_.books[venue_sym];
-        book.bids.clear();
-        book.asks.clear();
+
+        // Get or create book (need lock for map access)
+        hft::HftOrderBook* book_ptr = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(state_.books_mtx);
+            book_ptr = &state_.get_or_create_book(venue_sym);
+        }
+
+        // Update book using HftOrderBook batch update (handles double-buffering)
+        std::vector<std::pair<double, double>> bid_updates, ask_updates;
+        bid_updates.reserve(n_bids);
+        ask_updates.reserve(n_asks);
+
         for (size_t i = 0; i < n_bids; ++i) {
-            book.bids[bids[i].price] = bids[i].size;
+            bid_updates.emplace_back(bids[i].price, bids[i].size);
         }
         for (size_t i = 0; i < n_asks; ++i) {
-            book.asks[asks[i].price] = asks[i].size;
+            ask_updates.emplace_back(asks[i].price, asks[i].size);
         }
-        book.ready = true;
+
+        book_ptr->batch_update(bid_updates, ask_updates, true /* is_snapshot */);
     }
 
     int get_depth_snapshot(const char *symbol, venue_depth_level_t *bids, size_t *n_bids,
                            venue_depth_level_t *asks, size_t *n_asks, size_t max_levels) {
         std::string venue_sym = derived().symbol_to_venue(symbol);
-        std::lock_guard<std::mutex> lock(state_.books_mtx);
-        auto it = state_.books.find(venue_sym);
-        if (it == state_.books.end() || !it->second.ready) {
+
+        // Fast path: try lock-free top levels first (covers most sizing needs)
+        hft::HftOrderBook* book_ptr = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(state_.books_mtx);
+            auto it = state_.books.find(venue_sym);
+            if (it == state_.books.end() || !it->second) {
+                *n_bids = 0;
+                *n_asks = 0;
+                return -1;
+            }
+            book_ptr = it->second.get();
+        }
+        // Lock released - now we can read lock-free
+
+        if (!book_ptr->is_ready()) {
             *n_bids = 0;
             *n_asks = 0;
             return -1;
         }
 
+        // If max_levels <= TOP_LEVELS, use lock-free seqlock path
+        if (max_levels <= hft::TOP_LEVELS) {
+            hft::TopLevels top;
+            if (!book_ptr->read_top_levels(top)) {
+                *n_bids = 0;
+                *n_asks = 0;
+                return -1;
+            }
+
+            size_t bi = std::min(static_cast<size_t>(top.bid_count), max_levels);
+            for (size_t i = 0; i < bi; ++i) {
+                bids[i].price = top.bid_prices[i];
+                bids[i].size = top.bid_sizes[i];
+            }
+            *n_bids = bi;
+
+            size_t ai = std::min(static_cast<size_t>(top.ask_count), max_levels);
+            for (size_t i = 0; i < ai; ++i) {
+                asks[i].price = top.ask_prices[i];
+                asks[i].size = top.ask_sizes[i];
+            }
+            *n_asks = ai;
+
+            return 0;
+        }
+
+        // Full depth path: read from front buffer (still lock-free due to double-buffer)
+        const hft::FullBook& book = book_ptr->front();
+
         size_t bi = 0;
-        for (auto &[px, qty] : it->second.bids) {
+        for (const auto& [px, qty] : book.bids) {
             if (bi >= max_levels) break;
             bids[bi].price = px;
             bids[bi].size = qty;
@@ -640,7 +1046,7 @@ public:
         *n_bids = bi;
 
         size_t ai = 0;
-        for (auto &[px, qty] : it->second.asks) {
+        for (const auto& [px, qty] : book.asks) {
             if (ai >= max_levels) break;
             asks[ai].price = px;
             asks[ai].size = qty;
@@ -737,24 +1143,83 @@ public:
     // REST-only adapters can use a thread-pool wrapper for async behavior.
 
     /**
-     * Default place_market_async - not implemented.
+     * Default place_market_async - REST async wrapper.
      * Override in adapters with WebSocket order support.
      */
-    async_order_t* place_market_async_impl(const char* /*symbol*/, const char* /*side*/,
-                                            double /*size*/, on_async_order_cb /*cb*/, void* /*user*/) {
-        log_event(Traits::name, "place_market_async", "NOT IMPLEMENTED - override in derived adapter");
-        return nullptr;
+    async_order_t* place_market_async_impl(const char* symbol, const char* side,
+                                            double size, on_async_order_cb cb, void* user) {
+        if (!symbol || !side || !(size > 0.0)) {
+            log_event(Traits::name, "place_market_async", "invalid args");
+            return nullptr;
+        }
+        start_rest_async_worker();
+
+        static std::atomic<uint64_t> s_order_id{1};
+        // Use object pool (falls back to heap if exhausted)
+        async_order_t* order = order_pool_.acquire();
+        if (!order) order = new async_order_t{};
+        order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
+        order->venue_id = state_.venue_id;
+        async_order_status_store(order, ASYNC_ORDER_PENDING);
+        order->submit_time_ns = timer::mono_ns();
+        order->user_data = user;
+
+        RestAsyncTask task;
+        task.type = RestAsyncType::Market;
+        task.symbol = symbol;
+        task.side = side;
+        task.size = size;
+        task.order = order;
+        task.callback = cb;
+        task.user = user;
+
+        {
+            std::lock_guard<std::mutex> lock(rest_async_mtx_);
+            rest_async_queue_.push_back(std::move(task));
+        }
+        rest_async_cv_.notify_one();
+        return order;
     }
 
     /**
-     * Default place_ioc_async - not implemented.
+     * Default place_ioc_async - REST async wrapper.
      * Override in adapters with WebSocket order support.
      */
-    async_order_t* place_ioc_async_impl(const char* /*symbol*/, const char* /*side*/,
-                                         double /*size*/, double /*price*/,
-                                         on_async_order_cb /*cb*/, void* /*user*/) {
-        log_event(Traits::name, "place_ioc_async", "NOT IMPLEMENTED - override in derived adapter");
-        return nullptr;
+    async_order_t* place_ioc_async_impl(const char* symbol, const char* side,
+                                         double size, double price,
+                                         on_async_order_cb cb, void* user) {
+        if (!symbol || !side || !(size > 0.0) || !(price > 0.0)) {
+            log_event(Traits::name, "place_ioc_async", "invalid args");
+            return nullptr;
+        }
+        start_rest_async_worker();
+
+        static std::atomic<uint64_t> s_order_id{1};
+        // Use object pool (falls back to heap if exhausted)
+        async_order_t* order = order_pool_.acquire();
+        if (!order) order = new async_order_t{};
+        order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
+        order->venue_id = state_.venue_id;
+        async_order_status_store(order, ASYNC_ORDER_PENDING);
+        order->submit_time_ns = timer::mono_ns();
+        order->user_data = user;
+
+        RestAsyncTask task;
+        task.type = RestAsyncType::Ioc;
+        task.symbol = symbol;
+        task.side = side;
+        task.size = size;
+        task.price = price;
+        task.order = order;
+        task.callback = cb;
+        task.user = user;
+
+        {
+            std::lock_guard<std::mutex> lock(rest_async_mtx_);
+            rest_async_queue_.push_back(std::move(task));
+        }
+        rest_async_cv_.notify_one();
+        return order;
     }
 
     /**
@@ -762,16 +1227,15 @@ public:
      * Returns the current status value from the order handle.
      */
     int poll_async_order_impl(async_order_t* order) {
-        if (!order) return ASYNC_ORDER_ERROR;
-        return order->status;
+        return async_order_status_load(order);
     }
 
     /**
      * Free async order handle.
-     * Default implementation just deletes the handle.
+     * Returns to object pool or deletes if heap-allocated.
      */
     void free_async_order_impl(async_order_t* order) {
-        delete order;
+        order_pool_.release(order);  // Handles both pooled and heap-allocated
     }
 
     // =========================================================================
@@ -796,31 +1260,7 @@ public:
     void load_trading_fees() {}
 };
 
-// =============================================================================
-// Helper: Initialize adapter state from config
-// =============================================================================
-template<typename AdapterClass>
-void init_adapter_state(AdapterClass *adapter, const venue_config_t *cfg) {
-    using Traits = AdapterTraits<AdapterClass>;
-    auto &s = adapter->get_state();
-
-    s.venue_id = cfg->venue_id;
-    s.rest_url = cfg->rest_url ? cfg->rest_url : Traits::default_rest_url;
-    s.ws_url = cfg->ws_url ? cfg->ws_url : Traits::default_ws_url;
-    s.api_key = cfg->api_key ? cfg->api_key : "";
-    s.api_secret = cfg->api_secret ? cfg->api_secret : "";
-    s.api_passphrase = cfg->api_passphrase ? cfg->api_passphrase : "";
-    s.ws_ping_sec = cfg->ws_ping_interval_sec > 0 ? cfg->ws_ping_interval_sec : 30;
-    s.depth_levels = cfg->depth_levels > 0 ? cfg->depth_levels : 20;
-    s.rest_rate = cfg->rate_limit_per_sec > 0 ? cfg->rate_limit_per_sec : Traits::default_rate_limit;
-    s.rest_burst = cfg->rate_limit_burst > 0 ? cfg->rate_limit_burst : Traits::default_rate_burst;
-    s.msg_count_start.store(timer::mono_ns());
-
-    // HFT: Use shared io_context if provided
-    if (cfg->shared_ioc) {
-        s.ioc = static_cast<boost::asio::io_context *>(cfg->shared_ioc);
-        s.owns_ioc = false;
-    }
-}
-
 } // namespace adapter
+
+// Include initialization helper (depends on BaseAdapter being defined)
+#include "adapter_init.h"

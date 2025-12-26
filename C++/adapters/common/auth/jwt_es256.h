@@ -1,0 +1,215 @@
+#pragma once
+// JWT ES256 authentication utilities
+// Used by: Coinbase CDP
+
+#include <string>
+#include <vector>
+#include <random>
+#include <chrono>
+#include <cstring>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/bio.h>
+#include <openssl/ecdsa.h>
+#include <openssl/err.h>
+#include <nlohmann/json.hpp>
+
+namespace auth {
+
+// Base64url encode (no padding, url-safe characters)
+inline std::string base64url_encode(const unsigned char *data, size_t len) {
+    static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::string result;
+    result.reserve((len + 2) / 3 * 4);
+
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t n = static_cast<uint32_t>(data[i]) << 16;
+        if (i + 1 < len) n |= static_cast<uint32_t>(data[i + 1]) << 8;
+        if (i + 2 < len) n |= data[i + 2];
+
+        result += table[(n >> 18) & 0x3F];
+        result += table[(n >> 12) & 0x3F];
+        if (i + 1 < len) result += table[(n >> 6) & 0x3F];
+        if (i + 2 < len) result += table[n & 0x3F];
+    }
+    return result;
+}
+
+inline std::string base64url_encode(const std::string &s) {
+    return base64url_encode(reinterpret_cast<const unsigned char *>(s.data()), s.size());
+}
+
+// Generate random hex nonce (32 hex chars = 16 bytes)
+inline std::string generate_nonce() {
+    static constexpr char hex_chars[] = "0123456789abcdef";
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_int_distribution<> dis(0, 15);
+
+    char buf[33];
+    for (int i = 0; i < 32; ++i) {
+        buf[i] = hex_chars[dis(gen)];
+    }
+    buf[32] = '\0';
+    return std::string(buf, 32);
+}
+
+// Current time in seconds since epoch
+inline uint64_t now_sec() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()
+        ).count()
+    );
+}
+
+// Parse PEM EC private key - handles both raw and escaped newlines
+inline EVP_PKEY *parse_ec_private_key(const std::string &pem_str) {
+    // Handle escaped newlines (\n as literal characters)
+    std::string pem = pem_str;
+    size_t pos = 0;
+    while ((pos = pem.find("\\n", pos)) != std::string::npos) {
+        pem.replace(pos, 2, "\n");
+        pos += 1;
+    }
+
+    BIO *bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+    if (!bio) return nullptr;
+
+    EVP_PKEY *key = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
+    BIO_free(bio);
+
+    if (!key) {
+        unsigned long err = ERR_get_error();
+        char err_buf[256];
+        ERR_error_string_n(err, err_buf, sizeof(err_buf));
+        fprintf(stderr, "JWT: Failed to parse EC key: %s\n", err_buf);
+    }
+
+    return key;
+}
+
+// Create JWT for Coinbase CDP authentication
+// Returns empty string on failure
+inline std::string create_cdp_jwt(EVP_PKEY *ec_key, const std::string &api_key,
+                                   const std::string &rest_host,
+                                   const std::string &method = "",
+                                   const std::string &path = "") {
+    if (!ec_key) return "";
+
+    uint64_t now = now_sec();
+    std::string nonce = generate_nonce();
+
+    // JWT Header
+    nlohmann::json header;
+    header["alg"] = "ES256";
+    header["typ"] = "JWT";
+    header["kid"] = api_key;
+    header["nonce"] = nonce;
+
+    // JWT Payload
+    nlohmann::json payload;
+    payload["iss"] = "cdp";
+    payload["sub"] = api_key;
+    payload["nbf"] = now;
+    payload["exp"] = now + 120;  // Valid for 2 minutes
+
+    // URI claim for REST requests
+    // Format: "METHOD host/path" (no https:// prefix)
+    if (!method.empty() && !path.empty()) {
+        std::string host = rest_host;
+        // Strip https:// or http:// prefix if present
+        if (host.rfind("https://", 0) == 0) {
+            host = host.substr(8);
+        } else if (host.rfind("http://", 0) == 0) {
+            host = host.substr(7);
+        }
+        payload["uri"] = method + " " + host + path;
+    }
+
+    // Encode header and payload
+    std::string header_b64 = base64url_encode(header.dump());
+    std::string payload_b64 = base64url_encode(payload.dump());
+    std::string signing_input = header_b64 + "." + payload_b64;
+
+    // Sign with ES256
+    EVP_MD_CTX *md_ctx = EVP_MD_CTX_new();
+    if (!md_ctx) return "";
+
+    std::string jwt;
+
+    if (EVP_DigestSignInit(md_ctx, nullptr, EVP_sha256(), nullptr, ec_key) != 1) {
+        EVP_MD_CTX_free(md_ctx);
+        return "";
+    }
+
+    if (EVP_DigestSignUpdate(md_ctx, signing_input.data(), signing_input.size()) != 1) {
+        EVP_MD_CTX_free(md_ctx);
+        return "";
+    }
+
+    size_t sig_len = 0;
+    if (EVP_DigestSignFinal(md_ctx, nullptr, &sig_len) != 1) {
+        EVP_MD_CTX_free(md_ctx);
+        return "";
+    }
+
+    std::vector<unsigned char> der_sig(sig_len);
+    if (EVP_DigestSignFinal(md_ctx, der_sig.data(), &sig_len) != 1) {
+        EVP_MD_CTX_free(md_ctx);
+        return "";
+    }
+    der_sig.resize(sig_len);
+    EVP_MD_CTX_free(md_ctx);
+
+    // Convert DER signature to raw R||S format (64 bytes for P-256)
+    // DER format: 0x30 len 0x02 r_len r... 0x02 s_len s...
+    const unsigned char *p = der_sig.data();
+    ECDSA_SIG *ecdsa_sig = d2i_ECDSA_SIG(nullptr, &p, static_cast<long>(der_sig.size()));
+    if (!ecdsa_sig) return "";
+
+    const BIGNUM *r = nullptr, *s_bn = nullptr;
+    ECDSA_SIG_get0(ecdsa_sig, &r, &s_bn);
+
+    unsigned char raw_sig[64];
+    std::memset(raw_sig, 0, 64);
+    BN_bn2binpad(r, raw_sig, 32);
+    BN_bn2binpad(s_bn, raw_sig + 32, 32);
+    ECDSA_SIG_free(ecdsa_sig);
+
+    std::string sig_b64 = base64url_encode(raw_sig, 64);
+    jwt = signing_input + "." + sig_b64;
+
+    return jwt;
+}
+
+// RAII wrapper for EVP_PKEY
+class ECKey {
+public:
+    ECKey() : key_(nullptr) {}
+    explicit ECKey(const std::string &pem) : key_(parse_ec_private_key(pem)) {}
+    ~ECKey() { if (key_) EVP_PKEY_free(key_); }
+
+    // Move only
+    ECKey(ECKey &&other) noexcept : key_(other.key_) { other.key_ = nullptr; }
+    ECKey &operator=(ECKey &&other) noexcept {
+        if (this != &other) {
+            if (key_) EVP_PKEY_free(key_);
+            key_ = other.key_;
+            other.key_ = nullptr;
+        }
+        return *this;
+    }
+
+    // No copy
+    ECKey(const ECKey &) = delete;
+    ECKey &operator=(const ECKey &) = delete;
+
+    EVP_PKEY *get() const { return key_; }
+    explicit operator bool() const { return key_ != nullptr; }
+
+private:
+    EVP_PKEY *key_;
+};
+
+} // namespace auth

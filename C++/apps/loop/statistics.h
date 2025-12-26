@@ -1,0 +1,95 @@
+// apps/loop/statistics.h - Statistics collection and route tracking
+#pragma once
+
+#include <atomic>
+#include <vector>
+#include <cstdint>
+#include "../types.h"
+
+// Forward declaration
+struct runtime_ctx;
+
+namespace stats {
+
+// =============================================================================
+// Global Counters (extern - defined in statistics.cpp)
+// =============================================================================
+
+// Sync evaluation counters
+extern std::atomic<uint64_t> g_sync_eval_count;
+extern std::atomic<uint64_t> g_opportunities_found;
+extern std::atomic<uint64_t> g_positive_opportunities;
+extern std::atomic<uint64_t> g_opportunities_raw;
+extern std::atomic<uint64_t> g_opportunities_dropped;
+
+// Latency tracking
+extern std::atomic<uint64_t> g_latency_sum_ns;
+extern std::atomic<uint64_t> g_latency_count;
+extern std::atomic<uint64_t> g_latency_max_ns;
+extern std::atomic<uint64_t> g_latency_min_ns;
+extern std::atomic<uint64_t> g_latency_buckets[8];
+
+// Main loop timing
+extern std::atomic<uint64_t> g_loop_count;
+extern std::atomic<uint64_t> g_loop_total_ns;
+extern std::atomic<uint64_t> g_loop_poll_ns;
+extern std::atomic<uint64_t> g_loop_coordinator_ns;
+extern std::atomic<uint64_t> g_loop_pair_arb_ns;
+extern std::atomic<uint64_t> g_loop_max_ns;
+extern std::atomic<uint64_t> g_loop_active_count;
+
+// Edge and filter counters
+extern std::atomic<uint64_t> g_edge_buckets[EDGE_BUCKETS];
+extern std::atomic<uint64_t> g_results_filtered_stale;
+extern std::atomic<uint64_t> g_results_filtered_edge;
+extern std::atomic<uint64_t> g_results_filtered_nan;
+extern std::atomic<uint64_t> g_results_stale_per_venue[MAX_VENUE_STATS];
+
+// Quote counters
+extern std::atomic<uint64_t> g_quotes_received;
+extern std::atomic<uint64_t> g_quotes_per_venue[MAX_VENUE_STATS];
+extern std::atomic<uint64_t> g_quotes_invalid_indices;
+extern std::atomic<uint64_t> g_last_quote_time[MAX_VENUE_STATS];
+
+// IO context heartbeat
+extern std::atomic<uint64_t> g_ioc_heartbeat;
+extern std::atomic<uint64_t> g_ioc_last_heartbeat_ns;
+
+// Pair arb counter
+extern std::atomic<uint64_t> g_pair_arb_found;
+
+// Route stats
+extern int g_venue_index_by_id[MAX_VENUE_STATS];
+extern std::vector<VenueRouteStats> g_route_stats_by_venue;
+
+// =============================================================================
+// Functions
+// =============================================================================
+
+// Get bucket index for edge in bps
+inline int edge_bucket_idx(double edge_bps) {
+    if (edge_bps < 0.0) return 0;
+    if (edge_bps < 1.0) return 1;
+    if (edge_bps < 5.0) return 2;
+    if (edge_bps < 10.0) return 3;
+    if (edge_bps < 25.0) return 4;
+    if (edge_bps < 50.0) return 5;
+    if (edge_bps < 100.0) return 6;
+    if (edge_bps < 500.0) return 7;
+    return 8;
+}
+
+// Get venue stats index for venue_id
+int venue_stats_index(int venue_id);
+
+// Initialize route stats for venues
+void init_route_stats(runtime_ctx* ctx, const std::vector<VenueCtx>& venues);
+
+// Capture current snapshot of all stats
+StageSnapshot capture_stage_snapshot();
+
+// Log delta between two snapshots
+void log_stage_delta(const StageSnapshot& start, const StageSnapshot& end,
+                     const std::vector<VenueCtx>& venues, int stage_idx, int max_stages);
+
+}  // namespace stats

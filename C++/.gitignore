@@ -1,0 +1,47 @@
+# Build directories
+build/
+build-*/
+build_release/
+cmake-build-*/
+
+# Compiled objects
+*.o
+*.a
+*.so
+*.dylib
+
+# API keys and secrets
+.env*
+*.env
+configs/config.json
+
+# Backup files
+*.backup
+*.bak
+*.old
+backups/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*~
+
+# macOS
+.DS_Store
+
+# Large data files
+data/*.csv
+
+# Profile/runtime data
+profile*.json
+
+# Test binaries (compiled executables in tests/)
+tests/coinbase_auth_test
+tests/coinbase_ws_test
+
+# Claude context
+.claude/
+
+# Generated assembly output (for analysis)
+asm_output/

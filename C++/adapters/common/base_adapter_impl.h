@@ -3,7 +3,7 @@
 // C interface trampolines and factory template
 
 #include "base_adapter.h"
-#include "../../core/venue_stream.h"
+#include "venue/venue_stream.h"
 
 namespace adapter {
 
@@ -66,8 +66,8 @@ namespace adapter {
         a->get_state().runtime_ctx_ptr = static_cast<runtime_ctx*>(ctx); \
     } \
     /* Preload metadata (blocking HTTP ops - call BEFORE io_context starts) */ \
-    static void prefix##_preload_metadata(venue_stream_t *self, const char **symbols, size_t n) { \
-        static_cast<AdapterClass*>(self->state)->preload_metadata(symbols, n); \
+    static int prefix##_preload_metadata(venue_stream_t *self, const char **symbols, size_t n) { \
+        return static_cast<AdapterClass*>(self->state)->preload_metadata(symbols, n); \
     } \
     /* Connection lifecycle */ \
     static int prefix##_connect(venue_stream_t *self, const char **symbols, size_t n, int ch) { \

@@ -28,6 +28,7 @@ option(BUILD_TESTS "Build test executables" OFF)
 option(BUILD_BENCHMARKS "Build benchmark executables" OFF)
 option(ENABLE_PGO_GENERATE "Enable PGO instrumentation (phase 1)" OFF)
 option(ENABLE_PGO_USE "Use PGO profile data (phase 2)" OFF)
+option(GENERATE_ASM "Generate assembly output for all source files" OFF)
 
 # Profile-specific configuration
 if(BUILD_PROFILE STREQUAL "PRODUCTION")
@@ -107,6 +108,22 @@ function(hft_apply_optimization_flags TARGET)
         # Dead code elimination: place each function/data in its own section
         target_compile_options(${TARGET} PRIVATE -ffunction-sections -fdata-sections)
 
+        # HFT: Aggressive floating-point optimizations
+        # -ffast-math: Enables -fno-math-errno, -funsafe-math-optimizations, -ffinite-math-only, etc.
+        # Safe here because: exchange data is pre-validated, NaN/Inf already filtered
+        target_compile_options(${TARGET} PRIVATE -ffast-math)
+
+        # HFT: Loop unrolling for tight loops (order book walking, SIMD batching)
+        target_compile_options(${TARGET} PRIVATE -funroll-loops)
+
+        # HFT: Disable symbol interposition checks (2-3% speedup on function calls)
+        # Safe because: we don't use LD_PRELOAD or similar runtime symbol replacement
+        # Note: Only supported by GCC and Clang on Linux (not AppleClang)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR
+           (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT APPLE))
+            target_compile_options(${TARGET} PRIVATE -fno-semantic-interposition)
+        endif()
+
         # Linker: strip unused sections
         if(APPLE)
             target_link_options(${TARGET} PRIVATE -Wl,-dead_strip)
@@ -114,9 +131,11 @@ function(hft_apply_optimization_flags TARGET)
             target_link_options(${TARGET} PRIVATE -Wl,--gc-sections)
         endif()
 
-        # GCC only: increase inline threshold for more aggressive inlining
+        # Increase inline threshold for more aggressive inlining in hot paths
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-            target_compile_options(${TARGET} PRIVATE -finline-limit=1000)
+            target_compile_options(${TARGET} PRIVATE -finline-limit=2000)
+        elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|AppleClang")
+            target_compile_options(${TARGET} PRIVATE -mllvm -inline-threshold=500)
         endif()
     endif()
 
@@ -128,6 +147,13 @@ function(hft_apply_optimization_flags TARGET)
         else()
             set_property(TARGET ${TARGET} PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)
         endif()
+    endif()
+
+    # Assembly output generation
+    if(GENERATE_ASM)
+        # -save-temps=obj generates .s files alongside .o files in build directory
+        target_compile_options(${TARGET} PRIVATE -save-temps=obj)
+        message(STATUS "Assembly output enabled for ${TARGET}")
     endif()
 endfunction()
 
@@ -226,9 +252,30 @@ FetchContent_MakeAvailable(simdjson fast_float)
 set(COMMON_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/core/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/core/runtime
+    ${CMAKE_CURRENT_SOURCE_DIR}/core/utils
+    ${CMAKE_CURRENT_SOURCE_DIR}/core/venue
+    ${CMAKE_CURRENT_SOURCE_DIR}/core/config
     ${CMAKE_CURRENT_SOURCE_DIR}/trading
-    ${CMAKE_CURRENT_SOURCE_DIR}/optimizations
+    ${CMAKE_CURRENT_SOURCE_DIR}/trading/bot
+    ${CMAKE_CURRENT_SOURCE_DIR}/trading/execution
+    ${CMAKE_CURRENT_SOURCE_DIR}/trading/risk
+    ${CMAKE_CURRENT_SOURCE_DIR}/trading/planning
+    ${CMAKE_CURRENT_SOURCE_DIR}/trading/logging
+    ${CMAKE_CURRENT_SOURCE_DIR}/trading/registry
+    ${CMAKE_CURRENT_SOURCE_DIR}/infra
     ${CMAKE_CURRENT_SOURCE_DIR}/adapters
+    ${CMAKE_CURRENT_SOURCE_DIR}/adapters/common
+    ${CMAKE_CURRENT_SOURCE_DIR}/adapters/binance
+    ${CMAKE_CURRENT_SOURCE_DIR}/adapters/coinbase
+    ${CMAKE_CURRENT_SOURCE_DIR}/adapters/kraken
+    ${CMAKE_CURRENT_SOURCE_DIR}/adapters/bybit
+    ${CMAKE_CURRENT_SOURCE_DIR}/adapters/okx
+    ${CMAKE_CURRENT_SOURCE_DIR}/adapters/gateio
+    ${CMAKE_CURRENT_SOURCE_DIR}/adapters/kucoin
+    ${CMAKE_CURRENT_SOURCE_DIR}/adapters/binance_fix
+    ${CMAKE_CURRENT_SOURCE_DIR}/health
 )
 
 set(COMMON_LIBS nlohmann_json::nlohmann_json simdjson fast_float
@@ -238,19 +285,25 @@ set(COMMON_LIBS nlohmann_json::nlohmann_json simdjson fast_float
 # Core Engine Library
 # =============================================================================
 add_library(engine_v4 STATIC
-    core/engine.cpp core/routes.cpp core/matrix.cpp core/ticks.cpp
-    core/runtime.cpp core/venue_symbol_normalizer.cpp core/config.cpp
-    core/error_codes.cpp
-    trading/risk_controller.cpp trading/pair_arb_planner.cpp
-    trading/balance_cache.cpp
-    optimizations/instrument_id_registry.cpp optimizations/seqlock.cpp
-    optimizations/cpu_affinity.cpp optimizations/tsc_timer.cpp
-    optimizations/numa_allocator.cpp optimizations/http_pool.cpp
-    optimizations/binance_ws_api.cpp
-    optimizations/okx_ws_api.cpp
-    optimizations/bybit_ws_api.cpp
-    optimizations/kraken_ws_api.cpp
+    core/engine/engine.cpp core/engine/engine_eval.cpp core/engine/routes.cpp core/engine/matrix.cpp
+    core/runtime/runtime.cpp core/runtime/runtime_helpers.cpp core/runtime/runtime_tick.cpp
+    core/venue/venue_symbol_normalizer.cpp core/config/config.cpp
+    core/utils/error_codes.cpp
+    trading/risk/risk_controller.cpp trading/execution/depth_simulator.cpp trading/execution/exit_executor.cpp trading/planning/pair_arb_planner.cpp
+    trading/risk/balance_cache.cpp trading/risk/inventory_ledger.cpp trading/logging/trade_log.cpp
+    trading/logging/order_journal.cpp trading/registry/symbol_limits_registry.cpp
+    infra/instrument_id_registry.cpp infra/seqlock.cpp
+    infra/cpu_affinity.cpp infra/tsc_timer.cpp
+    infra/numa_allocator.cpp infra/http_pool.cpp
+    adapters/binance/binance_ws_api.cpp
+    adapters/okx/okx_ws_api.cpp
+    adapters/bybit/bybit_ws_api.cpp
+    adapters/kraken/kraken_ws_api.cpp
     adapters/common/ws_client_async.cpp adapters/common/http_client.cpp
+    adapters/common/order_event_bus.cpp
+    adapters/order_event_bus/order_event_bus_core.cpp
+    health/state_store.cpp health/metrics.cpp health/metrics_exporter.cpp
+    health/health_check.cpp health/recovery_manager.cpp
 )
 target_include_directories(engine_v4 PUBLIC ${COMMON_INCLUDES})
 target_link_libraries(engine_v4 PRIVATE ${COMMON_LIBS})
@@ -265,13 +318,33 @@ hft_apply_pgo_flags(engine_v4)
 if(BUILD_RUN_BOT)
     add_executable(run_bot
         apps/Run.cpp
-        trading/trading_bot.cpp trading/arb_coordinator.cpp
-        trading/instrument_registry.cpp trading/order_executor.cpp
+        apps/loop/statistics.cpp
+        apps/events/order_state.cpp
+        apps/events/order_handler.cpp
+        apps/events/hft_eval.cpp
+        apps/init/venue_init.cpp
+        trading/bot/trading_bot.cpp trading/bot/trading_bot_helpers.cpp trading/bot/trading_bot_async.cpp
+        trading/planning/arb_coordinator.cpp
+        trading/registry/instrument_registry.cpp trading/execution/order_executor.cpp
         adapters/common/ws_client.cpp
-        adapters/binance_adapter.cpp adapters/kraken_adapter.cpp
-        adapters/coinbase_adapter.cpp adapters/bybit_adapter.cpp
-        adapters/okx_adapter.cpp adapters/gateio_adapter.cpp
-        adapters/kucoin_adapter.cpp
+        adapters/binance/binance_adapter.cpp adapters/kraken/kraken_adapter.cpp
+        adapters/coinbase/coinbase_adapter.cpp adapters/bybit/bybit_adapter.cpp
+        adapters/okx/okx_adapter.cpp adapters/gateio/gateio_adapter.cpp
+        adapters/kucoin/kucoin_adapter.cpp
+        adapters/okx/okx_in_ws.cpp
+        adapters/okx/okx_out_ws.cpp
+        adapters/coinbase/coinbase_in_ws.cpp
+        adapters/coinbase/coinbase_out_ws.cpp
+        adapters/kraken/kraken_in_ws.cpp
+        adapters/kraken/kraken_out_ws.cpp
+        adapters/bybit/bybit_in_ws.cpp
+        adapters/bybit/bybit_out_ws.cpp
+        adapters/gateio/gateio_in_ws.cpp
+        adapters/gateio/gateio_out_ws.cpp
+        adapters/kucoin/kucoin_in_ws.cpp
+        adapters/kucoin/kucoin_out_ws.cpp
+        adapters/binance_fix/binance_fix_adapter.cpp
+        adapters/binance_fix/binance_fix_order_executor.cpp
     )
     target_include_directories(run_bot PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(run_bot PRIVATE engine_v4 ${COMMON_LIBS})
@@ -281,10 +354,34 @@ if(BUILD_RUN_BOT)
 endif()
 
 # =============================================================================
-# Helper: Simple test linked to engine_v4
+# Helper: Test macros for organized test folders
 # =============================================================================
-function(add_engine_test NAME)
-    add_executable(${NAME} tests/${NAME}.cpp)
+function(add_core_test NAME)
+    add_executable(${NAME} tests/core/${NAME}.cpp)
+    target_include_directories(${NAME} PRIVATE ${COMMON_INCLUDES})
+    target_link_libraries(${NAME} PRIVATE engine_v4 pthread)
+    hft_apply_optimization_flags(${NAME})
+    hft_apply_pgo_flags(${NAME})
+endfunction()
+
+function(add_trading_test NAME)
+    add_executable(${NAME} tests/trading/${NAME}.cpp)
+    target_include_directories(${NAME} PRIVATE ${COMMON_INCLUDES})
+    target_link_libraries(${NAME} PRIVATE engine_v4 pthread)
+    hft_apply_optimization_flags(${NAME})
+    hft_apply_pgo_flags(${NAME})
+endfunction()
+
+function(add_adapter_test NAME)
+    add_executable(${NAME} tests/adapters/${NAME}.cpp)
+    target_include_directories(${NAME} PRIVATE ${COMMON_INCLUDES})
+    target_link_libraries(${NAME} PRIVATE engine_v4 pthread)
+    hft_apply_optimization_flags(${NAME})
+    hft_apply_pgo_flags(${NAME})
+endfunction()
+
+function(add_infra_test NAME)
+    add_executable(${NAME} tests/infra/${NAME}.cpp)
     target_include_directories(${NAME} PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(${NAME} PRIVATE engine_v4 pthread)
     hft_apply_optimization_flags(${NAME})
@@ -295,25 +392,24 @@ endfunction()
 # Benchmarks
 # =============================================================================
 if(BUILD_BENCHMARKS)
-    add_engine_test(bench_engine)
-    add_engine_test(stress_benchmark)
-    add_engine_test(single_tick_profile)
-    add_engine_test(sync_vs_async_bench)
-    # add_engine_test(bench_zero_string)  # Missing test file
+    add_core_test(bench_engine)
+    add_core_test(stress_benchmark)
+    add_core_test(single_tick_profile)
+    add_trading_test(sync_vs_async_bench)
 
-    add_executable(json_benchmark tests/json_benchmark.cpp)
+    add_executable(json_benchmark tests/infra/json_benchmark.cpp)
     target_include_directories(json_benchmark PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(json_benchmark PRIVATE ${COMMON_LIBS})
     hft_apply_optimization_flags(json_benchmark)
 
-    add_executable(adapter_benchmark tests/adapter_benchmark.cpp
-        adapters/binance_adapter.cpp adapters/common/ws_client.cpp)
+    add_executable(adapter_benchmark tests/adapters/adapter_benchmark.cpp
+        adapters/binance/binance_adapter.cpp adapters/common/ws_client.cpp)
     target_include_directories(adapter_benchmark PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(adapter_benchmark PRIVATE engine_v4 ${COMMON_LIBS} pthread)
     hft_apply_optimization_flags(adapter_benchmark)
     hft_apply_pgo_flags(adapter_benchmark)
 
-    add_executable(network_latency_bench tests/network_latency_bench.cpp)
+    add_executable(network_latency_bench tests/infra/network_latency_bench.cpp)
     target_include_directories(network_latency_bench PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(network_latency_bench PRIVATE engine_v4 CURL::libcurl OpenSSL::SSL OpenSSL::Crypto pthread)
     hft_apply_optimization_flags(network_latency_bench)
@@ -325,78 +421,124 @@ endif()
 # =============================================================================
 if(BUILD_TESTS)
     # Core tests
-    add_engine_test(engine_math_test)
-    add_engine_test(comprehensive_engine_validation_test)
-    add_engine_test(integration_dataflow_test)
+    add_core_test(engine_math_test)
+    add_core_test(comprehensive_engine_validation_test)
+    add_core_test(integration_dataflow_test)
+    add_trading_test(risk_gate_test)
+
+    add_executable(async_unwind_test tests/trading/async_unwind_test.cpp
+        trading/bot/trading_bot.cpp trading/bot/trading_bot_helpers.cpp trading/bot/trading_bot_async.cpp
+        trading/registry/instrument_registry.cpp
+        trading/execution/order_executor.cpp
+    )
+    target_include_directories(async_unwind_test PRIVATE ${COMMON_INCLUDES})
+    target_link_libraries(async_unwind_test PRIVATE engine_v4 ${COMMON_LIBS} pthread)
+    hft_apply_optimization_flags(async_unwind_test)
+    hft_apply_pgo_flags(async_unwind_test)
 
     # Depth & exit tests
-    add_engine_test(depth_simulation_test)
-    add_engine_test(exit_logic_test)
+    add_trading_test(depth_simulation_test)
+    add_trading_test(depth_fee_bench)
+    add_trading_test(exit_logic_test)
 
-    # Component tests
-    add_engine_test(instrument_id_registry_test)
-    add_engine_test(seqlock_test)
-    add_engine_test(tsc_timer_test)
-    add_engine_test(numa_allocator_test)
-    add_engine_test(affected_routes_test)
+    # Infra tests
+    add_infra_test(instrument_id_registry_test)
+    add_infra_test(seqlock_test)
+    add_infra_test(tsc_timer_test)
+    add_infra_test(numa_allocator_test)
 
-    # Zero-string hot path tests
-    # add_engine_test(zero_string_validation_test)  # Missing test file
-    add_engine_test(zero_string_negative_test)
-
-    # Venue safety tests
-    add_engine_test(venue_safety_test)
+    # Core tests
+    add_core_test(affected_routes_test)
+    add_core_test(zero_string_negative_test)
+    add_core_test(venue_safety_test)
+    add_core_test(micro_benchmark_test)
 
     # SIMD test (standalone, no engine link needed)
-    add_executable(simd_validation_test tests/simd_validation_test.cpp)
+    add_executable(simd_validation_test tests/core/simd_validation_test.cpp)
     target_include_directories(simd_validation_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/core)
     hft_apply_optimization_flags(simd_validation_test)
 
     # Fast math test (standalone, tests simd_isfinite_4x)
-    add_executable(fast_math_test tests/fast_math_test.cpp)
+    add_executable(fast_math_test tests/core/fast_math_test.cpp)
     target_include_directories(fast_math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/core)
     hft_apply_optimization_flags(fast_math_test)
 
     # WebSocket tests
-    add_executable(ws_client_test tests/ws_client_test.cpp adapters/common/ws_client.cpp)
+    add_executable(ws_client_test tests/adapters/ws_client_test.cpp adapters/common/ws_client.cpp)
     target_include_directories(ws_client_test PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(ws_client_test PRIVATE engine_v4 OpenSSL::SSL OpenSSL::Crypto Boost::headers pthread)
     hft_apply_optimization_flags(ws_client_test)
 
-    add_executable(ws_client_async_test tests/ws_client_async_test.cpp)
+    add_executable(ws_client_async_test tests/adapters/ws_client_async_test.cpp)
     target_include_directories(ws_client_async_test PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(ws_client_async_test PRIVATE engine_v4 OpenSSL::SSL OpenSSL::Crypto Boost::headers pthread)
     hft_apply_optimization_flags(ws_client_async_test)
 
     # Coinbase fee test
-    add_executable(coinbase_fee_test tests/coinbase_fee_test.cpp)
+    add_executable(coinbase_fee_test tests/adapters/coinbase_fee_test.cpp)
     target_include_directories(coinbase_fee_test PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(coinbase_fee_test PRIVATE engine_v4 CURL::libcurl OpenSSL::SSL OpenSSL::Crypto pthread)
     hft_apply_optimization_flags(coinbase_fee_test)
 
     # Individual stream test (tests each exchange separately for freeze debugging)
-    add_executable(individual_stream_test tests/individual_stream_test.cpp
-        adapters/binance_adapter.cpp adapters/kraken_adapter.cpp
-        adapters/coinbase_adapter.cpp adapters/bybit_adapter.cpp
-        adapters/okx_adapter.cpp adapters/gateio_adapter.cpp
-        adapters/kucoin_adapter.cpp)
+    add_executable(individual_stream_test tests/adapters/individual_stream_test.cpp
+        adapters/binance/binance_adapter.cpp adapters/kraken/kraken_adapter.cpp
+        adapters/coinbase/coinbase_adapter.cpp adapters/bybit/bybit_adapter.cpp
+        adapters/okx/okx_adapter.cpp adapters/gateio/gateio_adapter.cpp
+        adapters/kucoin/kucoin_adapter.cpp
+        adapters/okx/okx_in_ws.cpp
+        adapters/okx/okx_out_ws.cpp
+        adapters/coinbase/coinbase_in_ws.cpp
+        adapters/coinbase/coinbase_out_ws.cpp
+        adapters/kraken/kraken_in_ws.cpp
+        adapters/kraken/kraken_out_ws.cpp
+        adapters/bybit/bybit_in_ws.cpp
+        adapters/bybit/bybit_out_ws.cpp
+        adapters/gateio/gateio_in_ws.cpp
+        adapters/gateio/gateio_out_ws.cpp
+        adapters/kucoin/kucoin_in_ws.cpp
+        adapters/kucoin/kucoin_out_ws.cpp)
     target_include_directories(individual_stream_test PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(individual_stream_test PRIVATE engine_v4 ${COMMON_LIBS} pthread)
     hft_apply_optimization_flags(individual_stream_test)
 
     # Multi-stream test (tests multiple exchanges simultaneously for freeze debugging)
-    add_executable(multi_stream_test tests/multi_stream_test.cpp
-        adapters/binance_adapter.cpp adapters/kraken_adapter.cpp
-        adapters/coinbase_adapter.cpp adapters/bybit_adapter.cpp
-        adapters/okx_adapter.cpp adapters/gateio_adapter.cpp
-        adapters/kucoin_adapter.cpp)
+    add_executable(multi_stream_test tests/adapters/multi_stream_test.cpp
+        adapters/binance/binance_adapter.cpp adapters/kraken/kraken_adapter.cpp
+        adapters/coinbase/coinbase_adapter.cpp adapters/bybit/bybit_adapter.cpp
+        adapters/okx/okx_adapter.cpp adapters/gateio/gateio_adapter.cpp
+        adapters/kucoin/kucoin_adapter.cpp
+        adapters/okx/okx_in_ws.cpp
+        adapters/okx/okx_out_ws.cpp
+        adapters/coinbase/coinbase_in_ws.cpp
+        adapters/coinbase/coinbase_out_ws.cpp
+        adapters/kraken/kraken_in_ws.cpp
+        adapters/kraken/kraken_out_ws.cpp
+        adapters/bybit/bybit_in_ws.cpp
+        adapters/bybit/bybit_out_ws.cpp
+        adapters/gateio/gateio_in_ws.cpp
+        adapters/gateio/gateio_out_ws.cpp
+        adapters/kucoin/kucoin_in_ws.cpp
+        adapters/kucoin/kucoin_out_ws.cpp)
     target_include_directories(multi_stream_test PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(multi_stream_test PRIVATE engine_v4 ${COMMON_LIBS} pthread)
     hft_apply_optimization_flags(multi_stream_test)
 
+    # New websocket test (tests adapters/ folder directly)
+    add_executable(new_websocket_test tests/adapters/new_websocket_test.cpp
+        adapters/coinbase/coinbase_adapter.cpp adapters/okx/okx_adapter.cpp
+        adapters/binance/binance_ws_input.cpp
+        adapters/okx/okx_in_ws.cpp
+        adapters/okx/okx_out_ws.cpp
+        adapters/coinbase/coinbase_in_ws.cpp
+        adapters/coinbase/coinbase_out_ws.cpp)
+    target_include_directories(new_websocket_test PRIVATE ${COMMON_INCLUDES})
+    target_link_libraries(new_websocket_test PRIVATE engine_v4 ${COMMON_LIBS} pthread)
+    hft_apply_optimization_flags(new_websocket_test)
+
     # Simdjson parsing tests (all venues)
     foreach(VENUE kraken bybit okx coinbase gateio kucoin)
-        add_executable(${VENUE}_simdjson_test tests/${VENUE}_simdjson_test.cpp)
+        add_executable(${VENUE}_simdjson_test tests/adapters/${VENUE}_simdjson_test.cpp)
         target_include_directories(${VENUE}_simdjson_test PRIVATE ${COMMON_INCLUDES})
         target_link_libraries(${VENUE}_simdjson_test PRIVATE ${COMMON_LIBS})
         hft_apply_optimization_flags(${VENUE}_simdjson_test)
