@@ -5,11 +5,18 @@
 #include "../common/http_client.h"
 #include "../common/fast_parser.h"
 #include "../common/fast_format.h"
+#include "../common/auth/hmac_sha256.h"
 #include "../common/auth/hmac_sha512.h"
-#include "../common/json_helpers.h"
 #include "../common/http_helpers.h"
 #include "../common/rest_helpers.h"
+#include "../common/lock_free_pool.h"
+#include "../common/simdjson_helpers.h"
+#include "../common/ws_constants.h"
+#include "../common/venue_registry.h"
+#include "../common/fee_loader.h"
+#include "../common/time_sync.h"
 #include "utils/logger.h"
+#include "utils/order_payload_log.h"
 #include "utils/timer.h"
 #include "utils/units.h"
 #include "./okx_in_ws.h"
@@ -19,38 +26,22 @@
 #include <iomanip>
 #include <sstream>
 
-using json = nlohmann::json;
 using namespace simdjson;
+using json = nlohmann::json;
 
 namespace adapter {
 
 DEFINE_ADAPTER_TRAMPOLINES(OkxAdapter, okx)
 
-// Thread-local DOM parser: Use fast_json::get_dom_parser() from fast_parser.h
-// base64_encode: Use auth::base64_encode from common/auth/hmac_sha512.h
-
-static std::string hmac_sha256_b64(const std::string& key, const std::string& data) {
-    unsigned char md[EVP_MAX_MD_SIZE];
-    unsigned int md_len = 0;
-    HMAC(EVP_sha256(), key.data(), (int)key.size(),
-         (const unsigned char*)data.data(), data.size(), md, &md_len);
-    return auth::base64_encode(md, md_len);
-}
+// Use common auth function
+using auth::hmac_sha256_b64;
+using auth::hmac_sha256_b64_fast;
 
 void OkxAdapter::configure_ws_client(WsClientAsync& client) {
     client.set_app_ping_payload("ping");
     // OKX limit: 3 requests/sec per IP for WS ops
     client.set_sub_delay_ms(400);
-}
-
-static bool parse_okx_error(const std::string& body, std::string& code, std::string& msg) {
-    auto j = json_helpers::try_parse(body);
-    if (!j) return false;
-    if (j->contains("code"))
-        code = (*j)["code"].get<std::string>();
-    if (j->contains("msg"))
-        msg = (*j)["msg"].get<std::string>();
-    return !code.empty() || !msg.empty();
+    client.set_max_message_bytes(ws::DEFAULT_MAX_MESSAGE_BYTES);
 }
 
 std::string OkxAdapter::iso_timestamp(int64_t ms) {
@@ -71,7 +62,8 @@ std::string OkxAdapter::iso_timestamp(int64_t ms) {
 std::string OkxAdapter::sign_request(const std::string& timestamp, const std::string& method,
                                       const std::string& path, const std::string& body) {
     std::string prehash = timestamp + method + path + body;
-    return hmac_sha256_b64(state_.api_secret, prehash);
+    // Fast HMAC base64: ~130ns (thread-local context reuse)
+    return std::string(hmac_sha256_b64_fast(state_.api_secret, prehash));
 }
 
 std::vector<std::string> OkxAdapter::auth_headers(const std::string& method,
@@ -126,22 +118,34 @@ void OkxAdapter::load_exchange_info(const std::vector<std::string>& symbols) {
     if (!http_helpers::check_http_result(http_get(url.c_str(), {}, resp), resp, 200)) return;
     decay_backoff();
 
-    auto j = json_helpers::try_parse(resp.body);
-    if (!j || (*j)["code"].get<std::string>() != "0") return;
+    // Parse with simdjson DOM
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return;
+
+    std::string_view code_sv;
+    if (doc["code"].get_string().get(code_sv) || code_sv != "0") return;
 
     std::unordered_set<std::string> wanted;
     for (const auto& sym : symbols) wanted.insert(symbol_to_venue(sym));
 
+    dom::array data_arr;
+    if (doc["data"].get_array().get(data_arr)) return;
+
     std::lock_guard<std::mutex> lock(state_.meta_mtx);
-    for (const auto& item : (*j)["data"]) {
-        std::string sym = item["instId"].get<std::string>();
+    for (dom::element item : data_arr) {
+        std::string_view sym_sv;
+        if (item["instId"].get_string().get(sym_sv)) continue;
+        std::string sym(sym_sv);
+
         if (!wanted.empty() && wanted.find(sym) == wanted.end()) continue;
 
         CommonState::InstrumentMeta m;
-        if (item.contains("minSz")) m.min_qty = std::stod(item["minSz"].get<std::string>());
-        if (item.contains("maxLmtSz")) m.max_qty = std::stod(item["maxLmtSz"].get<std::string>());
-        if (item.contains("lotSz")) m.lot_step = std::stod(item["lotSz"].get<std::string>());
-        if (item.contains("tickSz")) m.price_tick = std::stod(item["tickSz"].get<std::string>());
+        m.min_qty = fast_json::dom_get_double_str(item, "minSz");
+        m.max_qty = fast_json::dom_get_double_str(item, "maxLmtSz");
+        m.lot_step = fast_json::dom_get_double_str(item, "lotSz");
+        m.price_tick = fast_json::dom_get_double_str(item, "tickSz");
         state_.meta[sym] = m;
     }
     log_event("okx", "metadata_loaded", "n=%zu", state_.meta.size());
@@ -156,65 +160,21 @@ void OkxAdapter::load_trading_fees() {
     sleep_backoff();
 
     std::string path = "/api/v5/account/trade-fee?instType=SPOT";
-    auto headers = auth_headers("GET", path);
     std::string url = state_.rest_url + path;
+    auto headers = auth_headers("GET", path);
 
-    HttpResponse resp;
-    int ret = http_get(url.c_str(), headers, resp);
-    if (!http_helpers::check_http_result(ret, resp, 200)) {
-        if (resp.status == 401 || resp.status == 403) {
-            std::string code, msg;
-            if (parse_okx_error(resp.body, code, msg)) {
-                log_event("okx", "auth_error", "HTTP %ld code=%s msg=%s",
-                          resp.status, code.c_str(), msg.c_str());
-            } else {
-                log_event("okx", "auth_error", "HTTP %ld: check API key/secret/passphrase + permissions",
-                          resp.status);
-            }
-        } else {
-            std::string code, msg;
-            if (parse_okx_error(resp.body, code, msg)) {
-                log_event("okx", "fees_error", "HTTP %ld code=%s msg=%s",
-                          resp.status, code.c_str(), msg.c_str());
-            } else {
-                log_event("okx", "fees_error", "HTTP %ld: %s",
-                          resp.status, resp.body.substr(0, 200).c_str());
-            }
-        }
-        return;
-    }
+    auto result = load_fees_generic(*this, static_cast<int>(VenueId::OKX),
+                                    url, headers, fee_parsers::okx_parser);
     decay_backoff();
 
-    auto j = json_helpers::try_parse_logged(resp.body, "okx", "fees");
-    if (!j) return;
-
-    std::string code = (*j)["code"].get<std::string>();
-    if (code != "0") {
-        std::string msg = j->contains("msg") ? (*j)["msg"].get<std::string>() : "unknown";
-        log_event("okx", "fees_error", "code=%s msg=%s", code.c_str(), msg.c_str());
-        return;
-    }
-    if (!(*j)["data"].empty()) {
-        auto& item = (*j)["data"][0];
-        state_.taker_fee_bps = std::abs(std::stod(item["taker"].get<std::string>())) * BPS_SCALE;
-        state_.maker_fee_bps = std::abs(std::stod(item["maker"].get<std::string>())) * BPS_SCALE;
-    }
-    if (state_.taker_fee_bps > 0.0) {
-        log_event("okx", "fees_loaded", "taker=%.2f maker=%.2f bps (from API)",
-                  state_.taker_fee_bps, state_.maker_fee_bps);
-    } else {
-        log_warn("okx", "zero_fees", "API returned 0 fees");
+    if (result.success) {
+        state_.maker_fee_bps = result.maker_fee_bps;
+        state_.taker_fee_bps = result.taker_fee_bps;
     }
 }
 
 int64_t OkxAdapter::fetch_server_time_ms() {
-    std::string url = state_.rest_url + "/api/v5/public/time";
-    HttpResponse resp;
-    if (!http_helpers::check_http_result(http_get(url.c_str(), {}, resp), resp, 200)) return 0;
-    auto j = json_helpers::try_parse(resp.body);
-    if (j && (*j)["code"].get<std::string>() == "0" && !(*j)["data"].empty())
-        return std::stoull((*j)["data"][0]["ts"].get<std::string>());
-    return 0;
+    return fetch_server_time_generic(state_.rest_url, VenueId::OKX);
 }
 
 void OkxAdapter::handle_ws_message(std::string_view msg) {
@@ -231,18 +191,42 @@ int OkxAdapter::get_balances_impl(venue_balance_t* out, size_t max, size_t* n) {
         return rest_helpers::clear_count_and_fail(n);
     }
 
-    auto j = json_helpers::try_parse(resp.body);
-    if (!j || (*j)["code"].get<std::string>() != "0") return rest_helpers::clear_count_and_fail(n);
+    // Parse with simdjson DOM
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return rest_helpers::clear_count_and_fail(n);
+
+    std::string_view code_sv;
+    if (doc["code"].get_string().get(code_sv) || code_sv != "0") {
+        return rest_helpers::clear_count_and_fail(n);
+    }
+
+    dom::array data_arr;
+    if (doc["data"].get_array().get(data_arr)) return rest_helpers::clear_count_and_fail(n);
 
     size_t count = 0;
-    for (auto& acc : (*j)["data"]) {
-        for (auto& d : acc["details"]) {
+    for (dom::element acc : data_arr) {
+        dom::array details;
+        if (acc["details"].get_array().get(details)) continue;
+
+        for (dom::element d : details) {
             if (count >= max) break;
-            double free = std::stod(d["availBal"].get<std::string>());
-            double frozen = std::stod(d["frozenBal"].get<std::string>());
+
+            std::string_view avail_sv, frozen_sv;
+            if (d["availBal"].get_string().get(avail_sv)) continue;
+            if (d["frozenBal"].get_string().get(frozen_sv)) continue;
+
+            double free = 0.0, frozen = 0.0;
+            fast_parse::parse_double(avail_sv, free);
+            fast_parse::parse_double(frozen_sv, frozen);
+
             if (free > 0.0 || frozen > 0.0) {
                 out[count].venue_id = state_.venue_id;
-                rest_helpers::safe_strcpy(out[count].currency, d["ccy"].get<std::string>());
+                std::string_view ccy_sv;
+                if (!d["ccy"].get_string().get(ccy_sv)) {
+                    rest_helpers::safe_strcpy(out[count].currency, std::string(ccy_sv));
+                }
                 out[count].free = free;
                 out[count].locked = frozen;
                 out[count].total = free + frozen;
@@ -260,26 +244,141 @@ int OkxAdapter::get_balances_impl(venue_balance_t* out, size_t max, size_t* n) {
 // Parse WS API fill response
 bool OkxAdapter::parse_ws_fill(const std::string& response, const std::string& okx_sym,
                                 const char* side, venue_fill_t* out) {
-    auto j = json_helpers::try_parse(response);
-    // OKX WS response: {"id":"...", "op":"order", "code":"0", "data":[{"ordId":"...", ...}]}
-    if (!j || !j->contains("code") || (*j)["code"].get<std::string>() != "0") return false;
-    if (!j->contains("data") || (*j)["data"].empty()) return false;
+    // Parse with simdjson DOM
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(response);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return false;
 
-    auto& data = (*j)["data"][0];
+    // OKX WS response: {"id":"...", "op":"order", "code":"0", "data":[{"ordId":"...", ...}]}
+    std::string_view code_sv;
+    if (doc["code"].get_string().get(code_sv) || code_sv != "0") return false;
+
+    dom::array data_arr;
+    if (doc["data"].get_array().get(data_arr) || data_arr.size() == 0) return false;
+
+    dom::element data = data_arr.at(0);
     out->venue_id = state_.venue_id;
-    if (data.contains("ordId")) {
-        rest_helpers::safe_strcpy(out->order_id, data["ordId"].get<std::string>());
+
+    std::string_view sv;
+    if (!data["ordId"].get_string().get(sv)) {
+        rest_helpers::safe_strcpy(out->order_id, std::string(sv));
     }
     rest_helpers::safe_strcpy(out->symbol, okx_sym);
     rest_helpers::safe_strcpy(out->side, side);
-    if (data.contains("sz")) {
-        out->size = std::stod(data["sz"].get<std::string>());
+
+    auto parse_field = [&sv](simdjson::dom::element& obj, const char* key, double* out_val) {
+        if (!obj[key].get_string().get(sv)) {
+            fast_parse::parse_double(sv, *out_val);
+            return true;
+        }
+        return false;
+    };
+
+    // Prefer cumulative/filled sizes if present; fall back to request size.
+    double size = 0.0;
+    if (!parse_field(data, "accFillSz", &size)) {
+        parse_field(data, "fillSz", &size);
     }
-    if (data.contains("avgPx") && !data["avgPx"].get<std::string>().empty()) {
-        out->price = std::stod(data["avgPx"].get<std::string>());
+    if (size <= 0.0) {
+        parse_field(data, "sz", &size);
     }
+
+    double price = 0.0;
+    if (!parse_field(data, "avgPx", &price) || price <= 0.0) {
+        parse_field(data, "fillPx", &price);
+    }
+
+    if (size > 0.0) out->size = size;
+    if (price > 0.0) out->price = price;
     out->ts_local = timer::mono_ns();
     return true;
+}
+
+bool OkxAdapter::fetch_order_fill_rest(const std::string& okx_sym, const std::string& order_id,
+                                       venue_fill_t* out, std::string* state_out) {
+    if (!out) return false;
+    if (state_.api_key.empty() || state_.api_secret.empty() || state_.api_passphrase.empty()) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> rest_lock(rest_mutex_);  // REST Safety Contract
+    if (!rest_allow()) {
+        return false;
+    }
+
+    std::string path = "/api/v5/trade/order?ordId=" + order_id + "&instId=" + okx_sym;
+    auto headers = auth_headers("GET", path);
+
+    HttpResponse resp;
+    if (!http_helpers::check_http_result(http_get((state_.rest_url + path).c_str(), headers, resp), resp, 200)) {
+        return false;
+    }
+
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return false;
+
+    std::string_view code_sv;
+    if (doc["code"].get_string().get(code_sv) || code_sv != "0") return false;
+
+    dom::array data_arr;
+    if (doc["data"].get_array().get(data_arr) || data_arr.size() == 0) return false;
+
+    dom::element data = data_arr.at(0);
+    if (state_out) {
+        std::string_view st_sv;
+        if (!data["state"].get_string().get(st_sv)) {
+            *state_out = std::string(st_sv);
+        }
+    }
+
+    std::string_view sv;
+    rest_helpers::safe_strcpy(out->order_id, order_id);
+    rest_helpers::safe_strcpy(out->symbol, okx_sym);
+
+    double acc_fill = 0.0;
+    if (!data["accFillSz"].get_string().get(sv)) {
+        fast_parse::parse_double(sv, acc_fill);
+    } else if (!data["fillSz"].get_string().get(sv)) {
+        fast_parse::parse_double(sv, acc_fill);
+    }
+
+    double avg_px = 0.0;
+    if (!data["avgPx"].get_string().get(sv) && !sv.empty()) {
+        fast_parse::parse_double(sv, avg_px);
+    } else if (!data["fillPx"].get_string().get(sv) && !sv.empty()) {
+        fast_parse::parse_double(sv, avg_px);
+    }
+
+    if (acc_fill > 0.0) out->size = acc_fill;
+    if (avg_px > 0.0) out->price = avg_px;
+    out->venue_id = state_.venue_id;
+    out->ts_local = timer::mono_ns();
+    return true;
+}
+
+bool OkxAdapter::fetch_order_fill_with_retry(const std::string& okx_sym, const std::string& order_id,
+                                             venue_fill_t* out) {
+    if (!out || order_id.empty()) return false;
+
+    constexpr int kMaxAttempts = 3;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        std::string state;
+        if (!fetch_order_fill_rest(okx_sym, order_id, out, &state)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+        if (out->size > 0.0 && out->price > 0.0) {
+            return true;
+        }
+        if (state != "live" && state != "partially_filled") {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return (out->size > 0.0 && out->price > 0.0);
 }
 
 // REST fallback for market orders
@@ -295,23 +394,37 @@ int OkxAdapter::place_market_rest(const std::string& okx_sym, const char* side, 
     std::string body_str(jb.finish());
     std::string path = "/api/v5/trade/order";
     auto headers = auth_headers("POST", path, body_str);
+    if (order_payload_log::enabled()) {
+        order_payload_log::log("okx", "rest", body_str, "market");
+    }
 
     HttpResponse resp;
     if (http_post((state_.rest_url + path).c_str(), headers, body_str, resp) != 0 || resp.status != 200)
         return -1;
     decay_backoff();
 
-    try {
-        auto j = json::parse(resp.body);
-        if (j["code"].get<std::string>() != "0") return -1;
-        out->venue_id = state_.venue_id;
-        rest_helpers::safe_strcpy(out->order_id, j["data"][0]["ordId"].get<std::string>());
-        rest_helpers::safe_strcpy(out->symbol, okx_sym);
-        rest_helpers::safe_strcpy(out->side, side);
-        out->size = qty;
-        out->ts_local = timer::mono_ns();
-        return 0;
-    } catch (...) { return -1; }
+    // Parse with simdjson DOM
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return -1;
+
+    std::string_view code_sv;
+    if (doc["code"].get_string().get(code_sv) || code_sv != "0") return -1;
+
+    dom::array data_arr;
+    if (doc["data"].get_array().get(data_arr) || data_arr.size() == 0) return -1;
+
+    std::string_view ord_id_sv;
+    if (data_arr.at(0)["ordId"].get_string().get(ord_id_sv)) return -1;
+
+    out->venue_id = state_.venue_id;
+    rest_helpers::safe_strcpy(out->order_id, std::string(ord_id_sv));
+    rest_helpers::safe_strcpy(out->symbol, okx_sym);
+    rest_helpers::safe_strcpy(out->side, side);
+    out->size = qty;
+    out->ts_local = timer::mono_ns();
+    return 0;
 }
 
 int OkxAdapter::place_market_impl(const char* symbol, const char* side, double size, venue_fill_t* out) {
@@ -325,30 +438,58 @@ int OkxAdapter::place_market_impl(const char* symbol, const char* side, double s
 
     // Try WebSocket API first for lower latency
     if (ws_out_enabled_.load() && ws_out_ && ws_out_->is_connected()) {
-        std::promise<std::pair<bool, std::string>> promise;
+        std::promise<adapter::OrderResult> promise;
         auto future = promise.get_future();
 
-        ws_out_->place_market_order(okx_sym, side, adj_qty,
-            [&promise](bool success, const std::string& response) {
-                promise.set_value({success, response});
+        ws_out_->place_market_order(okx_sym.c_str(), side, adj_qty,
+            [&promise](const adapter::OrderResult& result) {
+                promise.set_value(result);
             });
 
         // Wait up to 5 seconds for WS response
         if (future.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
-            auto [success, response] = future.get();
-            if (success && parse_ws_fill(response, okx_sym, side, out)) {
-                ws_orders_sent_.fetch_add(1, std::memory_order_relaxed);
-                log_event("okx", "ws_order_ack", "id=%s", out->order_id);
-                return 0;
+            auto result = future.get();
+            if (result.success) {
+                // Copy order ID from result
+                strncpy(out->order_id, result.order_id, sizeof(out->order_id) - 1);
+                out->order_id[sizeof(out->order_id) - 1] = '\0';
+                out->size = result.filled_qty;
+                out->price = result.avg_price;
+                out->venue_id = state_.venue_id;
+
+                if (!(out->size > 0.0 && out->price > 0.0) && out->order_id[0]) {
+                    if (fetch_order_fill_with_retry(okx_sym, out->order_id, out)) {
+                        ws_orders_sent_.fetch_add(1, std::memory_order_relaxed);
+                        log_event("okx", "ws_order_fill", "id=%s", out->order_id);
+                        return 0;
+                    }
+                }
+                if (out->size > 0.0 && out->price > 0.0) {
+                    ws_orders_sent_.fetch_add(1, std::memory_order_relaxed);
+                    log_event("okx", "ws_order_ack", "id=%s", out->order_id);
+                    return 0;
+                }
+                log_event("okx", "ws_order_no_fill", "id=%s", out->order_id);
+                return -1;
             }
         }
         // WS failed or timed out, fall back to REST
-        ws_orders_fallback_.fetch_add(1, std::memory_order_relaxed);
+        state_.ws_orders_fallback.fetch_add(1, std::memory_order_relaxed);
         log_event("okx", "ws_order_fallback", "falling back to REST");
     }
 
     // REST fallback
-    return place_market_rest(okx_sym, side, adj_qty, out);
+    if (place_market_rest(okx_sym, side, adj_qty, out) == 0) {
+        if (!(out->size > 0.0 && out->price > 0.0) && out->order_id[0]) {
+            if (fetch_order_fill_with_retry(okx_sym, out->order_id, out)) {
+                return 0;
+            }
+            log_event("okx", "rest_order_no_fill", "id=%s", out->order_id);
+            return -1;
+        }
+        return (out->size > 0.0 && out->price > 0.0) ? 0 : -1;
+    }
+    return -1;
 }
 
 int OkxAdapter::place_limit_impl(const char* symbol, const char* side, double size, double price, venue_order_t* out) {
@@ -373,25 +514,39 @@ int OkxAdapter::place_limit_impl(const char* symbol, const char* side, double si
 
     std::string path = "/api/v5/trade/order";
     auto headers = auth_headers("POST", path, body_str);
+    if (order_payload_log::enabled()) {
+        order_payload_log::log("okx", "rest", body_str, "limit");
+    }
 
     HttpResponse resp;
     if (http_post((state_.rest_url + path).c_str(), headers, body_str, resp) != 0 || resp.status != 200)
         return -1;
     decay_backoff();
 
-    try {
-        auto j = json::parse(resp.body);
-        if (j["code"].get<std::string>() != "0") return -1;
-        out->venue_id = state_.venue_id;
-        rest_helpers::safe_strcpy(out->order_id, j["data"][0]["ordId"].get<std::string>());
-        rest_helpers::safe_strcpy(out->symbol, okx_sym);
-        rest_helpers::safe_strcpy(out->side, side);
-        rest_helpers::safe_strcpy(out->type, "limit");
-        out->price = price;
-        out->size = adj_qty;
-        out->ts_local = timer::mono_ns();
-        return 0;
-    } catch (...) { return -1; }
+    // Parse with simdjson DOM
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return -1;
+
+    std::string_view code_sv;
+    if (doc["code"].get_string().get(code_sv) || code_sv != "0") return -1;
+
+    dom::array data_arr;
+    if (doc["data"].get_array().get(data_arr) || data_arr.size() == 0) return -1;
+
+    std::string_view ord_id_sv;
+    if (data_arr.at(0)["ordId"].get_string().get(ord_id_sv)) return -1;
+
+    out->venue_id = state_.venue_id;
+    rest_helpers::safe_strcpy(out->order_id, std::string(ord_id_sv));
+    rest_helpers::safe_strcpy(out->symbol, okx_sym);
+    rest_helpers::safe_strcpy(out->side, side);
+    rest_helpers::safe_strcpy(out->type, "limit");
+    out->price = price;
+    out->size = adj_qty;
+    out->ts_local = timer::mono_ns();
+    return 0;
 }
 
 int OkxAdapter::place_ioc_impl(const char* symbol, const char* side, double size, double price, venue_fill_t* out) {
@@ -415,6 +570,9 @@ int OkxAdapter::place_ioc_impl(const char* symbol, const char* side, double size
     std::string body_str(jb.finish());
     std::string path = "/api/v5/trade/order";
     auto headers = auth_headers("POST", path, body_str);
+    if (order_payload_log::enabled()) {
+        order_payload_log::log("okx", "rest", body_str, "ioc");
+    }
 
     HttpResponse resp;
     if (http_post((state_.rest_url + path).c_str(), headers, body_str, resp) != 0 || resp.status != 200) {
@@ -423,25 +581,38 @@ int OkxAdapter::place_ioc_impl(const char* symbol, const char* side, double size
     }
     decay_backoff();
 
-    try {
-        auto j = json::parse(resp.body);
-        if (j["code"].get<std::string>() != "0") {
-            std::string msg = j.contains("msg") ? j["msg"].get<std::string>() : "unknown";
-            log_event("okx", "place_ioc_error", "code=%s msg=%s",
-                      j["code"].get<std::string>().c_str(), msg.c_str());
-            return -1;
-        }
-        out->venue_id = state_.venue_id;
-        rest_helpers::safe_strcpy(out->order_id, j["data"][0]["ordId"].get<std::string>());
-        rest_helpers::safe_strcpy(out->symbol, okx_sym);
-        rest_helpers::safe_strcpy(out->side, side);
-        out->price = price;
-        out->size = adj_qty;  // Requested size; actual fill may be partial
-        out->ts_local = timer::mono_ns();
-        log_event("okx", "place_ioc", "sym=%s side=%s size=%.8f price=%.8f",
-                  okx_sym.c_str(), side, adj_qty, price);
-        return 0;
-    } catch (...) { return -1; }
+    // Parse with simdjson DOM
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return -1;
+
+    std::string_view code_sv;
+    if (doc["code"].get_string().get(code_sv) || code_sv != "0") {
+        std::string_view msg_sv;
+        std::string msg = "unknown";
+        if (!doc["msg"].get_string().get(msg_sv)) msg = std::string(msg_sv);
+        log_event("okx", "place_ioc_error", "code=%.*s msg=%s",
+                  (int)code_sv.size(), code_sv.data(), msg.c_str());
+        return -1;
+    }
+
+    dom::array data_arr;
+    if (doc["data"].get_array().get(data_arr) || data_arr.size() == 0) return -1;
+
+    std::string_view ord_id_sv;
+    if (data_arr.at(0)["ordId"].get_string().get(ord_id_sv)) return -1;
+
+    out->venue_id = state_.venue_id;
+    rest_helpers::safe_strcpy(out->order_id, std::string(ord_id_sv));
+    rest_helpers::safe_strcpy(out->symbol, okx_sym);
+    rest_helpers::safe_strcpy(out->side, side);
+    out->price = price;
+    out->size = adj_qty;  // Requested size; actual fill may be partial
+    out->ts_local = timer::mono_ns();
+    log_event("okx", "place_ioc", "sym=%s side=%s size=%.8f price=%.8f",
+              okx_sym.c_str(), side, adj_qty, price);
+    return 0;
 }
 
 int OkxAdapter::place_fok_impl(const char* symbol, const char* side, double size, double price, venue_fill_t* out) {
@@ -465,6 +636,9 @@ int OkxAdapter::place_fok_impl(const char* symbol, const char* side, double size
     std::string body_str(jb.finish());
     std::string path = "/api/v5/trade/order";
     auto headers = auth_headers("POST", path, body_str);
+    if (order_payload_log::enabled()) {
+        order_payload_log::log("okx", "rest", body_str, "fok");
+    }
 
     HttpResponse resp;
     if (http_post((state_.rest_url + path).c_str(), headers, body_str, resp) != 0 || resp.status != 200) {
@@ -473,26 +647,39 @@ int OkxAdapter::place_fok_impl(const char* symbol, const char* side, double size
     }
     decay_backoff();
 
-    try {
-        auto j = json::parse(resp.body);
-        if (j["code"].get<std::string>() != "0") {
-            // FOK rejected - order could not be completely filled
-            std::string msg = j.contains("msg") ? j["msg"].get<std::string>() : "unknown";
-            log_event("okx", "place_fok_rejected", "sym=%s code=%s msg=%s",
-                      okx_sym.c_str(), j["code"].get<std::string>().c_str(), msg.c_str());
-            return -1;
-        }
-        out->venue_id = state_.venue_id;
-        rest_helpers::safe_strcpy(out->order_id, j["data"][0]["ordId"].get<std::string>());
-        rest_helpers::safe_strcpy(out->symbol, okx_sym);
-        rest_helpers::safe_strcpy(out->side, side);
-        out->price = price;
-        out->size = adj_qty;  // FOK fills completely or not at all
-        out->ts_local = timer::mono_ns();
-        log_event("okx", "place_fok", "sym=%s side=%s size=%.8f price=%.8f",
-                  okx_sym.c_str(), side, adj_qty, price);
-        return 0;
-    } catch (...) { return -1; }
+    // Parse with simdjson DOM
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return -1;
+
+    std::string_view code_sv;
+    if (doc["code"].get_string().get(code_sv) || code_sv != "0") {
+        // FOK rejected - order could not be completely filled
+        std::string_view msg_sv;
+        std::string msg = "unknown";
+        if (!doc["msg"].get_string().get(msg_sv)) msg = std::string(msg_sv);
+        log_event("okx", "place_fok_rejected", "sym=%s code=%.*s msg=%s",
+                  okx_sym.c_str(), (int)code_sv.size(), code_sv.data(), msg.c_str());
+        return -1;
+    }
+
+    dom::array data_arr;
+    if (doc["data"].get_array().get(data_arr) || data_arr.size() == 0) return -1;
+
+    std::string_view ord_id_sv;
+    if (data_arr.at(0)["ordId"].get_string().get(ord_id_sv)) return -1;
+
+    out->venue_id = state_.venue_id;
+    rest_helpers::safe_strcpy(out->order_id, std::string(ord_id_sv));
+    rest_helpers::safe_strcpy(out->symbol, okx_sym);
+    rest_helpers::safe_strcpy(out->side, side);
+    out->price = price;
+    out->size = adj_qty;  // FOK fills completely or not at all
+    out->ts_local = timer::mono_ns();
+    log_event("okx", "place_fok", "sym=%s side=%s size=%.8f price=%.8f",
+              okx_sym.c_str(), side, adj_qty, price);
+    return 0;
 }
 
 int OkxAdapter::cancel_order_impl(const char* order_id) {
@@ -507,8 +694,16 @@ int OkxAdapter::cancel_order_impl(const char* order_id) {
     auto headers = auth_headers("POST", path, body_str);
     HttpResponse resp;
     if (http_post((state_.rest_url + path).c_str(), headers, body_str, resp) != 0) return -1;
-    try { return json::parse(resp.body)["code"].get<std::string>() == "0" ? 0 : -1; }
-    catch (...) { return -1; }
+
+    // Parse with simdjson DOM
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return -1;
+
+    std::string_view code_sv;
+    if (doc["code"].get_string().get(code_sv)) return -1;
+    return code_sv == "0" ? 0 : -1;
 }
 
 int OkxAdapter::get_open_orders_impl(venue_order_t* out, size_t max, size_t* n) {
@@ -521,19 +716,32 @@ int OkxAdapter::get_open_orders_impl(venue_order_t* out, size_t max, size_t* n) 
         return rest_helpers::clear_count_and_fail(n);
     }
 
-    auto j = json_helpers::try_parse(resp.body);
-    if (!j || (*j)["code"].get<std::string>() != "0") return rest_helpers::clear_count_and_fail(n);
+    // Parse with simdjson DOM
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return rest_helpers::clear_count_and_fail(n);
+
+    std::string_view code_sv;
+    if (doc["code"].get_string().get(code_sv) || code_sv != "0") {
+        return rest_helpers::clear_count_and_fail(n);
+    }
+
+    dom::array data_arr;
+    if (doc["data"].get_array().get(data_arr)) return rest_helpers::clear_count_and_fail(n);
 
     size_t count = 0;
-    for (auto& o : (*j)["data"]) {
+    for (dom::element o : data_arr) {
         if (count >= max) break;
         out[count].venue_id = state_.venue_id;
-        rest_helpers::safe_strcpy(out[count].order_id, o["ordId"].get<std::string>());
-        rest_helpers::safe_strcpy(out[count].symbol, o["instId"].get<std::string>());
-        rest_helpers::safe_strcpy(out[count].side, o["side"].get<std::string>());
-        out[count].price = std::stod(o["px"].get<std::string>());
-        out[count].size = std::stod(o["sz"].get<std::string>());
-        out[count].filled = std::stod(o["accFillSz"].get<std::string>());
+
+        std::string_view sv;
+        if (!o["ordId"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].order_id, std::string(sv));
+        if (!o["instId"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].symbol, std::string(sv));
+        if (!o["side"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].side, std::string(sv));
+        if (!o["px"].get_string().get(sv)) fast_parse::parse_double(sv, out[count].price);
+        if (!o["sz"].get_string().get(sv)) fast_parse::parse_double(sv, out[count].size);
+        if (!o["accFillSz"].get_string().get(sv)) fast_parse::parse_double(sv, out[count].filled);
         out[count].ts_local = timer::mono_ns();
         count++;
     }
@@ -545,13 +753,19 @@ int OkxAdapter::get_open_orders_impl(venue_order_t* out, size_t max, size_t* n) 
 // Async Order Implementation (True non-blocking via WS API)
 // =============================================================================
 
+// Context for tracking async order and invoking callback
+// Uses fixed-size buffers to enable lock-free pooling (no std::string allocation)
 struct OkxAsyncOrderContext {
     async_order_t* order;
     on_async_order_cb callback;
     void* user;
-    std::string okx_sym;
-    std::string side;
+    char okx_sym[32];   // Fixed buffer (symbols max ~20 chars)
+    char side[8];       // "buy" or "sell"
+    bool from_pool;     // Track if allocated from pool (for release)
 };
+
+// DRY: Use consolidated lock-free pool template (replaces ~35 lines of manual pool code)
+static LockFreePool<OkxAsyncOrderContext, 32> g_okx_async_pool;
 
 async_order_t* OkxAdapter::place_market_async_impl(const char* symbol, const char* side,
                                                     double size, on_async_order_cb cb, void* user) {
@@ -582,10 +796,19 @@ async_order_t* OkxAdapter::place_market_async_impl(const char* symbol, const cha
     order->submit_time_ns = timer::mono_ns();
     order->user_data = user;
 
-    auto* ctx = new OkxAsyncOrderContext{order, cb, user, okx_sym, side};
+    // Create context (pool-allocated to avoid hot path heap allocation)
+    auto [ctx, from_pool] = g_okx_async_pool.acquire();
+    ctx->from_pool = from_pool;
+    ctx->order = order;
+    ctx->callback = cb;
+    ctx->user = user;
+    strncpy(ctx->okx_sym, okx_sym.c_str(), sizeof(ctx->okx_sym) - 1);
+    ctx->okx_sym[sizeof(ctx->okx_sym) - 1] = '\0';
+    strncpy(ctx->side, side, sizeof(ctx->side) - 1);
+    ctx->side[sizeof(ctx->side) - 1] = '\0';
 
-    ws_out_->place_market_order(okx_sym, side, adj_qty,
-        [this, ctx](bool success, const std::string& response) {
+    ws_out_->place_market_order(okx_sym.c_str(), side, adj_qty,
+        [this, ctx](const adapter::OrderResult& result) {
             const int64_t ts_local = timer::mono_ns();
             ctx->order->complete_time_ns = ts_local;
 
@@ -593,13 +816,27 @@ async_order_t* OkxAdapter::place_market_async_impl(const char* symbol, const cha
             ev.venue_id = state_.venue_id;
             ev.ts_ns_local = ts_local;
             ev.symbol = ctx->okx_sym;
-            ev.side = (ctx->side.size() > 0 && (ctx->side[0] == 'b' || ctx->side[0] == 'B')) ? 1 :
-                      (ctx->side.size() > 0 && (ctx->side[0] == 's' || ctx->side[0] == 'S')) ? -1 : 0;
+            ev.side = (ctx->side[0] == 'b' || ctx->side[0] == 'B') ? 1 :
+                      (ctx->side[0] == 's' || ctx->side[0] == 'S') ? -1 : 0;
 
             bool have_fill = false;
-            if (success && parse_ws_fill(response, ctx->okx_sym, ctx->side.c_str(), &ctx->order->fill)) {
+            if (result.success) {
+                // Copy order info from OrderResult
+                strncpy(ctx->order->fill.order_id, result.order_id, sizeof(ctx->order->fill.order_id) - 1);
+                ctx->order->fill.order_id[sizeof(ctx->order->fill.order_id) - 1] = '\0';
+                ctx->order->fill.size = result.filled_qty;
+                ctx->order->fill.price = result.avg_price;
+                ctx->order->fill.venue_id = state_.venue_id;
+
                 if (ctx->order->fill.order_id[0]) {
                     ev.venue_order_id = ctx->order->fill.order_id;
+                }
+                if (!(ctx->order->fill.size > 0.0 && ctx->order->fill.price > 0.0) &&
+                    ctx->order->fill.order_id[0]) {
+                    venue_fill_t tmp = ctx->order->fill;
+                    if (fetch_order_fill_with_retry(ctx->okx_sym, ctx->order->fill.order_id, &tmp)) {
+                        ctx->order->fill = tmp;
+                    }
                 }
                 have_fill = (ctx->order->fill.size > 0.0 && ctx->order->fill.price > 0.0);
                 if (have_fill) {
@@ -612,10 +849,13 @@ async_order_t* OkxAdapter::place_market_async_impl(const char* symbol, const cha
                     ev.last_fill_price = ctx->order->fill.price;
                     ev.cumulative_quote = ctx->order->fill.size * ctx->order->fill.price;
                 } else {
-                    ev.type = OrderEventType::ACKED;
+                    ctx->order->error_msg = "OKX WS order acknowledged but no fill";
+                    async_order_status_update(ctx->order, ASYNC_ORDER_REJECTED);
+                    ev.type = OrderEventType::REJECTED;
+                    ev.error_code = -2;
                 }
             } else {
-                ctx->order->error_msg = "OKX WS order failed";
+                ctx->order->error_msg = result.error_msg[0] ? result.error_msg : "OKX WS order failed";
                 async_order_status_update(ctx->order, ASYNC_ORDER_REJECTED);
                 ev.type = OrderEventType::REJECTED;
                 ev.error_code = -1;
@@ -626,7 +866,7 @@ async_order_t* OkxAdapter::place_market_async_impl(const char* symbol, const cha
             if (ctx->callback && async_order_status_load(ctx->order) != ASYNC_ORDER_PENDING) {
                 ctx->callback(ctx->order, ctx->user);
             }
-            delete ctx;
+            g_okx_async_pool.release(ctx, ctx->from_pool);
         });
 
     return order;
@@ -642,15 +882,18 @@ async_order_t* OkxAdapter::place_ioc_async_impl(const char* symbol, const char* 
 
 void OkxAdapter::init_ws_order_api() {
     if (!state_.api_key.empty() && !state_.api_secret.empty() &&
-        !state_.api_passphrase.empty() && state_.ioc) {
-        log_info("okx", "ws_out_init", "initializing WS OUT (order) channel");
-        ws_out_ = std::make_unique<OkxWsOut>(
-            state_.api_key,
-            state_.api_secret,
-            state_.api_passphrase
-        );
+        !state_.api_passphrase.empty()) {
+        log_info("okx", "ws_out_init", "initializing WebSocket Order API (CRTP)");
+        ws::OkxOutputConfig cfg;
+        cfg.api_key = state_.api_key;
+        cfg.api_secret = state_.api_secret;
+        cfg.passphrase = state_.api_passphrase;
+        ws_out_ = std::make_unique<ws::OkxWsOutput>();
+        ws_out_->set_okx_config(cfg);
+        ws_out_->on_connect([this](int, bool connected) {
+            ws_out_enabled_.store(connected, std::memory_order_relaxed);
+        });
         ws_out_->start();
-        ws_out_enabled_.store(true, std::memory_order_relaxed);
     }
 }
 

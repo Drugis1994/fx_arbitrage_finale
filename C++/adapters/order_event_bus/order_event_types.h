@@ -21,7 +21,9 @@
 namespace order_bus {
 
 // =============================================================================
-// Venue IDs (must match your venue_types.h)
+// Venue IDs (0-based for array indexing)
+// NOTE: These are DIFFERENT from config.json venue IDs (1-based)!
+//       Use (config_venue_id - 1) to convert to array index.
 // =============================================================================
 enum VenueId : int32_t {
     VENUE_BINANCE  = 0,

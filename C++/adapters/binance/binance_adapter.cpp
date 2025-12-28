@@ -6,19 +6,26 @@
 #include "../common/http_client.h"
 #include "../common/fast_parser.h"
 #include "../common/fast_format.h"
-#include "../common/json_helpers.h"
 #include "../common/http_helpers.h"
 #include "../common/rest_helpers.h"
+#include "../common/lock_free_pool.h"
+#include "../common/simdjson_helpers.h"
+#include "../common/ws_constants.h"
 #include "utils/logger.h"
+#include "utils/order_payload_log.h"
 #include "utils/timer.h"
 #include "registry/symbol_limits_registry.h"
 #include <nlohmann/json.hpp>
+#include <chrono>
 #include <thread>
 
 using json = nlohmann::json;
 using namespace simdjson;
 
 namespace adapter {
+namespace {
+constexpr size_t kMaxWsMessageBytes = ws::DEFAULT_MAX_MESSAGE_BYTES;
+}
 
 size_t BinanceAdapter::depth_snapshot_limit() const {
     size_t limit = state_.depth_levels > 0 ? static_cast<size_t>(state_.depth_levels) : 50;
@@ -53,57 +60,105 @@ void BinanceAdapter::fetch_book_snapshot(const std::string& bn_sym) {
     }
     decay_backoff();
 
-    auto j = json_helpers::try_parse_logged(resp.body, "binance", "depth_snapshot");
-    if (!j || !j->contains("lastUpdateId") || !j->contains("bids") || !j->contains("asks")) {
+    // Parse with simdjson DOM
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) {
+        log_event("binance", "depth_snapshot_parse_error", "JSON parse failed");
         return;
     }
 
-    uint64_t last_id = (*j)["lastUpdateId"].get<uint64_t>();
+    uint64_t last_id = 0;
+    if (doc["lastUpdateId"].get_uint64().get(last_id)) return;
 
-    // Parse into local containers
-    flat_book::bids_t parsed_bids;
-    flat_book::asks_t parsed_asks;
-    if ((*j)["bids"].is_array()) {
-        for (const auto& lvl : (*j)["bids"]) {
-            if (!lvl.is_array() || lvl.size() < 2) continue;
-            double px = 0.0, qty = 0.0;
-            if (lvl[0].is_string()) {
-                const auto& sv = lvl[0].get_ref<const std::string&>();
-                fast_parse::parse_double(sv, px);
-            }
-            if (lvl[1].is_string()) {
-                const auto& sv = lvl[1].get_ref<const std::string&>();
-                fast_parse::parse_double(sv, qty);
-            }
-            if (qty > 0.0) parsed_bids[px] = qty;
-        }
-    }
-    if ((*j)["asks"].is_array()) {
-        for (const auto& lvl : (*j)["asks"]) {
-            if (!lvl.is_array() || lvl.size() < 2) continue;
-            double px = 0.0, qty = 0.0;
-            if (lvl[0].is_string()) {
-                const auto& sv = lvl[0].get_ref<const std::string&>();
-                fast_parse::parse_double(sv, px);
-            }
-            if (lvl[1].is_string()) {
-                const auto& sv = lvl[1].get_ref<const std::string&>();
-                fast_parse::parse_double(sv, qty);
-            }
-            if (qty > 0.0) parsed_asks[px] = qty;
-        }
-    }
+    dom::array bids_arr, asks_arr;
+    if (doc["bids"].get_array().get(bids_arr)) return;
+    if (doc["asks"].get_array().get(asks_arr)) return;
 
-    bool snap_ready = !parsed_bids.empty() && !parsed_asks.empty();
-    size_t n_bids = parsed_bids.size();
-    size_t n_asks = parsed_asks.size();
+    // Parse and apply to book
+    size_t n_bids = 0, n_asks = 0;
+    bool snap_ready = false;
 
     {
         std::lock_guard<std::mutex> lock(state_.books_mtx);
         auto& book = state_.get_or_create_book(bn_sym);
         auto& back = book.begin_write();
-        back.bids.swap(parsed_bids);
-        back.asks.swap(parsed_asks);
+        back.bids.clear();
+        back.asks.clear();
+
+#if USE_SLOT_ORDERBOOK
+        // Slot-based: get tick info and convert prices to ticks
+        // Use canonical symbol for tick lookup
+        const auto* entry = state_.sym_cache.lookup(bn_sym);
+        const char* canonical = entry ? entry->canonical : bn_sym.c_str();
+        tick::TickInfo info = tick::get_info(canonical);
+        if (!info.supported) {
+            // Try venue symbol format
+            info = tick::get_info(bn_sym.c_str());
+        }
+        if (info.supported) {
+            back.set_tick_info(info);
+            book.set_tick_info(info);
+        }
+
+        for (dom::element lvl : bids_arr) {
+            dom::array lvl_arr;
+            if (lvl.get_array().get(lvl_arr) || lvl_arr.size() < 2) continue;
+            double px = 0.0, qty = 0.0;
+            std::string_view px_sv, qty_sv;
+            if (!lvl_arr.at(0).get_string().get(px_sv)) fast_parse::parse_double(px_sv, px);
+            if (!lvl_arr.at(1).get_string().get(qty_sv)) fast_parse::parse_double(qty_sv, qty);
+            if (qty > 0.0 && info.supported) {
+                int64_t tick_val = tick::bid_to_tick(px, info.tick_recip);
+                back.set_bid(tick_val, qty);
+                n_bids++;
+            }
+        }
+
+        for (dom::element lvl : asks_arr) {
+            dom::array lvl_arr;
+            if (lvl.get_array().get(lvl_arr) || lvl_arr.size() < 2) continue;
+            double px = 0.0, qty = 0.0;
+            std::string_view px_sv, qty_sv;
+            if (!lvl_arr.at(0).get_string().get(px_sv)) fast_parse::parse_double(px_sv, px);
+            if (!lvl_arr.at(1).get_string().get(qty_sv)) fast_parse::parse_double(qty_sv, qty);
+            if (qty > 0.0 && info.supported) {
+                int64_t tick_val = tick::ask_to_tick(px, info.tick_recip);
+                back.set_ask(tick_val, qty);
+                n_asks++;
+            }
+        }
+#else
+        // flat_map: direct price insertion
+        for (dom::element lvl : bids_arr) {
+            dom::array lvl_arr;
+            if (lvl.get_array().get(lvl_arr) || lvl_arr.size() < 2) continue;
+            double px = 0.0, qty = 0.0;
+            std::string_view px_sv, qty_sv;
+            if (!lvl_arr.at(0).get_string().get(px_sv)) fast_parse::parse_double(px_sv, px);
+            if (!lvl_arr.at(1).get_string().get(qty_sv)) fast_parse::parse_double(qty_sv, qty);
+            if (qty > 0.0) {
+                back.bids[px] = qty;
+                n_bids++;
+            }
+        }
+
+        for (dom::element lvl : asks_arr) {
+            dom::array lvl_arr;
+            if (lvl.get_array().get(lvl_arr) || lvl_arr.size() < 2) continue;
+            double px = 0.0, qty = 0.0;
+            std::string_view px_sv, qty_sv;
+            if (!lvl_arr.at(0).get_string().get(px_sv)) fast_parse::parse_double(px_sv, px);
+            if (!lvl_arr.at(1).get_string().get(qty_sv)) fast_parse::parse_double(qty_sv, qty);
+            if (qty > 0.0) {
+                back.asks[px] = qty;
+                n_asks++;
+            }
+        }
+#endif
+
+        snap_ready = n_bids > 0 && n_asks > 0;
         back.update_id = last_id;
         back.ready = snap_ready;
         book.end_write();
@@ -220,6 +275,7 @@ void BinanceAdapter::init_extra_state(const venue_config_t* /*cfg*/) {
     }
 
     // Initialize FIX order executor if use_fix is enabled
+#if USE_BINANCE_FIX
     if (state_.use_fix) {
         if (state_.ed25519_private_key.empty()) {
             log_error("binance", "fix_init", "FIX requires Ed25519 key - use_fix disabled");
@@ -243,11 +299,42 @@ void BinanceAdapter::init_extra_state(const venue_config_t* /*cfg*/) {
             }
         }
     }
+#endif
 }
 
 void BinanceAdapter::configure_ws_client(WsClientAsync& client) {
     // Binance spot limit: 5 incoming messages/sec (includes subscribe frames)
     client.set_sub_delay_ms(250);
+    client.set_max_message_bytes(kMaxWsMessageBytes);
+
+    if (!ws_api_ && !state_.api_key.empty() && !state_.api_secret.empty() && state_.ioc) {
+        ws_api_ = std::make_unique<BinanceWsApi>(
+            *state_.ioc,
+            state_.api_key,
+            state_.api_secret,
+            state_.ed25519_private_key
+        );
+        ws_api_->connect();
+        ws_api_enabled_.store(true, std::memory_order_relaxed);
+        log_event("binance", "ws_api_init", "ws-api order channel enabled");
+    }
+}
+
+int BinanceAdapter::connect_impl(const char** symbols, size_t n_symbols, int channels) {
+    int rc = BaseAdapter<BinanceAdapter>::connect_impl(symbols, n_symbols, channels);
+    if (rc != 0) return rc;
+
+    if ((channels & CHANNEL_ORDERS) == 0) {
+        log_event("binance", "user_ws_skip", "CHANNEL_ORDERS not set");
+        return rc;
+    }
+    if (state_.api_key.empty()) {
+        log_event("binance", "user_ws_skip", "missing api_key");
+        return rc;
+    }
+
+    start_user_ws();
+    return rc;
 }
 
 // =============================================================================
@@ -349,8 +436,17 @@ void BinanceAdapter::load_exchange_info(const std::vector<std::string>& symbols)
     }
     decay_backoff();
 
-    auto j = json_helpers::try_parse_logged(resp.body, "binance", "exchangeInfo");
-    if (!j || !j->contains("symbols")) return;
+    // Parse with simdjson DOM
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) {
+        log_event("binance", "exchangeInfo_parse_error", "JSON parse failed");
+        return;
+    }
+
+    dom::array symbols_arr;
+    if (doc["symbols"].get_array().get(symbols_arr)) return;
 
     std::unordered_set<std::string> wanted;
     for (const auto& sym : symbols) {
@@ -358,25 +454,26 @@ void BinanceAdapter::load_exchange_info(const std::vector<std::string>& symbols)
     }
 
     std::lock_guard<std::mutex> lock(state_.meta_mtx);
-    for (const auto& sym_info : (*j)["symbols"]) {
-        if (!sym_info.contains("symbol")) continue;
-        std::string sym = sym_info["symbol"].get<std::string>();
+    for (dom::element sym_info : symbols_arr) {
+        std::string_view sym_sv;
+        if (sym_info["symbol"].get_string().get(sym_sv)) continue;
+        std::string sym(sym_sv);
         if (!wanted.empty() && wanted.find(sym) == wanted.end()) continue;
 
         CommonState::InstrumentMeta m;
-        if (sym_info.contains("filters")) {
-            for (const auto& f : sym_info["filters"]) {
-                if (!f.contains("filterType")) continue;
-                std::string ft = f["filterType"].get<std::string>();
-                if (ft == "LOT_SIZE") {
-                    m.min_qty = std::stod(f["minQty"].get<std::string>());
-                    m.max_qty = std::stod(f["maxQty"].get<std::string>());
-                    m.lot_step = std::stod(f["stepSize"].get<std::string>());
-                } else if (ft == "PRICE_FILTER") {
-                    m.price_tick = std::stod(f["tickSize"].get<std::string>());
-                } else if (ft == "NOTIONAL" || ft == "MIN_NOTIONAL") {
-                    if (f.contains("minNotional"))
-                        m.min_notional = std::stod(f["minNotional"].get<std::string>());
+        dom::array filters;
+        if (!sym_info["filters"].get_array().get(filters)) {
+            for (dom::element f : filters) {
+                std::string_view ft_sv;
+                if (f["filterType"].get_string().get(ft_sv)) continue;
+                if (ft_sv == "LOT_SIZE") {
+                    m.min_qty = fast_json::dom_get_double_str(f, "minQty");
+                    m.max_qty = fast_json::dom_get_double_str(f, "maxQty");
+                    m.lot_step = fast_json::dom_get_double_str(f, "stepSize");
+                } else if (ft_sv == "PRICE_FILTER") {
+                    m.price_tick = fast_json::dom_get_double_str(f, "tickSize");
+                } else if (ft_sv == "NOTIONAL" || ft_sv == "MIN_NOTIONAL") {
+                    m.min_notional = fast_json::dom_get_double_str(f, "minNotional");
                 }
             }
         }
@@ -423,13 +520,17 @@ void BinanceAdapter::load_trading_fees() {
     }
     decay_backoff();
 
-    auto j = json_helpers::try_parse(resp.body);
-    if (!j) return;
+    // Parse with simdjson DOM
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return;
 
-    if (j->contains("takerCommission"))
-        state_.taker_fee_bps = (*j)["takerCommission"].get<double>();
-    if (j->contains("makerCommission"))
-        state_.maker_fee_bps = (*j)["makerCommission"].get<double>();
+    double taker = 0, maker = 0;
+    (void)doc["takerCommission"].get_double().get(taker);
+    (void)doc["makerCommission"].get_double().get(maker);
+    state_.taker_fee_bps = taker;
+    state_.maker_fee_bps = maker;
 
     if (state_.taker_fee_bps > 0.0) {
         log_event("binance", "fees_loaded", "taker=%.2f maker=%.2f bps (from API)",
@@ -449,60 +550,91 @@ int64_t BinanceAdapter::fetch_server_time_ms() {
     if (!http_helpers::check_http_result(ret, resp, 200, [this]{ backoff_on_429(); })) {
         return 0;
     }
-    auto j = json_helpers::try_parse(resp.body);
-    if (j && j->contains("serverTime")) {
-        return (*j)["serverTime"].get<int64_t>();
-    }
+
+    // Parse with simdjson DOM
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return 0;
+
+    int64_t server_time = 0;
+    if (!doc["serverTime"].get_int64().get(server_time)) return server_time;
     return 0;
 }
 
 // =============================================================================
 // User Stream Handler
 // =============================================================================
-void BinanceAdapter::handle_user_stream(std::string_view event_type, const json& data) {
+void BinanceAdapter::handle_user_stream(std::string_view event_type, dom::element& data) {
+    // Helper lambdas for simdjson DOM access
+    auto get_str = [](dom::element& e, const char* key) -> std::string {
+        std::string_view sv;
+        if (!e[key].get_string().get(sv)) return std::string(sv);
+        return {};
+    };
+    auto get_str_or = [](dom::element& e, const char* key, const char* def) -> std::string {
+        std::string_view sv;
+        if (!e[key].get_string().get(sv)) return std::string(sv);
+        return def;
+    };
+    auto get_i64 = [](dom::element& e, const char* key) -> int64_t {
+        int64_t val = 0;
+        (void)e[key].get_int64().get(val);
+        return val;
+    };
+    auto get_u64 = [](dom::element& e, const char* key) -> uint64_t {
+        uint64_t val = 0;
+        (void)e[key].get_uint64().get(val);
+        return val;
+    };
+
     if (event_type == "outboundAccountPosition" && state_.cb_balance) {
-        for (auto& b : data["B"]) {
-            venue_balance_t bal{};
-            bal.venue_id = state_.venue_id;
-            rest_helpers::safe_strcpy(bal.currency, b["a"].get<std::string>());
-            bal.free = std::stod(b["f"].get<std::string>());
-            bal.locked = std::stod(b["l"].get<std::string>());
-            bal.total = bal.free + bal.locked;
-            bal.ts_local = timer::mono_ns();
-            state_.cb_balance(&bal, state_.cb_balance_user);
+        dom::array balances;
+        if (!data["B"].get_array().get(balances)) {
+            for (dom::element b : balances) {
+                venue_balance_t bal{};
+                bal.venue_id = state_.venue_id;
+                std::string_view currency;
+                if (!b["a"].get_string().get(currency))
+                    rest_helpers::safe_strcpy(bal.currency, std::string(currency));
+                bal.free = fast_json::dom_get_double_str(b, "f");
+                bal.locked = fast_json::dom_get_double_str(b, "l");
+                bal.total = bal.free + bal.locked;
+                bal.ts_local = timer::mono_ns();
+                state_.cb_balance(&bal, state_.cb_balance_user);
+            }
         }
     }
     else if (event_type == "executionReport") {
         if (state_.cb_order) {
             venue_order_t order{};
             order.venue_id = state_.venue_id;
-            snprintf(order.order_id, sizeof(order.order_id), "%lld",
-                     (long long)data["i"].get<int64_t>());
-            rest_helpers::safe_strcpy(order.client_order_id, data["c"].get<std::string>());
-            rest_helpers::safe_strcpy(order.symbol, data["s"].get<std::string>());
-            rest_helpers::safe_strcpy(order.side, data["S"].get<std::string>());
-            rest_helpers::safe_strcpy(order.type, data["o"].get<std::string>());
-            rest_helpers::safe_strcpy(order.status, data["X"].get<std::string>());
-            order.price = std::stod(data["p"].get<std::string>());
-            order.size = std::stod(data["q"].get<std::string>());
-            order.filled = std::stod(data["z"].get<std::string>());
+            snprintf(order.order_id, sizeof(order.order_id), "%lld", (long long)get_i64(data, "i"));
+            rest_helpers::safe_strcpy(order.client_order_id, get_str(data, "c"));
+            rest_helpers::safe_strcpy(order.symbol, get_str(data, "s"));
+            rest_helpers::safe_strcpy(order.side, get_str(data, "S"));
+            rest_helpers::safe_strcpy(order.type, get_str(data, "o"));
+            rest_helpers::safe_strcpy(order.status, get_str(data, "X"));
+            order.price = fast_json::dom_get_double_str(data, "p");
+            order.size = fast_json::dom_get_double_str(data, "q");
+            order.filled = fast_json::dom_get_double_str(data, "z");
             order.ts_local = timer::mono_ns();
             state_.cb_order(&order, state_.cb_order_user);
         }
-        if (state_.cb_fill && data["x"].get<std::string>() == "TRADE") {
+
+        std::string exec_type_str = get_str(data, "x");
+        if (state_.cb_fill && exec_type_str == "TRADE") {
             venue_fill_t fill{};
             fill.venue_id = state_.venue_id;
-            snprintf(fill.order_id, sizeof(fill.order_id), "%lld",
-                     (long long)data["i"].get<int64_t>());
-            snprintf(fill.trade_id, sizeof(fill.trade_id), "%lld",
-                     (long long)data["t"].get<int64_t>());
-            rest_helpers::safe_strcpy(fill.symbol, data["s"].get<std::string>());
-            rest_helpers::safe_strcpy(fill.side, data["S"].get<std::string>());
-            fill.price = std::stod(data["L"].get<std::string>());
-            fill.size = std::stod(data["l"].get<std::string>());
-            fill.commission = std::stod(data["n"].get<std::string>());
-            rest_helpers::safe_strcpy(fill.commission_asset, data["N"].get<std::string>());
-            fill.ts_exchange = data["T"].get<uint64_t>() * 1000000ULL;
+            snprintf(fill.order_id, sizeof(fill.order_id), "%lld", (long long)get_i64(data, "i"));
+            snprintf(fill.trade_id, sizeof(fill.trade_id), "%lld", (long long)get_i64(data, "t"));
+            rest_helpers::safe_strcpy(fill.symbol, get_str(data, "s"));
+            rest_helpers::safe_strcpy(fill.side, get_str(data, "S"));
+            fill.price = fast_json::dom_get_double_str(data, "L");
+            fill.size = fast_json::dom_get_double_str(data, "l");
+            fill.commission = fast_json::dom_get_double_str(data, "n");
+            rest_helpers::safe_strcpy(fill.commission_asset, get_str(data, "N"));
+            fill.ts_exchange = get_u64(data, "T") * 1000000ULL;
             fill.ts_local = timer::mono_ns();
             state_.cb_fill(&fill, state_.cb_fill_user);
         }
@@ -510,26 +642,27 @@ void BinanceAdapter::handle_user_stream(std::string_view event_type, const json&
         // OrderEvent mapping (Binance executionReport):
         // c=clientOrderId i=orderId X=status x=execType z=cumQty Z=cumQuote l=lastQty L=lastPx
         // s=symbol S=side n=commission
-        const std::string client_id = data.value("c", std::string());
-        const std::string symbol = data.value("s", std::string());
-        const std::string side_str = data.value("S", std::string());
+        std::string client_id = get_str_or(data, "c", "");
+        std::string symbol = get_str_or(data, "s", "");
+        std::string side_str = get_str_or(data, "S", "");
 
         std::string venue_id_str;
-        if (data.contains("i")) {
-            venue_id_str = std::string(fast_fmt::i64(data["i"].get<int64_t>()));
+        int64_t order_id = 0;
+        if (!data["i"].get_int64().get(order_id)) {
+            venue_id_str = std::string(fast_fmt::i64(order_id));
         }
-        double cum_qty = std::stod(data.value("z", std::string("0")));
-        double cum_quote = std::stod(data.value("Z", std::string("0")));
-        double last_qty = std::stod(data.value("l", std::string("0")));
-        double last_price = std::stod(data.value("L", std::string("0")));
+        double cum_qty = fast_json::dom_get_double_str(data, "z");
+        double cum_quote = fast_json::dom_get_double_str(data, "Z");
+        double last_qty = fast_json::dom_get_double_str(data, "l");
+        double last_price = fast_json::dom_get_double_str(data, "L");
         double avg_price = (cum_qty > 0.0) ? (cum_quote / cum_qty) : 0.0;
-        double orig_qty = std::stod(data.value("q", std::string("0")));
+        double orig_qty = fast_json::dom_get_double_str(data, "q");
         double remaining_qty = (orig_qty > 0.0) ? (orig_qty - cum_qty) : 0.0;
         if (remaining_qty < 0.0) remaining_qty = 0.0;
-        double commission = std::stod(data.value("n", std::string("0")));
+        double commission = fast_json::dom_get_double_str(data, "n");
 
-        const std::string status = data.value("X", std::string());
-        const std::string exec_type = data.value("x", std::string());
+        std::string status = get_str_or(data, "X", "");
+        std::string exec_type = get_str_or(data, "x", "");
 
         OrderEvent ev{};
         ev.venue_id = state_.venue_id;
@@ -548,8 +681,9 @@ void BinanceAdapter::handle_user_stream(std::string_view event_type, const json&
             char c = side_str[0];
             ev.side = (c == 'B' || c == 'b') ? 1 : (c == 'S' || c == 's') ? -1 : 0;
         }
-        if (data.contains("E")) {
-            ev.ts_ns_exchange = static_cast<int64_t>(data["E"].get<uint64_t>()) * 1000000LL;
+        uint64_t event_time = 0;
+        if (!data["E"].get_uint64().get(event_time)) {
+            ev.ts_ns_exchange = static_cast<int64_t>(event_time) * 1000000LL;
         }
 
         bool publish = true;
@@ -575,6 +709,190 @@ void BinanceAdapter::handle_user_stream(std::string_view event_type, const json&
 }
 
 // =============================================================================
+// Binance User Data Stream (orders + balance)
+// =============================================================================
+std::string BinanceAdapter::build_user_ws_url(const std::string& listen_key) const {
+    std::string url = state_.ws_url;
+    size_t scheme_pos = url.find("://");
+    size_t path_pos = (scheme_pos == std::string::npos) ? std::string::npos
+                                                        : url.find('/', scheme_pos + 3);
+    if (path_pos != std::string::npos) {
+        url = url.substr(0, path_pos);
+    }
+    if (url.back() != '/') url += '/';
+    url += "ws/";
+    url += listen_key;
+    return url;
+}
+
+bool BinanceAdapter::fetch_listen_key(std::string* out) {
+    if (!out || state_.api_key.empty()) return false;
+    if (!rest_allow()) return false;
+    sleep_backoff();
+
+    std::vector<std::string> headers = {api_header_};
+    HttpResponse resp;
+    std::string url = state_.rest_url + "/api/v3/userDataStream";
+    if (!http_helpers::check_http_result(http_post(url, headers, "", resp), resp, 200)) {
+        log_event("binance", "listenKey_failed", "status=%ld", resp.status);
+        return false;
+    }
+    decay_backoff();
+
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return false;
+
+    std::string_view key_sv;
+    if (doc["listenKey"].get_string().get(key_sv)) return false;
+    if (key_sv.empty()) return false;
+    *out = std::string(key_sv);
+    return true;
+}
+
+bool BinanceAdapter::keepalive_listen_key(const std::string& listen_key) {
+    if (listen_key.empty() || state_.api_key.empty()) return false;
+    if (!rest_allow()) return false;
+    sleep_backoff();
+
+    std::vector<std::string> headers = {api_header_};
+    HttpResponse resp;
+    std::string url = state_.rest_url + "/api/v3/userDataStream?listenKey=" + listen_key;
+    if (!http_helpers::check_http_result(http_put(url, headers, "", resp), resp, 200)) {
+        log_event("binance", "listenKey_keepalive_failed", "status=%ld", resp.status);
+        return false;
+    }
+    decay_backoff();
+    return true;
+}
+
+bool BinanceAdapter::close_listen_key(const std::string& listen_key) {
+    if (listen_key.empty() || state_.api_key.empty()) return false;
+    if (!rest_allow()) return false;
+    sleep_backoff();
+
+    std::vector<std::string> headers = {api_header_};
+    HttpResponse resp;
+    std::string url = state_.rest_url + "/api/v3/userDataStream?listenKey=" + listen_key;
+    if (!http_helpers::check_http_result(http_delete(url.c_str(), headers, resp), resp, 200)) {
+        log_event("binance", "listenKey_close_failed", "status=%ld", resp.status);
+        return false;
+    }
+    decay_backoff();
+    return true;
+}
+
+void BinanceAdapter::start_user_ws_keepalive() {
+    if (user_ws_keepalive_running_.exchange(true, std::memory_order_relaxed)) return;
+    user_ws_keepalive_thread_ = std::thread([this]() {
+        while (user_ws_keepalive_running_.load(std::memory_order_relaxed)) {
+            for (int i = 0; i < user_ws_keepalive_sec_; ++i) {
+                if (!user_ws_keepalive_running_.load(std::memory_order_relaxed)) return;
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+            }
+            if (!user_ws_keepalive_running_.load(std::memory_order_relaxed)) break;
+
+            std::string key;
+            {
+                std::lock_guard<std::mutex> lock(user_ws_mtx_);
+                key = user_listen_key_;
+            }
+            if (!key.empty()) {
+                std::lock_guard<std::mutex> lock(rest_mutex_);
+                if (!keepalive_listen_key(key)) {
+                    log_warn("binance", "listenKey_keepalive", "refresh failed");
+                }
+            }
+        }
+    });
+}
+
+void BinanceAdapter::stop_user_ws_keepalive() {
+    if (!user_ws_keepalive_running_.exchange(false, std::memory_order_relaxed)) return;
+    if (user_ws_keepalive_thread_.joinable()) {
+        user_ws_keepalive_thread_.join();
+    }
+}
+
+void BinanceAdapter::start_user_ws() {
+    if (user_ws_running_.exchange(true, std::memory_order_relaxed)) return;
+    if (!state_.ioc) {
+        log_event("binance", "user_ws_skip", "no io_context");
+        user_ws_running_.store(false, std::memory_order_relaxed);
+        return;
+    }
+    if (state_.api_key.empty()) {
+        log_event("binance", "user_ws_skip", "missing api_key");
+        user_ws_running_.store(false, std::memory_order_relaxed);
+        return;
+    }
+
+    std::string listen_key;
+    {
+        std::lock_guard<std::mutex> lock(rest_mutex_);
+        if (!fetch_listen_key(&listen_key)) {
+            log_event("binance", "user_ws_skip", "listenKey fetch failed");
+            user_ws_running_.store(false, std::memory_order_relaxed);
+            return;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(user_ws_mtx_);
+        user_listen_key_ = listen_key;
+    }
+
+    std::string ws_url = build_user_ws_url(listen_key);
+    user_ws_client_ = std::make_shared<WsClientAsync>(
+        *state_.ioc,
+        ws_url,
+        [this](std::string_view msg) { handle_ws_message(msg); },
+        [this](std::string_view err) {
+            user_ws_connected_.store(false, std::memory_order_relaxed);
+            log_event("binance", "user_ws_error", "%.*s", (int)err.size(), err.data());
+        }
+    );
+
+    user_ws_client_->set_ping_interval(state_.ws_ping_sec);
+    user_ws_client_->set_max_message_bytes(kMaxWsMessageBytes);
+    user_ws_client_->set_on_connect([this]() {
+        user_ws_connected_.store(true, std::memory_order_relaxed);
+        log_event("binance", "user_ws_connected", "ok");
+    });
+    user_ws_connected_.store(false, std::memory_order_relaxed);
+    user_ws_client_->start();
+    start_user_ws_keepalive();
+    log_event("binance", "user_ws_start", "url=%s", ws_url.c_str());
+}
+
+void BinanceAdapter::stop_user_ws() {
+    if (!user_ws_running_.exchange(false, std::memory_order_relaxed)) return;
+
+    stop_user_ws_keepalive();
+
+    {
+        std::lock_guard<std::mutex> lock(user_ws_mtx_);
+        if (user_ws_client_) {
+            user_ws_client_->stop();
+            user_ws_client_.reset();
+        }
+    }
+    user_ws_connected_.store(false, std::memory_order_relaxed);
+
+    std::string key;
+    {
+        std::lock_guard<std::mutex> lock(user_ws_mtx_);
+        key = user_listen_key_;
+        user_listen_key_.clear();
+    }
+    if (!key.empty()) {
+        std::lock_guard<std::mutex> lock(rest_mutex_);
+        close_listen_key(key);
+    }
+}
+
+// =============================================================================
 // WebSocket Message Handler (HOT PATH)
 // =============================================================================
 void BinanceAdapter::handle_ws_message(std::string_view msg) {
@@ -585,9 +903,12 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
         state_.cb_message(state_.venue_id, msg_copy.c_str(), state_.cb_message_user);
     }
 
+    // Zero-allocation: reuse thread-local pre-padded buffer
     auto& parser = fast_json::get_parser();
-    padded_string padded(msg.data(), msg.size());
-    auto doc_result = parser.iterate(padded);
+    auto& ws_buf = fast_json::get_ws_buffer();
+    const char* buf_ptr = ws_buf.prepare(msg);
+    size_t buf_cap = ws_buf.capacity();
+    auto doc_result = parser.iterate(buf_ptr, msg.size(), buf_cap);
     if (doc_result.error()) return;
     auto doc = std::move(doc_result).value_unsafe();
 
@@ -645,7 +966,7 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
 
     if (is_combined) {
         // Re-parse for combined stream format
-        doc_result = parser.iterate(padded);
+        doc_result = parser.iterate(buf_ptr, msg.size(), buf_cap);
         if (doc_result.error()) return;
         doc = std::move(doc_result).value_unsafe();
         auto data_result = doc["data"].get_object();
@@ -667,7 +988,7 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
             is_bookTicker_raw = true;
         } else {
             // Re-parse to get event type for other messages
-            doc_result = parser.iterate(padded);
+            doc_result = parser.iterate(buf_ptr, msg.size(), buf_cap);
             if (doc_result.error()) return;
             doc = std::move(doc_result).value_unsafe();
             auto obj_result = doc.get_object();
@@ -683,8 +1004,8 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
     }
 
     // === Trade ===
-    if (event_type == "trade" || event_type == "aggTrade") {
-        if (state_.cb_trade) {
+    if (event_type == "trade" || event_type == "aggTrade") [[likely]] {
+        if (state_.cb_trade) [[likely]] {
             venue_trade_t trade{};
 
             auto sym_val = data_obj["s"].get_string();
@@ -716,7 +1037,7 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
     }
 
     // === Depth Update ===
-    if (event_type == "depthUpdate") {
+    if (event_type == "depthUpdate") [[likely]] {
         auto sym_val = data_obj["s"].get_string();
         if (sym_val.error()) return;
         std::string_view sym_sv = sym_val.value_unsafe();
@@ -747,11 +1068,11 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
             } else if (final_id < front.update_id + 1) {
                 // Stale update; ignore
                 return;
-            } else if (first_id > front.update_id + 1) {
+            } else if (first_id > front.update_id + 1) [[unlikely]] {
                 // Gap detected - resync via REST snapshot
                 book.clear();
                 need_snapshot = true;
-            } else {
+            } else [[likely]] {
                 // Apply incremental update using double-buffer write
                 auto& back = book.begin_write();
                 auto bids_arr = data_obj["b"].get_array();
@@ -789,10 +1110,11 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
                 const auto& updated = book.front();
                 if (state_.cb_quote && updated.ready && !updated.bids.empty() && !updated.asks.empty()) {
                     init_quote(quote, sym, entry);
-                    quote.bid = updated.bids.begin()->first;
-                    quote.bid_size = updated.bids.begin()->second;
-                    quote.ask = updated.asks.begin()->first;
-                    quote.ask_size = updated.asks.begin()->second;
+                    // Use flat_book accessors (bids are sorted ascending, best at rbegin)
+                    quote.bid = flat_book::best_bid_price(updated.bids);
+                    quote.bid_size = flat_book::best_bid_size(updated.bids);
+                    quote.ask = flat_book::best_ask_price(updated.asks);
+                    quote.ask_size = flat_book::best_ask_size(updated.asks);
                     quote.ts_local = timer::mono_ns();
                     emit_quote = true;
                 }
@@ -822,9 +1144,9 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
     // For raw bookTicker format (detected by "u" as first key), need fresh parse
     bool is_quote = (event_type == "bookTicker") || is_bookTicker_raw;
 
-    if (is_quote && state_.cb_quote) {
+    if (is_quote && state_.cb_quote) [[likely]] {
         // Re-parse document for bookTicker fields
-        doc_result = parser.iterate(padded);
+        doc_result = parser.iterate(buf_ptr, msg.size(), buf_cap);
         if (doc_result.error()) return;
         doc = std::move(doc_result).value_unsafe();
         auto obj_result = doc.get_object();
@@ -853,13 +1175,20 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
         return;
     }
 
-    // === User Stream (nlohmann fallback) ===
+    // === User Stream (simdjson DOM) ===
     if (event_type == "outboundAccountPosition" || event_type == "executionReport") {
-        try {
-            auto j = json::parse(msg.begin(), msg.end());
-            json data = j.contains("data") ? j["data"] : j;
-            handle_user_stream(event_type, data);
-        } catch (...) {}
+        auto& parser = fast_json::get_dom_parser();
+        auto& ws_buf = fast_json::get_ws_buffer();
+        const char* buf_ptr = ws_buf.prepare(msg);
+        dom::element doc;
+        if (parser.parse(buf_ptr, msg.size(), false).get(doc)) return;
+
+        // Handle "data" wrapper if present
+        dom::element data;
+        if (doc["data"].get(data)) {
+            data = doc;  // No wrapper, use doc directly
+        }
+        handle_user_stream(event_type, data);
     }
 }
 
@@ -881,6 +1210,12 @@ int BinanceAdapter::place_market_rest(const std::string& bn_sym, const char* sid
 
     char url[768];
     snprintf(url, sizeof(url), "%s/api/v3/order?%s", state_.rest_url.c_str(), query);
+    if (order_payload_log::enabled()) {
+        std::string redacted = order_payload_log::redact_query_params(std::string_view(query, qlen),
+                                                                      {"signature"});
+        std::string payload = std::string("/api/v3/order?") + redacted;
+        order_payload_log::log("binance", "rest", payload, "market");
+    }
 
     std::vector<std::string> headers = {api_header_};
     HttpResponse resp;
@@ -916,21 +1251,28 @@ int BinanceAdapter::place_market_rest(const std::string& bn_sym, const char* sid
 
 bool BinanceAdapter::parse_ws_fill(const std::string& response, const std::string& bn_sym,
                                     const char* side, venue_fill_t* out) {
-    auto j = json_helpers::try_parse(response);
-    if (!j || !j->contains("result")) return false;
-    auto& r = (*j)["result"];
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(response);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return false;
+
+    dom::element result;
+    if (doc["result"].get(result)) return false;
 
     out->venue_id = state_.venue_id;
-    if (r.contains("orderId"))
-        snprintf(out->order_id, sizeof(out->order_id), "%lld",
-                 (long long)r["orderId"].get<int64_t>());
+    int64_t order_id = 0;
+    if (!result["orderId"].get_int64().get(order_id))
+        snprintf(out->order_id, sizeof(out->order_id), "%lld", (long long)order_id);
     rest_helpers::safe_strcpy(out->symbol, bn_sym);
     rest_helpers::safe_strcpy(out->side, side);
 
-    if (r.contains("executedQty"))
-        out->size = std::stod(r["executedQty"].get<std::string>());
-    if (r.contains("cummulativeQuoteQty") && out->size > 0) {
-        double cum_quote = std::stod(r["cummulativeQuoteQty"].get<std::string>());
+    std::string_view exec_qty_sv;
+    if (!result["executedQty"].get_string().get(exec_qty_sv))
+        fast_parse::parse_double(exec_qty_sv, out->size);
+    std::string_view cum_quote_sv;
+    if (!result["cummulativeQuoteQty"].get_string().get(cum_quote_sv) && out->size > 0) {
+        double cum_quote = 0.0;
+        fast_parse::parse_double(cum_quote_sv, cum_quote);
         out->price = cum_quote / out->size;
     }
     out->ts_local = timer::mono_ns();
@@ -939,27 +1281,13 @@ bool BinanceAdapter::parse_ws_fill(const std::string& response, const std::strin
 
 int BinanceAdapter::place_market_impl(const char* symbol, const char* side,
                                        double size, venue_fill_t* out) {
-    std::lock_guard<std::mutex> rest_lock(rest_mutex_);  // REST Safety Contract
-    if (feed_stale(5000)) { emit_error("order rejected: stale feed"); return -1; }
-    if (!check_drift(5000)) { emit_error("order rejected: clock drift"); return -1; }
-    if (!rest_allow()) { emit_error("order rejected: rate limit"); return -1; }
-    sleep_backoff();
+    std::lock_guard<std::mutex> rest_lock(rest_mutex_);
+    if (check_order_preconditions("market") != 0) return -1;
 
     std::string bn_sym = symbol_to_venue(symbol);
-
-    double adj_qty = size, ref_price = 0.0;
-    {
-        std::lock_guard<std::mutex> lock(state_.books_mtx);
-        auto it = state_.books.find(bn_sym);
-        if (it != state_.books.end() && it->second && it->second->is_ready()) {
-            const auto& book = it->second->front();
-            if (strcmp(side, "buy") == 0 && !book.asks.empty())
-                ref_price = book.asks.begin()->first;
-            else if (!book.bids.empty())
-                ref_price = book.bids.begin()->first;
-        }
-    }
-    if (!validate_order(bn_sym, size, ref_price, &adj_qty)) {
+    double ref_price = get_book_reference_price(bn_sym, side);
+    double adj_qty = size;
+    if (!validate_order(bn_sym, size, ref_price, &adj_qty)) [[unlikely]] {
         emit_error("order rejected: validation failed");
         return -1;
     }
@@ -967,6 +1295,7 @@ int BinanceAdapter::place_market_impl(const char* symbol, const char* side,
     const char* side_str = (strcmp(side, "buy") == 0) ? "BUY" : "SELL";
 
     // Try FIX first (lowest latency)
+#if USE_BINANCE_FIX
     if (use_fix_.load() && fix_executor_ && fix_executor_->is_connected()) {
         std::string fix_sym = bn_sym;
         for (char& c : fix_sym) c = std::toupper(c);
@@ -983,6 +1312,7 @@ int BinanceAdapter::place_market_impl(const char* symbol, const char* side,
         // FIX failed, fall through to WS API
         log_warn("binance", "fix_order_fail", "FIX order failed (rc=%d), trying WS API", rc);
     }
+#endif
 
     // Try WS API second
     if (ws_api_enabled_.load() && ws_api_ && ws_api_->is_connected()) {
@@ -1006,7 +1336,7 @@ int BinanceAdapter::place_market_impl(const char* symbol, const char* side,
                 return 0;
             }
         }
-        ws_orders_fallback_.fetch_add(1);
+        state_.ws_orders_fallback.fetch_add(1, std::memory_order_relaxed);
     }
 
     // REST fallback
@@ -1015,11 +1345,8 @@ int BinanceAdapter::place_market_impl(const char* symbol, const char* side,
 
 int BinanceAdapter::place_limit_impl(const char* symbol, const char* side,
                                       double size, double price, venue_order_t* out) {
-    std::lock_guard<std::mutex> rest_lock(rest_mutex_);  // REST Safety Contract
-    if (feed_stale(5000)) { emit_error("limit rejected: stale feed"); return -1; }
-    if (!check_drift(5000)) { emit_error("limit rejected: clock drift"); return -1; }
-    if (!rest_allow()) { emit_error("limit rejected: rate limit"); return -1; }
-    sleep_backoff();
+    std::lock_guard<std::mutex> rest_lock(rest_mutex_);
+    if (check_order_preconditions("limit") != 0) return -1;
 
     std::string bn_sym = symbol_to_venue(symbol);
     double adj_qty = size;
@@ -1041,6 +1368,12 @@ int BinanceAdapter::place_limit_impl(const char* symbol, const char* side,
 
     char url[768];
     snprintf(url, sizeof(url), "%s/api/v3/order?%s", state_.rest_url.c_str(), query);
+    if (order_payload_log::enabled()) {
+        std::string redacted = order_payload_log::redact_query_params(std::string_view(query, qlen),
+                                                                      {"signature"});
+        std::string payload = std::string("/api/v3/order?") + redacted;
+        order_payload_log::log("binance", "rest", payload, "limit");
+    }
 
     std::vector<std::string> headers = {api_header_};
     HttpResponse resp;
@@ -1093,6 +1426,12 @@ int BinanceAdapter::place_limit_tif_rest(const std::string& bn_sym, const char* 
 
     char url[768];
     snprintf(url, sizeof(url), "%s/api/v3/order?%s", state_.rest_url.c_str(), query);
+    if (order_payload_log::enabled()) {
+        std::string redacted = order_payload_log::redact_query_params(std::string_view(query, qlen),
+                                                                      {"signature"});
+        std::string payload = std::string("/api/v3/order?") + redacted;
+        order_payload_log::log("binance", "rest", payload, tif);
+    }
 
     std::vector<std::string> headers = {api_header_};
     HttpResponse resp;
@@ -1143,11 +1482,8 @@ int BinanceAdapter::place_limit_tif_rest(const std::string& bn_sym, const char* 
 
 int BinanceAdapter::place_ioc_impl(const char* symbol, const char* side,
                                     double size, double price, venue_fill_t* out) {
-    std::lock_guard<std::mutex> rest_lock(rest_mutex_);  // REST Safety Contract
-    if (feed_stale(5000)) { emit_error("ioc rejected: stale feed"); return -1; }
-    if (!check_drift(5000)) { emit_error("ioc rejected: clock drift"); return -1; }
-    if (!rest_allow()) { emit_error("ioc rejected: rate limit"); return -1; }
-    sleep_backoff();
+    std::lock_guard<std::mutex> rest_lock(rest_mutex_);
+    if (check_order_preconditions("ioc") != 0) return -1;
 
     std::string bn_sym = symbol_to_venue(symbol);
     double adj_qty = size;
@@ -1157,6 +1493,7 @@ int BinanceAdapter::place_ioc_impl(const char* symbol, const char* side,
     }
 
     // Try FIX first (lowest latency)
+#if USE_BINANCE_FIX
     if (use_fix_.load() && fix_executor_ && fix_executor_->is_connected()) {
         std::string fix_sym = bn_sym;
         for (char& c : fix_sym) c = std::toupper(c);
@@ -1172,17 +1509,15 @@ int BinanceAdapter::place_ioc_impl(const char* symbol, const char* side,
         }
         log_warn("binance", "fix_ioc_fail", "FIX IOC failed (rc=%d), trying REST", rc);
     }
+#endif
 
     return place_limit_tif_rest(bn_sym, side, adj_qty, price, "IOC", out);
 }
 
 int BinanceAdapter::place_fok_impl(const char* symbol, const char* side,
                                     double size, double price, venue_fill_t* out) {
-    std::lock_guard<std::mutex> rest_lock(rest_mutex_);  // REST Safety Contract
-    if (feed_stale(5000)) { emit_error("fok rejected: stale feed"); return -1; }
-    if (!check_drift(5000)) { emit_error("fok rejected: clock drift"); return -1; }
-    if (!rest_allow()) { emit_error("fok rejected: rate limit"); return -1; }
-    sleep_backoff();
+    std::lock_guard<std::mutex> rest_lock(rest_mutex_);
+    if (check_order_preconditions("fok") != 0) return -1;
 
     std::string bn_sym = symbol_to_venue(symbol);
     double adj_qty = size;
@@ -1210,17 +1545,26 @@ int BinanceAdapter::get_balances_impl(venue_balance_t* out, size_t max, size_t* 
         return rest_helpers::clear_count_and_fail(n);
     }
 
-    auto j = json_helpers::try_parse(resp.body);
-    if (!j) return rest_helpers::clear_count_and_fail(n);
+    // Parse with simdjson DOM
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return rest_helpers::clear_count_and_fail(n);
+
+    dom::array balances_arr;
+    if (doc["balances"].get_array().get(balances_arr)) return rest_helpers::clear_count_and_fail(n);
 
     size_t count = 0;
-    for (auto& b : (*j)["balances"]) {
+    for (dom::element b : balances_arr) {
         if (count >= max) break;
-        double free = std::stod(b["free"].get<std::string>());
-        double locked = std::stod(b["locked"].get<std::string>());
+        double free = fast_json::dom_get_double_str(b, "free");
+        double locked = fast_json::dom_get_double_str(b, "locked");
         if (free > 0.0 || locked > 0.0) {
             out[count].venue_id = state_.venue_id;
-            rest_helpers::safe_strcpy(out[count].currency, b["asset"].get<std::string>());
+            std::string_view asset_sv;
+            if (!b["asset"].get_string().get(asset_sv)) {
+                rest_helpers::safe_strcpy(out[count].currency, std::string(asset_sv));
+            }
             out[count].free = free;
             out[count].locked = locked;
             out[count].total = free + locked;
@@ -1296,21 +1640,32 @@ int BinanceAdapter::get_open_orders_impl(venue_order_t* out, size_t max, size_t*
         return rest_helpers::clear_count_and_fail(n);
     }
 
-    auto j = json_helpers::try_parse(resp.body);
-    if (!j) return rest_helpers::clear_count_and_fail(n);
+    // Parse with simdjson DOM
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return rest_helpers::clear_count_and_fail(n);
+
+    dom::array orders_arr;
+    if (doc.get_array().get(orders_arr)) return rest_helpers::clear_count_and_fail(n);
 
     size_t count = 0;
-    for (auto& o : *j) {
+    for (dom::element o : orders_arr) {
         if (count >= max) break;
         out[count].venue_id = state_.venue_id;
-        snprintf(out[count].order_id, sizeof(out[count].order_id), "%lld",
-                 (long long)o["orderId"].get<int64_t>());
-        rest_helpers::safe_strcpy(out[count].symbol, o["symbol"].get<std::string>());
-        rest_helpers::safe_strcpy(out[count].side, o["side"].get<std::string>());
-        rest_helpers::safe_strcpy(out[count].status, o["status"].get<std::string>());
-        out[count].price = std::stod(o["price"].get<std::string>());
-        out[count].size = std::stod(o["origQty"].get<std::string>());
-        out[count].filled = std::stod(o["executedQty"].get<std::string>());
+
+        int64_t order_id = 0;
+        o["orderId"].get_int64().get(order_id);
+        snprintf(out[count].order_id, sizeof(out[count].order_id), "%lld", (long long)order_id);
+
+        std::string_view sv;
+        if (!o["symbol"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].symbol, std::string(sv));
+        if (!o["side"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].side, std::string(sv));
+        if (!o["status"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].status, std::string(sv));
+
+        out[count].price = fast_json::dom_get_double_str(o, "price");
+        out[count].size = fast_json::dom_get_double_str(o, "origQty");
+        out[count].filled = fast_json::dom_get_double_str(o, "executedQty");
         out[count].ts_local = timer::mono_ns();
         count++;
     }
@@ -1323,18 +1678,27 @@ int BinanceAdapter::get_open_orders_impl(venue_order_t* out, size_t max, size_t*
 // =============================================================================
 
 // Context for tracking async order and invoking callback
+// Uses fixed-size buffers to enable lock-free pooling (no std::string allocation)
 struct AsyncOrderContext {
     async_order_t* order;
     on_async_order_cb callback;
     void* user;
-    std::string bn_sym;
-    std::string side;
+    char bn_sym[32];   // Fixed buffer (Binance symbols max ~20 chars)
+    char side[8];      // "buy" or "sell"
+    bool from_pool;    // Track if allocated from pool (for release)
 };
+
+// DRY: Use consolidated lock-free pool template (replaces ~35 lines of manual pool code)
+static LockFreePool<AsyncOrderContext, 32> g_async_order_pool;
 
 async_order_t* BinanceAdapter::place_market_async_impl(const char* symbol, const char* side,
                                                         double size, on_async_order_cb cb, void* user) {
     // Pre-flight checks (synchronous validation)
+#if USE_BINANCE_FIX
     bool have_fix = use_fix_.load() && fix_executor_ && fix_executor_->is_connected();
+#else
+    bool have_fix = false;
+#endif
     bool have_ws = ws_api_enabled_.load() && ws_api_ && ws_api_->is_connected();
 
     if (!have_fix && !have_ws) {
@@ -1355,20 +1719,8 @@ async_order_t* BinanceAdapter::place_market_async_impl(const char* symbol, const
     std::string bn_sym = symbol_to_venue(symbol);
 
     // Validate and adjust quantity
+    double ref_price = get_book_reference_price(bn_sym, side);
     double adj_qty = size;
-    double ref_price = 0.0;
-    {
-        std::lock_guard<std::mutex> lock(state_.books_mtx);
-        auto it = state_.books.find(bn_sym);
-        if (it != state_.books.end() && it->second && it->second->is_ready()) {
-            const auto& book = it->second->front();
-            if (strcmp(side, "buy") == 0 && !book.asks.empty())
-                ref_price = book.asks.begin()->first;
-            else if (!book.bids.empty())
-                ref_price = book.bids.begin()->first;
-        }
-    }
-
     if (!validate_order(bn_sym, size, ref_price, &adj_qty)) {
         emit_error("async order rejected: validation failed");
         return nullptr;
@@ -1384,6 +1736,7 @@ async_order_t* BinanceAdapter::place_market_async_impl(const char* symbol, const
     order->submit_time_ns = timer::mono_ns();
     order->user_data = user;
 
+#if USE_BINANCE_FIX
     // Try FIX first (lowest latency)
     if (have_fix) {
         std::string fix_sym = bn_sym;
@@ -1400,14 +1753,23 @@ async_order_t* BinanceAdapter::place_market_async_impl(const char* symbol, const
         }
         log_warn("binance", "fix_async_fail", "FIX async failed, trying WS API");
     }
+#endif
 
     // Fall back to WS API
     if (!have_ws) {
         return nullptr;
     }
 
-    // Create context for callback
-    auto* ctx = new AsyncOrderContext{order, cb, user, bn_sym, side};
+    // Create context for callback (pool-allocated to avoid hot path heap allocation)
+    auto [ctx, from_pool] = g_async_order_pool.acquire();
+    ctx->order = order;
+    ctx->callback = cb;
+    ctx->user = user;
+    ctx->from_pool = from_pool;
+    strncpy(ctx->bn_sym, bn_sym.c_str(), sizeof(ctx->bn_sym) - 1);
+    ctx->bn_sym[sizeof(ctx->bn_sym) - 1] = '\0';
+    strncpy(ctx->side, side, sizeof(ctx->side) - 1);
+    ctx->side[sizeof(ctx->side) - 1] = '\0';
 
     // Submit to WS API (non-blocking)
     const char* side_str = (strcmp(side, "buy") == 0) ? "BUY" : "SELL";
@@ -1419,7 +1781,7 @@ async_order_t* BinanceAdapter::place_market_async_impl(const char* symbol, const
             // This callback runs on IO thread
             ctx->order->complete_time_ns = timer::mono_ns();
 
-            if (success && parse_ws_fill(response, ctx->bn_sym, ctx->side.c_str(), &ctx->order->fill)) {
+            if (success && parse_ws_fill(response, ctx->bn_sym, ctx->side, &ctx->order->fill)) {
                 async_order_status_update(ctx->order, ASYNC_ORDER_FILLED);
                 ws_orders_sent_.fetch_add(1, std::memory_order_relaxed);
                 log_event("binance", "async_fill", "id=%s price=%.8f size=%.8f",
@@ -1435,7 +1797,7 @@ async_order_t* BinanceAdapter::place_market_async_impl(const char* symbol, const
                 ctx->callback(ctx->order, ctx->user);
             }
 
-            delete ctx;
+            g_async_order_pool.release(ctx, ctx->from_pool);
         });
 
     log_event("binance", "async_submit", "id=%llu sym=%s side=%s qty=%.8f",
@@ -1447,6 +1809,7 @@ async_order_t* BinanceAdapter::place_market_async_impl(const char* symbol, const
 async_order_t* BinanceAdapter::place_ioc_async_impl(const char* symbol, const char* side,
                                                      double size, double price,
                                                      on_async_order_cb cb, void* user) {
+#if USE_BINANCE_FIX
     // Try FIX if available (supports async IOC)
     if (use_fix_.load() && fix_executor_ && fix_executor_->is_connected()) {
         std::string bn_sym = symbol_to_venue(symbol);
@@ -1463,6 +1826,7 @@ async_order_t* BinanceAdapter::place_ioc_async_impl(const char* symbol, const ch
             return fix_order;
         }
     }
+#endif
 
     // WS API doesn't support IOC async, fall back to sync
     log_event("binance", "ioc_async", "No async IOC available - use sync path");
@@ -1489,9 +1853,11 @@ void BinanceAdapter::on_disconnect() {
         ws_api_->disconnect();
         log_event("binance", "ws_api_stats", "sent=%llu fallback=%llu",
                   (unsigned long long)ws_orders_sent_.load(),
-                  (unsigned long long)ws_orders_fallback_.load());
+                  (unsigned long long)state_.ws_orders_fallback.load());
         ws_api_.reset();
     }
+
+    stop_user_ws();
 }
 
 } // namespace adapter

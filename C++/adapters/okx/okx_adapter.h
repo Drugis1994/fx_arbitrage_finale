@@ -4,8 +4,9 @@
 
 #include "../common/base_adapter.h"
 #include "../common/auth/hmac_sha256.h"
+#include "../common/auth/hmac_fast.h"
 #include "venue/venue_symbol_normalizer.h"
-#include "../adapters/okx/okx_out_ws.h"
+#include "okx_ws_output.h"
 #include <simdjson.h>
 #include <mutex>
 #include <memory>
@@ -49,22 +50,29 @@ private:
     // REST Safety Contract: mutex for all REST methods (see venue_types.h)
     mutable std::mutex rest_mutex_;
 
+    // Pre-keyed HMAC signer for base64 output (~130ns vs ~1.7μs)
+    mutable auth::HmacSha256SignerB64 hmac_signer_;
+
     std::string iso_timestamp(int64_t ms = -1);
     std::string sign_request(const std::string& timestamp, const std::string& method,
                              const std::string& path, const std::string& body = "");
     std::vector<std::string> auth_headers(const std::string& method, const std::string& path,
                                           const std::string& body = "");
 
-    // WebSocket Order API for low-latency order execution
-    std::unique_ptr<OkxWsOut> ws_out_;
+    // WebSocket Order API for low-latency order execution (CRTP-based)
+    std::unique_ptr<ws::OkxWsOutput> ws_out_;
     std::atomic<bool> ws_out_enabled_{false};
     std::atomic<uint64_t> ws_orders_sent_{0};
-    std::atomic<uint64_t> ws_orders_fallback_{0};
+    // ws_orders_fallback now in CommonState (state_.ws_orders_fallback)
 
     // REST fallback implementations
     int place_market_rest(const std::string& okx_sym, const char* side, double qty, venue_fill_t* out);
     int place_limit_rest(const std::string& okx_sym, const char* side, double qty, double price, venue_order_t* out);
     bool parse_ws_fill(const std::string& response, const std::string& okx_sym, const char* side, venue_fill_t* out);
+    bool fetch_order_fill_rest(const std::string& okx_sym, const std::string& order_id,
+                               venue_fill_t* out, std::string* state_out);
+    bool fetch_order_fill_with_retry(const std::string& okx_sym, const std::string& order_id,
+                                     venue_fill_t* out);
 };
 
 template<>

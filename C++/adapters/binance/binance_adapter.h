@@ -7,7 +7,9 @@
 #include "../common/auth/ed25519_sign.h"
 #include "venue/venue_symbol_normalizer.h"
 #include "binance_ws_api.h"
+#if USE_BINANCE_FIX
 #include "../binance_fix/binance_fix_order_executor.h"
+#endif
 #include <simdjson.h>
 #include <nlohmann/json_fwd.hpp>
 #include <future>
@@ -47,6 +49,7 @@ public:
     // Extra state initialization
     void init_extra_state(const venue_config_t* cfg);
     void configure_ws_client(WsClientAsync& client);
+    int connect_impl(const char** symbols, size_t n_symbols, int channels);
 
     // REST trading with WS API fallback
     int get_balances_impl(venue_balance_t* out, size_t max, size_t* n);
@@ -74,16 +77,19 @@ private:
     // Binance-specific state
     std::string api_header_;  // Pre-built header for HFT
     std::unique_ptr<BinanceWsApi> ws_api_;
-    std::atomic<bool> ws_api_enabled_{false};
-    std::atomic<uint64_t> ws_orders_sent_{0};
-    std::atomic<uint64_t> ws_orders_fallback_{0};
+    // Cache-line aligned to prevent false sharing (Apple Silicon = 128 bytes)
+    alignas(128) std::atomic<bool> ws_api_enabled_{false};
+    alignas(128) std::atomic<uint64_t> ws_orders_sent_{0};
+    // ws_orders_fallback now in CommonState (state_.ws_orders_fallback)
 
     // Ed25519 signing (faster than HMAC-SHA256)
     std::unique_ptr<auth::Ed25519Signer> ed25519_signer_;
 
     // FIX order execution (lowest latency, requires Ed25519 + whitelist)
+#if USE_BINANCE_FIX
     std::unique_ptr<binance_fix::BinanceFixOrderExecutor> fix_executor_;
     std::atomic<bool> use_fix_{false};
+#endif
 
     // Order book snapshot (REST) for depth resync
     std::mutex book_snap_mtx_;
@@ -109,12 +115,30 @@ private:
                        const char* side, venue_fill_t* out);
 
     // User stream handler
-    void handle_user_stream(std::string_view event_type, const nlohmann::json& data);
+    void handle_user_stream(std::string_view event_type, simdjson::dom::element& data);
+    void start_user_ws();
+    void stop_user_ws();
+    void start_user_ws_keepalive();
+    void stop_user_ws_keepalive();
+    std::string build_user_ws_url(const std::string& listen_key) const;
+    bool fetch_listen_key(std::string* out);
+    bool keepalive_listen_key(const std::string& listen_key);
+    bool close_listen_key(const std::string& listen_key);
 
     // simdjson helpers
     static double sj_get_double(simdjson::ondemand::value& v);
     static uint64_t sj_get_uint64(simdjson::ondemand::value& v);
     static int64_t sj_get_int64(simdjson::ondemand::value& v);
+
+    std::shared_ptr<WsClientAsync> user_ws_client_;
+    // Cache-line aligned to prevent false sharing between user WS state
+    alignas(128) std::atomic<bool> user_ws_running_{false};
+    alignas(128) std::atomic<bool> user_ws_connected_{false};
+    std::mutex user_ws_mtx_;
+    std::string user_listen_key_;
+    std::thread user_ws_keepalive_thread_;
+    alignas(128) std::atomic<bool> user_ws_keepalive_running_{false};
+    int user_ws_keepalive_sec_{1500};  // 25 min keepalive (Binance requires <30 min)
 };
 
 // Traits specialization

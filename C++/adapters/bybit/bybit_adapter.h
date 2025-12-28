@@ -4,8 +4,9 @@
 
 #include "../common/base_adapter.h"
 #include "../common/auth/hmac_sha256.h"
+#include "../common/auth/hmac_fast.h"
 #include "venue/venue_symbol_normalizer.h"
-#include "../adapters/bybit/bybit_out_ws.h"
+#include "bybit_ws_output.h"
 #include <simdjson.h>
 #include <mutex>
 #include <memory>
@@ -58,14 +59,17 @@ private:
 
     int recv_window_{5000};
 
+    // Pre-keyed HMAC signer (~130ns vs ~1.7μs)
+    mutable auth::HmacSha256Signer hmac_signer_;
+
     std::string sign_request(uint64_t timestamp, const std::string& params);
     std::vector<std::string> auth_headers(uint64_t timestamp, const std::string& params);
 
-    // WebSocket Order API for low-latency order execution
-    std::unique_ptr<BybitWsOut> ws_out_;
+    // WebSocket Order API for low-latency order execution (CRTP-based)
+    std::unique_ptr<ws::BybitWsOutput> ws_out_;
     std::atomic<bool> ws_out_enabled_{false};
     std::atomic<uint64_t> ws_orders_sent_{0};
-    std::atomic<uint64_t> ws_orders_fallback_{0};
+    // ws_orders_fallback now in CommonState (state_.ws_orders_fallback)
 
     // REST fallback implementations
     int place_market_rest(const std::string& bb_sym, const char* side, double qty, venue_fill_t* out);

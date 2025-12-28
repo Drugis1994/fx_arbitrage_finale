@@ -46,22 +46,23 @@ struct CommonState {
     double maker_fee_bps{0.0};
 
     // Connection - HFT-grade async WebSocket
-    std::atomic<venue_conn_status_t> status{VENUE_DISCONNECTED};
+    // Cache-line aligned to prevent false sharing (Apple Silicon = 128 bytes)
+    alignas(128) std::atomic<venue_conn_status_t> status{VENUE_DISCONNECTED};
     boost::asio::io_context *ioc{nullptr};
     bool owns_ioc{false};
     using work_guard_t = boost::asio::executor_work_guard<boost::asio::io_context::executor_type>;
     std::unique_ptr<work_guard_t> ioc_work;
     std::shared_ptr<WsClientAsync> ws_client;
     std::vector<std::thread> io_threads;
-    std::atomic<bool> running{false};
-    std::atomic<bool> ws_connected{false};
-    std::atomic<bool> ws_ever_connected{false};
-    std::atomic<bool> resync_in_progress{false};
+    alignas(128) std::atomic<bool> running{false};
+    alignas(128) std::atomic<bool> ws_connected{false};
+    std::atomic<bool> ws_ever_connected{false};  // Rarely accessed, can share line
+    std::atomic<bool> resync_in_progress{false}; // Rarely accessed, can share line
     std::thread resync_thread;
     std::mutex resync_mtx;
 
     // 24-hour connection rotation (Binance, KuCoin, Gate.io requirement)
-    std::atomic<uint64_t> connect_time_ns{0};
+    alignas(128) std::atomic<uint64_t> connect_time_ns{0};
     static constexpr uint64_t MAX_CONNECTION_AGE_NS = 23ULL * 3600 * 1'000'000'000; // 23 hours (1h safety margin)
 
     bool should_rotate_connection() const {
@@ -90,23 +91,37 @@ struct CommonState {
         return *it->second;
     }
 
+    // Pre-allocate and warm cache for all subscribed symbols
+    // Call AFTER subscription is sent to ensure books are hot for first tick
+    // Safe: purely additive, no logic changes, worst case = slight memory overhead
+    void warm_book_cache() {
+        std::lock_guard<std::mutex> lock(books_mtx);
+        for (const auto& sym : subscribed_symbols) {
+            // Create book if not exists
+            auto it = books.find(sym);
+            if (it == books.end()) {
+                it = books.emplace(sym, std::make_unique<hft::HftOrderBook>()).first;
+            }
+            // Touch memory pages to bring into cache
+            auto& book = *it->second;
+            volatile double touch = book.front().best_bid_price();
+            touch += book.front().best_ask_price();
+            (void)touch;
+        }
+    }
+
     // Validate orderbook state (detect corruption)
     static bool validate_book(const hft::FullBook& book) {
         // Check for crossed book (best bid >= best ask)
-        if (!book.bids.empty() && !book.asks.empty()) {
-            double best_bid = book.bids.begin()->first;
-            double best_ask = book.asks.begin()->first;
+        double best_bid = book.best_bid_price();
+        double best_ask = book.best_ask_price();
+        if (best_bid > 0.0 && best_ask > 0.0) {
             if (best_bid >= best_ask) {
                 return false;  // Crossed!
             }
         }
-        // Check for negative quantities
-        for (const auto& [px, qty] : book.bids) {
-            if (qty < 0.0) return false;
-        }
-        for (const auto& [px, qty] : book.asks) {
-            if (qty < 0.0) return false;
-        }
+        // Note: Negative qty check removed - SlotOrderBook handles this internally
+        // (set_level with qty <= 0 triggers remove)
         return true;
     }
 
@@ -117,9 +132,11 @@ struct CommonState {
     std::atomic<uint64_t> last_activity_ns{0};
     std::atomic<uint64_t> msg_count{0};
     std::atomic<uint64_t> msg_count_start{0};
+    std::atomic<uint64_t> ws_orders_fallback{0};  // Count of WS->REST fallbacks
 
     // Venue health scoring for graceful degradation
-    struct VenueHealth {
+    // Cache-line aligned to prevent false sharing with other CommonState fields
+    struct alignas(128) VenueHealth {
         std::atomic<int> score{100};  // 0-100, higher is healthier
         std::atomic<uint64_t> success_count{0};
         std::atomic<uint64_t> timeout_count{0};
@@ -213,6 +230,7 @@ struct CommonState {
     };
     std::unordered_map<std::string, InstrumentMeta> meta;
     std::mutex meta_mtx;
+    std::atomic<bool> meta_sealed{false};  // Lock-free after metadata load complete
 
     // HFT: Pre-computed symbol cache
     FastSymbolCache<1024> sym_cache;

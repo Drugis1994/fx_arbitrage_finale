@@ -9,10 +9,9 @@
 #include <mutex>
 #include <memory>
 #include <atomic>
+#include "kraken_ws_output.h"
 
 namespace adapter {
-
-class KrakenWsOut;  // Forward declare
 
 class KrakenAdapter : public BaseAdapter<KrakenAdapter> {
 public:
@@ -42,7 +41,6 @@ public:
     void on_disconnect();
 
     friend class KrakenWsIn;
-    friend class KrakenWsOut;
 
 private:
     mutable std::mutex rest_mutex_;
@@ -54,13 +52,16 @@ private:
     void apply_book_side_bid(flat_book::bids_t& book, simdjson::dom::array arr);
     void apply_book_side_ask(flat_book::asks_t& book, simdjson::dom::array arr);
 
-    std::unique_ptr<KrakenWsOut> ws_out_;
+    // WebSocket Order API (CRTP-based)
+    std::unique_ptr<ws::KrakenWsOutput> ws_out_;
     std::atomic<bool> ws_out_enabled_{false};
     std::atomic<uint64_t> ws_orders_sent_{0};
-    std::atomic<uint64_t> ws_orders_fallback_{0};
+    // ws_orders_fallback now in CommonState (state_.ws_orders_fallback)
 
     bool parse_ws_fill(const std::string& response, const std::string& kr_sym,
                        const char* side, venue_fill_t* out);
+    bool fetch_order_fill_rest(const std::string& order_id, venue_fill_t* out);
+    bool fetch_order_fill_with_retry(const std::string& order_id, venue_fill_t* out);
 };
 
 template<>
@@ -69,8 +70,10 @@ struct AdapterTraits<KrakenAdapter> {
     static constexpr const char* venue_key = VENUE_KRAKEN_WS;
     static constexpr const char* default_rest_url = "https://api.kraken.com";
     static constexpr const char* default_ws_url = "wss://ws.kraken.com";
-    static constexpr int default_rate_limit = 20;
-    static constexpr int default_rate_burst = 40;
+    // Kraken rate limit: 15 units max, 0.33 units/sec decay (starter tier)
+    // To avoid rate limit errors, wait ~3 seconds between private API calls
+    static constexpr int default_rate_limit = 1;   // 1 request per second (conservative)
+    static constexpr int default_rate_burst = 2;   // Minimal burst to reduce initial load
 };
 
 } // namespace adapter
