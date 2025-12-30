@@ -6,7 +6,7 @@
  */
 
 #include "kraken_ws_input.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 
 using namespace simdjson;
 
@@ -205,7 +205,7 @@ void KrakenWsInput::parse_ticker(std::string_view pair, dom::object& data) {
         }
     }
 
-    quote.ts_local = timer::mono_ns();
+    quote.ts_local = tsc_cycles();
 
     if (entry) {
         quote.instrument_id = entry->instrument_id;
@@ -252,7 +252,7 @@ void KrakenWsInput::parse_trade(std::string_view pair, dom::array& trades) {
             trade.is_buy = (side == "b") ? 1 : 0;
         }
 
-        trade.ts_local = timer::mono_ns();
+        trade.ts_local = tsc_cycles();
 
         if (entry) {
             trade.instrument_id = entry->instrument_id;
@@ -372,7 +372,7 @@ void KrakenWsInput::parse_book(std::string_view pair, dom::array& arr, bool is_s
             quote.bid_size = book.bids.begin()->second;
             quote.ask = book.asks.begin()->first;
             quote.ask_size = book.asks.begin()->second;
-            quote.ts_local = timer::mono_ns();
+            quote.ts_local = tsc_cycles();
 
             if (entry) {
                 quote.instrument_id = entry->instrument_id;

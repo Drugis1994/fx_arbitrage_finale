@@ -3,13 +3,13 @@
 // KrakenAdapter - Minimal declaration for *_in_ws handlers
 // =============================================================================
 
-#include "../common/base_adapter.h"
-#include "../common/auth/hmac_sha512.h"
+#include "base_adapter.h"
+#include "auth/hmac_sha512.h"
 #include <simdjson.h>
 #include <mutex>
 #include <memory>
 #include <atomic>
-#include "kraken_ws_output.h"
+#include "kraken_out_ws.h"
 
 namespace adapter {
 
@@ -52,8 +52,8 @@ private:
     void apply_book_side_bid(flat_book::bids_t& book, simdjson::dom::array arr);
     void apply_book_side_ask(flat_book::asks_t& book, simdjson::dom::array arr);
 
-    // WebSocket Order API (CRTP-based)
-    std::unique_ptr<ws::KrakenWsOutput> ws_out_;
+    // WebSocket Order API (dedicated io_context thread)
+    std::unique_ptr<KrakenWsOut> ws_out_;
     std::atomic<bool> ws_out_enabled_{false};
     std::atomic<uint64_t> ws_orders_sent_{0};
     // ws_orders_fallback now in CommonState (state_.ws_orders_fallback)

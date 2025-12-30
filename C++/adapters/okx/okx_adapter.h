@@ -2,9 +2,9 @@
 // WebSocket Order API support for low-latency order execution
 #pragma once
 
-#include "../common/base_adapter.h"
-#include "../common/auth/hmac_sha256.h"
-#include "../common/auth/hmac_fast.h"
+#include "base_adapter.h"
+#include "auth/hmac_sha256.h"
+#include "auth/hmac_fast.h"
 #include "venue/venue_symbol_normalizer.h"
 #include "okx_ws_output.h"
 #include <simdjson.h>

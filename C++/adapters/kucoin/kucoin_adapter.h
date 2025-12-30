@@ -3,8 +3,8 @@
 // KucoinAdapter - Minimal declaration for *_in_ws handlers
 // =============================================================================
 
-#include "../common/base_adapter.h"
-#include "../common/auth/hmac_sha256.h"
+#include "base_adapter.h"
+#include "auth/hmac_sha256.h"
 #include <simdjson.h>
 #include <mutex>
 

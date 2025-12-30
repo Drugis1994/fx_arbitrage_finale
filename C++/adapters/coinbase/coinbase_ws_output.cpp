@@ -6,7 +6,7 @@
  */
 
 #include "coinbase_ws_output.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 
 #include <ctime>
 #include <cstdio>

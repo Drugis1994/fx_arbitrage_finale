@@ -2,8 +2,8 @@
 // CDP Advanced Trade API only
 #pragma once
 
-#include "../common/base_adapter.h"
-#include "../common/auth/jwt_es256.h"
+#include "base_adapter.h"
+#include "auth/jwt_es256.h"
 #include "venue/venue_symbol_normalizer.h"
 #include <openssl/evp.h>
 #include <boost/asio/steady_timer.hpp>

@@ -7,7 +7,7 @@
  */
 
 #include "../ws_base.h"
-#include "../common/auth/hmac_sha512.h"
+#include "auth/hmac_sha512.h"
 #include "order_event_bus_kraken.h"
 #include "utils/logger.h"
 

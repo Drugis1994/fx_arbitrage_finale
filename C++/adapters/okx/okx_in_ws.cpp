@@ -1,6 +1,6 @@
 #include "okx_in_ws.h"
 #include "okx_adapter.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 
@@ -16,7 +16,7 @@ void OkxWsIn::handle_message(OkxAdapter& adapter, std::string_view msg) {
         return;  // Ignore pong responses
     }
 
-    if (adapter.state_.cb_message) {
+    if (adapter.state_.cb_message) [[unlikely]] {
         std::string msg_copy(msg);
         adapter.state_.cb_message(adapter.state_.venue_id, msg_copy.c_str(), adapter.state_.cb_message_user);
     }
@@ -69,7 +69,7 @@ void OkxWsIn::handle_message(OkxAdapter& adapter, std::string_view msg) {
 
     // BBO-TBT (10ms tick-by-tick best bid/offer)
     // Format: {"asks": [["price","qty","0","count"]], "bids": [["price","qty","0","count"]], "ts": "..."}
-    if (channel == "bbo-tbt" && adapter.state_.cb_quote) {
+    if (channel == "bbo-tbt" && adapter.state_.cb_quote) [[likely]] {
         for (auto item : data.get_array().value()) {
             venue_quote_t quote{};
             adapter.init_quote(quote, inst_id, entry);
@@ -108,12 +108,12 @@ void OkxWsIn::handle_message(OkxAdapter& adapter, std::string_view msg) {
                 }
             }
 
-            quote.ts_local = timer::mono_ns();
+            quote.ts_local = tsc_cycles();
             adapter.state_.cb_quote(&quote, adapter.state_.cb_quote_user);
         }
     }
     // Trades
-    else if (channel == "trades" && adapter.state_.cb_trade) {
+    else if (channel == "trades" && adapter.state_.cb_trade) [[likely]] {
         for (auto item : data.get_array().value()) {
             venue_trade_t trade{};
             adapter.init_trade(trade, inst_id, entry);
@@ -121,13 +121,13 @@ void OkxWsIn::handle_message(OkxAdapter& adapter, std::string_view msg) {
             if (!item["px"].get_string().get(sv)) fast_parse::parse_double(sv, trade.price);
             if (!item["sz"].get_string().get(sv)) fast_parse::parse_double(sv, trade.size);
             if (!item["side"].get_string().get(sv)) trade.is_buy = (sv == "buy") ? 1 : 0;
-            trade.ts_local = timer::mono_ns();
+            trade.ts_local = tsc_cycles();
             adapter.state_.cb_trade(&trade, adapter.state_.cb_trade_user);
         }
     }
     // Books (400 levels, incremental) - also handles books5 for backwards compatibility
     else if (channel == "books" || channel == "books5") {
-        std::string sym(inst_id);
+        // HOT PATH: Use string_view directly (transparent hash lookup, no allocation)
         venue_quote_t quote{};
         bool emit_quote = false;
         bool need_resync = false;
@@ -170,10 +170,18 @@ void OkxWsIn::handle_message(OkxAdapter& adapter, std::string_view msg) {
         }
         bool is_snapshot = (action == "snapshot" || channel == "books5");
 
+        // HOT PATH FIX: Minimize mutex scope to only map lookup (~10ns vs ~200ns)
+        // HftOrderBook is lock-free (double-buffer + seqlock), mutex only protects map access
+        // Uses transparent hash - string_view lookup without allocation
+        hft::HftOrderBook* book_ptr;
         {
             std::lock_guard<std::mutex> lock(adapter.state_.books_mtx);
-            auto& book = adapter.state_.get_or_create_book(sym);
+            book_ptr = &adapter.state_.get_or_create_book(inst_id);
+        }
+        // Mutex released - rest is lock-free via HftOrderBook's double-buffer
+        auto& book = *book_ptr;
 
+        {
             // Check sequence numbers before applying updates
             const auto& front = book.front();
             for (auto item : data.get_array().value()) {
@@ -251,18 +259,19 @@ void OkxWsIn::handle_message(OkxAdapter& adapter, std::string_view msg) {
                 const auto& updated = book.front();
                 if (adapter.state_.cb_quote && updated.ready &&
                     !updated.bids.empty() && !updated.asks.empty()) [[likely]] {
-                    adapter.init_quote(quote, sym, entry);
+                    adapter.init_quote(quote, inst_id, entry);
                     quote.bid = updated.bids.begin()->first;
                     quote.bid_size = updated.bids.begin()->second;
                     quote.ask = updated.asks.begin()->first;
                     quote.ask_size = updated.asks.begin()->second;
-                    quote.ts_local = timer::mono_ns();
+                    quote.ts_local = tsc_cycles();
                     emit_quote = true;
                 }
             }
         }
         if (need_resync) {
-            adapter.request_book_resync("okx_seq_gap", sym.c_str());
+            // Cold path: only allocate string when c_str() is needed
+            adapter.request_book_resync("okx_seq_gap", std::string(inst_id).c_str());
         } else if (emit_quote) [[likely]] {
             adapter.state_.cb_quote(&quote, adapter.state_.cb_quote_user);
         }

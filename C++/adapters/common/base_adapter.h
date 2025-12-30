@@ -123,7 +123,7 @@ protected:
         }
         for (auto& task : pending) {
             if (!task.order) continue;
-            task.order->complete_time_ns = timer::mono_ns();
+            task.order->complete_time_ns = tsc_cycles();
             task.order->error_msg = "REST async worker stopped";
             async_order_status_update(task.order, ASYNC_ORDER_REJECTED);
             if (task.callback) {
@@ -165,7 +165,7 @@ protected:
             }
 
             const bool have_fill = (fill.size > 0.0 && fill.price > 0.0);
-            const int64_t ts_local = timer::mono_ns();
+            const int64_t ts_local = mono_ns_fast();
 
             OrderEvent ev{};
             ev.venue_id = state_.venue_id;
@@ -205,7 +205,7 @@ protected:
         OrderEvent ev{};
         ev.venue_id = state_.venue_id;
         ev.type = type;
-        ev.ts_ns_local = timer::mono_ns();
+        ev.ts_ns_local = mono_ns_fast();
         queue_order_event(ev);
     }
 
@@ -292,7 +292,7 @@ protected:
                         ev.type = OrderEventType::SNAPSHOT;
                         ev.filled_qty = orders[i].filled;
                         ev.avg_price = orders[i].avg_price;
-                        ev.ts_ns_local = timer::mono_ns();
+                        ev.ts_ns_local = mono_ns_fast();
                         queue_order_event(ev);
                     }
                 }
@@ -300,7 +300,7 @@ protected:
                 OrderEvent done{};
                 done.venue_id = state_.venue_id;
                 done.type = OrderEventType::RESYNC_DONE;
-                done.ts_ns_local = timer::mono_ns();
+                done.ts_ns_local = mono_ns_fast();
                 queue_order_event(done);
                 state_.resync_in_progress.store(false, std::memory_order_relaxed);
             });
@@ -314,7 +314,7 @@ protected:
         state_.ws_connected.store(true, std::memory_order_relaxed);
 
         // Record connection time for 24-hour rotation tracking
-        state_.connect_time_ns.store(timer::mono_ns(), std::memory_order_relaxed);
+        state_.connect_time_ns.store(mono_ns_fast(), std::memory_order_relaxed);
 
         if (was_ever) {
             emit_order_event(OrderEventType::RECONNECT);
@@ -516,6 +516,55 @@ public:
         return true;
     }
 
+    /**
+     * Check order preconditions before placing an order.
+     * Verifies connectivity, rate limits, and trading enablement.
+     * @param order_type Type of order for logging (e.g., "market", "limit")
+     * @return 0 on success, -1 if preconditions not met
+     */
+    int check_order_preconditions(const char* order_type) {
+        if (!state_.running.load(std::memory_order_relaxed)) {
+            log_warn(Traits::name, "order_precond", "%s order rejected: not connected", order_type);
+            return -1;
+        }
+        if (!rest_allow()) {
+            log_warn(Traits::name, "order_precond", "%s order rejected: rate limited", order_type);
+            return -1;
+        }
+        return 0;
+    }
+
+    /**
+     * Get a reference price from the order book for validation.
+     * Used to estimate notional value for validation without requiring exact price.
+     * @param venue_sym Venue-specific symbol
+     * @param side "buy" or "sell"
+     * @return Reference price (best bid for sell, best ask for buy), or 0 if unavailable
+     */
+    double get_book_reference_price(const std::string& venue_sym, const char* side) {
+        // Try to get price from local book cache
+        hft::HftOrderBook* book_ptr = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(state_.books_mtx);
+            auto it = state_.books.find(venue_sym);
+            if (it == state_.books.end() || !it->second) {
+                return 0.0;  // No book data available
+            }
+            book_ptr = it->second.get();
+        }
+        // Read lock-free from HftOrderBook
+        hft::TopLevels top;
+        if (!book_ptr->read_top_levels(top)) {
+            return 0.0;
+        }
+        // For buy orders, use best ask; for sell orders, use best bid
+        if (strcmp(side, "buy") == 0 || strcmp(side, "BUY") == 0) {
+            return top.best_ask();
+        } else {
+            return top.best_bid();
+        }
+    }
+
     // =========================================================================
     // Status Helpers (shared implementation)
     // =========================================================================
@@ -543,15 +592,23 @@ public:
         emit_error(buf);
     }
 
-    void record_activity() {
-        state_.last_activity_ns.store(timer::mono_ns(), std::memory_order_relaxed);
-        uint64_t count = state_.msg_count.fetch_add(1, std::memory_order_relaxed);
+    [[gnu::always_inline]] inline void record_activity() {
+        // HOT PATH OPTIMIZATION: Batch atomic operations every 1024 messages
+        // Reduces 5 atomics/message to 5 atomics/1024 messages (~500x reduction)
+        thread_local uint64_t local_count = 0;
+        thread_local uint64_t local_ts = 0;
 
-        // Update venue health on successful message
-        state_.health.on_success();
+        local_count++;
+        local_ts = mono_ns_fast();
 
-        // Check for 24-hour connection rotation every ~1000 messages (avoid checking every tick)
-        if ((count & 0x3FF) == 0) {
+        if ((local_count & 0x3FF) == 0) [[unlikely]] {
+            // Flush batched updates to atomics
+            state_.msg_count.fetch_add(local_count, std::memory_order_relaxed);
+            state_.last_activity_ns.store(local_ts, std::memory_order_relaxed);
+            state_.health.on_success();  // Batch health update too
+            local_count = 0;
+
+            // Check for 24-hour connection rotation
             check_connection_rotation();
         }
     }
@@ -564,7 +621,7 @@ public:
     void check_connection_rotation() {
         if (!state_.should_rotate_connection()) return;
 
-        uint64_t age_hrs = (timer::mono_ns() - state_.connect_time_ns.load(std::memory_order_relaxed))
+        uint64_t age_hrs = (mono_ns_fast() - state_.connect_time_ns.load(std::memory_order_relaxed))
                            / (3600ULL * 1'000'000'000ULL);
         log_event(Traits::name, "conn_rotate", "connection age %llu hours, triggering reconnect",
                   static_cast<unsigned long long>(age_hrs));
@@ -582,7 +639,7 @@ public:
 
     void request_book_resync(const char* reason, const char* symbol = nullptr) {
         constexpr uint64_t kMinIntervalNs = 1'000'000'000ULL;  // 1s throttle
-        uint64_t now = timer::mono_ns();
+        uint64_t now = mono_ns_fast();
         uint64_t last = state_.last_md_resync_ns.load(std::memory_order_relaxed);
         if (now - last < kMinIntervalNs) {
             return;
@@ -631,22 +688,22 @@ public:
      * Call this in adapter quote handlers after sym_cache.lookup().
      * Enables zero-string hot path in on_quote() callback.
      */
-    static void fill_quote_indices(venue_quote_t& quote, const SymbolEntry* entry) {
-        if (entry && entry->resolved) {
+    [[gnu::always_inline]] static inline void fill_quote_indices(venue_quote_t& quote, const SymbolEntry* entry) {
+        if (entry && entry->resolved) [[likely]] {
             quote.i0 = entry->i0;
             quote.j0 = entry->j0;
             quote.indices_valid = 1;
-        } else {
+        } else [[unlikely]] {
             quote.i0 = -1;
             quote.j0 = -1;
             quote.indices_valid = 0;
         }
     }
 
-    void fill_symbol_fields(std::string_view venue_sym, const SymbolEntry* entry,
+    [[gnu::always_inline]] inline void fill_symbol_fields(std::string_view venue_sym, const SymbolEntry* entry,
                             char* symbol_out, size_t symbol_out_len,
                             char* canonical_out, size_t canonical_out_len) {
-        if (entry) {
+        if (entry) [[likely]] {
             std::memcpy(symbol_out, entry->venue_sym, entry->venue_sym_len + 1);
             std::memcpy(canonical_out, entry->canonical, entry->canonical_len + 1);
             return;
@@ -657,7 +714,7 @@ public:
         fast_parse::copy_to_buffer(canon, canonical_out, canonical_out_len);
     }
 
-    void init_quote(venue_quote_t& quote, std::string_view venue_sym, const SymbolEntry* entry) {
+    [[gnu::always_inline]] inline void init_quote(venue_quote_t& quote, std::string_view venue_sym, const SymbolEntry* entry) {
         quote.venue_id = state_.venue_id;
         quote.instrument_id = entry ? entry->instrument_id : -1;
         fill_symbol_fields(venue_sym, entry, quote.symbol, sizeof(quote.symbol),
@@ -665,14 +722,14 @@ public:
         fill_quote_indices(quote, entry);
     }
 
-    void init_trade(venue_trade_t& trade, std::string_view venue_sym, const SymbolEntry* entry) {
+    [[gnu::always_inline]] inline void init_trade(venue_trade_t& trade, std::string_view venue_sym, const SymbolEntry* entry) {
         trade.venue_id = state_.venue_id;
         trade.instrument_id = entry ? entry->instrument_id : -1;
         fill_symbol_fields(venue_sym, entry, trade.symbol, sizeof(trade.symbol),
                            trade.canonical, sizeof(trade.canonical));
     }
 
-    void init_depth(venue_depth_t& depth, std::string_view venue_sym, const SymbolEntry* entry) {
+    [[gnu::always_inline]] inline void init_depth(venue_depth_t& depth, std::string_view venue_sym, const SymbolEntry* entry) {
         depth.venue_id = state_.venue_id;
         depth.instrument_id = entry ? entry->instrument_id : -1;
         fill_symbol_fields(venue_sym, entry, depth.symbol, sizeof(depth.symbol),
@@ -682,7 +739,7 @@ public:
     bool feed_stale(uint64_t stale_timeout_ms) {
         uint64_t last = state_.last_activity_ns.load(std::memory_order_relaxed);
         if (last == 0) return false;
-        uint64_t age_ms = (timer::mono_ns() - last) / 1000000ULL;
+        uint64_t age_ms = (mono_ns_fast() - last) / 1000000ULL;
         if (age_ms > stale_timeout_ms) {
             log_event(Traits::name, "stale_feed", "age_ms=%llu limit=%llu",
                       static_cast<unsigned long long>(age_ms),
@@ -943,7 +1000,7 @@ public:
     double messages_per_sec() const {
         uint64_t count = state_.msg_count.load();
         uint64_t start = state_.msg_count_start.load();
-        uint64_t elapsed = timer::mono_ns() - start;
+        uint64_t elapsed = mono_ns_fast() - start;
         if (elapsed == 0) return 0.0;
         return static_cast<double>(count) / (static_cast<double>(elapsed) / 1e9);
     }
@@ -954,108 +1011,8 @@ public:
     int64_t get_clock_drift_ms() const { return state_.time_offset_ms.load(); }
     int sync_clock_impl() { return sync_time() ? 0 : -1; }
 
-    // =========================================================================
-    // Depth Snapshot (shared implementation)
-    // =========================================================================
-    void submit_depth_image(const char *symbol, const venue_depth_level_t *bids, size_t n_bids,
-                            const venue_depth_level_t *asks, size_t n_asks) {
-        std::string venue_sym = derived().symbol_to_venue(symbol);
-
-        // Get or create book (need lock for map access)
-        hft::HftOrderBook* book_ptr = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(state_.books_mtx);
-            book_ptr = &state_.get_or_create_book(venue_sym);
-        }
-
-        // Update book using HftOrderBook batch update (handles double-buffering)
-        std::vector<std::pair<double, double>> bid_updates, ask_updates;
-        bid_updates.reserve(n_bids);
-        ask_updates.reserve(n_asks);
-
-        for (size_t i = 0; i < n_bids; ++i) {
-            bid_updates.emplace_back(bids[i].price, bids[i].size);
-        }
-        for (size_t i = 0; i < n_asks; ++i) {
-            ask_updates.emplace_back(asks[i].price, asks[i].size);
-        }
-
-        book_ptr->batch_update(bid_updates, ask_updates, true /* is_snapshot */);
-    }
-
-    int get_depth_snapshot(const char *symbol, venue_depth_level_t *bids, size_t *n_bids,
-                           venue_depth_level_t *asks, size_t *n_asks, size_t max_levels) {
-        std::string venue_sym = derived().symbol_to_venue(symbol);
-
-        // Fast path: try lock-free top levels first (covers most sizing needs)
-        hft::HftOrderBook* book_ptr = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(state_.books_mtx);
-            auto it = state_.books.find(venue_sym);
-            if (it == state_.books.end() || !it->second) {
-                *n_bids = 0;
-                *n_asks = 0;
-                return -1;
-            }
-            book_ptr = it->second.get();
-        }
-        // Lock released - now we can read lock-free
-
-        if (!book_ptr->is_ready()) {
-            *n_bids = 0;
-            *n_asks = 0;
-            return -1;
-        }
-
-        // If max_levels <= TOP_LEVELS, use lock-free seqlock path
-        if (max_levels <= hft::TOP_LEVELS) {
-            hft::TopLevels top;
-            if (!book_ptr->read_top_levels(top)) {
-                *n_bids = 0;
-                *n_asks = 0;
-                return -1;
-            }
-
-            size_t bi = std::min(static_cast<size_t>(top.bid_count), max_levels);
-            for (size_t i = 0; i < bi; ++i) {
-                bids[i].price = top.bid_prices[i];
-                bids[i].size = top.bid_sizes[i];
-            }
-            *n_bids = bi;
-
-            size_t ai = std::min(static_cast<size_t>(top.ask_count), max_levels);
-            for (size_t i = 0; i < ai; ++i) {
-                asks[i].price = top.ask_prices[i];
-                asks[i].size = top.ask_sizes[i];
-            }
-            *n_asks = ai;
-
-            return 0;
-        }
-
-        // Full depth path: read from front buffer (still lock-free due to double-buffer)
-        const hft::FullBook& book = book_ptr->front();
-
-        size_t bi = 0;
-        for (const auto& [px, qty] : book.bids) {
-            if (bi >= max_levels) break;
-            bids[bi].price = px;
-            bids[bi].size = qty;
-            bi++;
-        }
-        *n_bids = bi;
-
-        size_t ai = 0;
-        for (const auto& [px, qty] : book.asks) {
-            if (ai >= max_levels) break;
-            asks[ai].price = px;
-            asks[ai].size = qty;
-            ai++;
-        }
-        *n_asks = ai;
-
-        return 0;
-    }
+    // Depth Snapshot methods - see base_adapter_depth.h
+#include "base_adapter_depth.h"
 
     // =========================================================================
     // Required Hooks (derived must implement unless default is provided)
@@ -1135,108 +1092,8 @@ public:
         return -1;
     }
 
-    // =========================================================================
-    // Async Order Operations (default implementations)
-    // =========================================================================
-    // These defaults return nullptr (not supported). Adapters with WebSocket
-    // order APIs (Binance, OKX, Bybit) override these with true async.
-    // REST-only adapters can use a thread-pool wrapper for async behavior.
-
-    /**
-     * Default place_market_async - REST async wrapper.
-     * Override in adapters with WebSocket order support.
-     */
-    async_order_t* place_market_async_impl(const char* symbol, const char* side,
-                                            double size, on_async_order_cb cb, void* user) {
-        if (!symbol || !side || !(size > 0.0)) {
-            log_event(Traits::name, "place_market_async", "invalid args");
-            return nullptr;
-        }
-        start_rest_async_worker();
-
-        static std::atomic<uint64_t> s_order_id{1};
-        // Use object pool (falls back to heap if exhausted)
-        async_order_t* order = order_pool_.acquire();
-        if (!order) order = new async_order_t{};
-        order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
-        order->venue_id = state_.venue_id;
-        async_order_status_store(order, ASYNC_ORDER_PENDING);
-        order->submit_time_ns = timer::mono_ns();
-        order->user_data = user;
-
-        RestAsyncTask task;
-        task.type = RestAsyncType::Market;
-        task.symbol = symbol;
-        task.side = side;
-        task.size = size;
-        task.order = order;
-        task.callback = cb;
-        task.user = user;
-
-        {
-            std::lock_guard<std::mutex> lock(rest_async_mtx_);
-            rest_async_queue_.push_back(std::move(task));
-        }
-        rest_async_cv_.notify_one();
-        return order;
-    }
-
-    /**
-     * Default place_ioc_async - REST async wrapper.
-     * Override in adapters with WebSocket order support.
-     */
-    async_order_t* place_ioc_async_impl(const char* symbol, const char* side,
-                                         double size, double price,
-                                         on_async_order_cb cb, void* user) {
-        if (!symbol || !side || !(size > 0.0) || !(price > 0.0)) {
-            log_event(Traits::name, "place_ioc_async", "invalid args");
-            return nullptr;
-        }
-        start_rest_async_worker();
-
-        static std::atomic<uint64_t> s_order_id{1};
-        // Use object pool (falls back to heap if exhausted)
-        async_order_t* order = order_pool_.acquire();
-        if (!order) order = new async_order_t{};
-        order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
-        order->venue_id = state_.venue_id;
-        async_order_status_store(order, ASYNC_ORDER_PENDING);
-        order->submit_time_ns = timer::mono_ns();
-        order->user_data = user;
-
-        RestAsyncTask task;
-        task.type = RestAsyncType::Ioc;
-        task.symbol = symbol;
-        task.side = side;
-        task.size = size;
-        task.price = price;
-        task.order = order;
-        task.callback = cb;
-        task.user = user;
-
-        {
-            std::lock_guard<std::mutex> lock(rest_async_mtx_);
-            rest_async_queue_.push_back(std::move(task));
-        }
-        rest_async_cv_.notify_one();
-        return order;
-    }
-
-    /**
-     * Poll async order status.
-     * Returns the current status value from the order handle.
-     */
-    int poll_async_order_impl(async_order_t* order) {
-        return async_order_status_load(order);
-    }
-
-    /**
-     * Free async order handle.
-     * Returns to object pool or deletes if heap-allocated.
-     */
-    void free_async_order_impl(async_order_t* order) {
-        order_pool_.release(order);  // Handles both pooled and heap-allocated
-    }
+    // Async Order Operations - see base_adapter_async.h
+#include "base_adapter_async.h"
 
     // =========================================================================
     // Default Dynamic Subscription (optional)

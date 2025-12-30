@@ -6,7 +6,7 @@
  */
 
 #include "okx_ws_input.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 
 using namespace simdjson;
 
@@ -165,7 +165,7 @@ void OkxWsInput::parse_bbo(std::string_view inst_id, dom::array& data) {
             }
         }
 
-        quote.ts_local = timer::mono_ns();
+        quote.ts_local = tsc_cycles();
 
         // Use WsInputBase helper to fill indices from cache
         if (entry) {
@@ -201,7 +201,7 @@ void OkxWsInput::parse_trades(std::string_view inst_id, dom::array& data) {
             trade.is_buy = (sv == "buy") ? 1 : 0;
         }
 
-        trade.ts_local = timer::mono_ns();
+        trade.ts_local = tsc_cycles();
 
         if (entry) {
             trade.instrument_id = entry->instrument_id;
@@ -297,7 +297,7 @@ void OkxWsInput::parse_books(std::string_view inst_id, dom::array& data, bool is
             quote.bid_size = book.bids.begin()->second;
             quote.ask = book.asks.begin()->first;
             quote.ask_size = book.asks.begin()->second;
-            quote.ts_local = timer::mono_ns();
+            quote.ts_local = tsc_cycles();
             if (entry) {
                 quote.instrument_id = entry->instrument_id;
                 quote.i0 = entry->i0;

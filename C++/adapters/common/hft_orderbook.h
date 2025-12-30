@@ -108,6 +108,12 @@ struct FullBook {
         update_id = other.update_id;
         ready = other.ready;
     }
+
+    // Best price accessors (for compatibility)
+    double best_bid() const { return bids.empty() ? 0.0 : bids.begin()->first; }
+    double best_ask() const { return asks.empty() ? 0.0 : asks.begin()->first; }
+    double best_bid_price() const { return best_bid(); }
+    double best_ask_price() const { return best_ask(); }
 };
 
 // =============================================================================

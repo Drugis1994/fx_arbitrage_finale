@@ -255,6 +255,12 @@ engine_t *engine_alloc_common(int n_ccy, int start_i_1b) {
     new (&e->pair_to_routes_flat) std::vector<int>();
     new (&e->pair_to_routes_offset) std::vector<int>();
     new (&e->scratch_route_ids) std::vector<int>();
+
+    // Pre-allocate vectors to avoid hot path allocations
+    e->pair_to_routes_flat.reserve(4096);     // Pairs × avg routes per pair
+    e->pair_to_routes_offset.reserve(1024);   // One offset per pair
+    e->scratch_route_ids.reserve(1024);       // Typical max routes
+
     e->use_affected_routes = false;
     e->eval_all_next = true;
     e->running.store(false, std::memory_order_relaxed);

@@ -8,7 +8,7 @@
  */
 
 #include "../ws_base.h"
-#include "../common/auth/hmac_sha256.h"
+#include "auth/hmac_sha256.h"
 #include "order_event_bus_okx.h"
 #include "utils/logger.h"
 

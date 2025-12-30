@@ -1,7 +1,7 @@
 #include "coinbase_in_ws.h"
 #include "coinbase_out_ws.h"
 #include "coinbase_adapter.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 
@@ -103,7 +103,7 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
                     if (!ticker["best_bid_quantity"].get_string().get(sv)) fast_parse::parse_double(sv, quote.bid_size);
                     if (!ticker["best_ask_quantity"].get_string().get(sv)) fast_parse::parse_double(sv, quote.ask_size);
 
-                    quote.ts_local = timer::mono_ns();
+                    quote.ts_local = tsc_cycles();
                     adapter.state_.cb_quote(&quote, adapter.state_.cb_quote_user);
                 }
             }
@@ -137,7 +137,7 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
                         fast_parse::copy_to_buffer(sv, t.trade_id, sizeof(t.trade_id));
                     }
 
-                    t.ts_local = timer::mono_ns();
+                    t.ts_local = tsc_cycles();
                     adapter.state_.cb_trade(&t, adapter.state_.cb_trade_user);
                 }
             }
@@ -173,15 +173,21 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
                     product_id_sv = pid_result.get_string().value();
                 }
                 const auto* entry = adapter.state_.sym_cache.lookup(product_id_sv);
-                std::string product_id(product_id_sv);
+                // HOT PATH: Use string_view directly (transparent hash lookup, no allocation)
 
                 venue_quote_t quote{};
                 bool emit_quote = false;
 
+                // HOT PATH FIX: Minimize mutex scope to only map lookup
+                // Uses transparent hash - string_view lookup without allocation
+                hft::HftOrderBook* book_ptr;
                 {
                     std::lock_guard<std::mutex> lock(adapter.state_.books_mtx);
-                    auto& book = adapter.state_.get_or_create_book(product_id);
+                    book_ptr = &adapter.state_.get_or_create_book(product_id_sv);
+                }
+                auto& book = *book_ptr;
 
+                {
                     auto& back = book.begin_write();
                     if (is_snapshot) [[unlikely]] {
                         back.bids.clear();
@@ -215,12 +221,12 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
                     const auto& updated = book.front();
                     if (adapter.state_.cb_quote && updated.ready &&
                         !updated.bids.empty() && !updated.asks.empty()) [[likely]] {
-                        adapter.init_quote(quote, product_id, entry);
+                        adapter.init_quote(quote, product_id_sv, entry);
                         quote.bid = updated.bids.begin()->first;
                         quote.bid_size = updated.bids.begin()->second;
                         quote.ask = updated.asks.begin()->first;
                         quote.ask_size = updated.asks.begin()->second;
-                        quote.ts_local = timer::mono_ns();
+                        quote.ts_local = tsc_cycles();
                         emit_quote = true;
                     }
                 }
@@ -239,7 +245,7 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
 void CoinbaseWsIn::handle_message(CoinbaseAdapter& adapter, std::string_view msg) {
     adapter.record_activity();
 
-    if (adapter.state_.cb_message) {
+    if (adapter.state_.cb_message) [[unlikely]] {
         std::string msg_copy(msg);
         adapter.state_.cb_message(adapter.state_.venue_id, msg_copy.c_str(), adapter.state_.cb_message_user);
     }

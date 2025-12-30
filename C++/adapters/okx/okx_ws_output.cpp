@@ -6,7 +6,7 @@
  */
 
 #include "okx_ws_output.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 
 #include <ctime>
 #include <cstdio>
@@ -71,7 +71,7 @@ std::string OkxWsOutput::place_market_order_impl(const char* symbol, const char*
     pending.symbol = symbol;
     pending.side = side;
     pending.callback = std::move(cb);
-    pending.submit_time_ns = timer::mono_ns();
+    pending.submit_time_ns = tsc_cycles();
     add_pending(client_id, std::move(pending));
 
     // OKX order format - fast snprintf
@@ -80,7 +80,7 @@ std::string OkxWsOutput::place_market_order_impl(const char* symbol, const char*
         R"({"id":"%s","op":"order","args":[{"instId":"%s","tdMode":"cash","side":"%s","ordType":"market","sz":"%.8f","clOrdId":"%s"}]})",
         client_id.c_str(), symbol, side, qty, client_id.c_str());
 
-    ws_->send(std::string_view(buf, len));
+    ws_->send(std::string(buf, len));
     return client_id;
 }
 
@@ -107,7 +107,7 @@ std::string OkxWsOutput::place_limit_order_impl(const char* symbol, const char* 
     pending.symbol = symbol;
     pending.side = side;
     pending.callback = std::move(cb);
-    pending.submit_time_ns = timer::mono_ns();
+    pending.submit_time_ns = tsc_cycles();
     add_pending(client_id, std::move(pending));
 
     // Map TIF to OKX ordType
@@ -121,7 +121,7 @@ std::string OkxWsOutput::place_limit_order_impl(const char* symbol, const char* 
         R"({"id":"%s","op":"order","args":[{"instId":"%s","tdMode":"cash","side":"%s","ordType":"%s","sz":"%.8f","px":"%.8f","clOrdId":"%s"}]})",
         client_id.c_str(), symbol, side, ord_type, qty, price, client_id.c_str());
 
-    ws_->send(std::string_view(buf, len));
+    ws_->send(std::string(buf, len));
     return client_id;
 }
 
@@ -146,7 +146,7 @@ std::string OkxWsOutput::cancel_order_impl(const char* symbol, const char* order
     pending.request_id = client_id;
     pending.symbol = symbol;
     pending.callback = std::move(cb);
-    pending.submit_time_ns = timer::mono_ns();
+    pending.submit_time_ns = tsc_cycles();
     add_pending(client_id, std::move(pending));
 
     // Fast snprintf
@@ -155,7 +155,7 @@ std::string OkxWsOutput::cancel_order_impl(const char* symbol, const char* order
         R"({"id":"%s","op":"cancel-order","args":[{"instId":"%s","ordId":"%s"}]})",
         client_id.c_str(), symbol, order_id);
 
-    ws_->send(std::string_view(buf, len));
+    ws_->send(std::string(buf, len));
     return client_id;
 }
 
@@ -237,7 +237,7 @@ std::string OkxWsOutput::build_login_payload() {
 
     char sign_str[64];
     snprintf(sign_str, sizeof(sign_str), "%sGET/users/self/verify", ts_buf);
-    std::string signature = hmac_sha256_base64(config().api_secret, sign_str);
+    std::string signature = auth::hmac_sha256_base64(config().api_secret, sign_str);
 
     char buf[512];
     int len = snprintf(buf, sizeof(buf),
@@ -283,10 +283,10 @@ void OkxWsOutput::parse_order_response(dom::element& doc) {
     if (!get_pending(std::string(request_id), pending)) return;
 
     adapter::OrderResult result{};
-    result.ts_local = timer::mono_ns();
+    result.ts_local = tsc_cycles();
 
     // Calculate latency using WsOutputBase helper
-    add_latency(result.ts_local - pending.submit_time_ns);
+    add_latency(tsc_to_ns_fast(result.ts_local - pending.submit_time_ns));
 
     std::string_view code;
     if (!doc["code"].get_string().get(code) && code == "0") {

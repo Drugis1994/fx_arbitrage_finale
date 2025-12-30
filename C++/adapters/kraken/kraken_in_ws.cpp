@@ -1,6 +1,6 @@
 #include "kraken_in_ws.h"
 #include "kraken_adapter.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 
@@ -80,7 +80,7 @@ void KrakenWsIn::handle_event(KrakenAdapter& /*adapter*/, dom::element& doc) {
 void KrakenWsIn::handle_message(KrakenAdapter& adapter, std::string_view msg) {
     adapter.record_activity();
 
-    if (adapter.state_.cb_message) {
+    if (adapter.state_.cb_message) [[unlikely]] {
         std::string msg_copy(msg);
         adapter.state_.cb_message(adapter.state_.venue_id, msg_copy.c_str(), adapter.state_.cb_message_user);
     }
@@ -115,15 +115,15 @@ void KrakenWsIn::handle_message(KrakenAdapter& adapter, std::string_view msg) {
     }
 
     const auto* entry = adapter.state_.sym_cache.lookup(pair_sv);
-    std::string pair(pair_sv);
+    // HOT PATH: Use string_view directly (transparent hash lookup, no allocation)
 
-    if (channel_sv == "ticker" && adapter.state_.cb_quote) {
+    if (channel_sv == "ticker" && adapter.state_.cb_quote) [[likely]] {
         dom::element data_elem = arr.at(1);
         if (!data_elem.is_object()) [[unlikely]] return;
         dom::object data = data_elem.get_object().value();
 
         venue_quote_t quote{};
-        adapter.init_quote(quote, pair, entry);
+        adapter.init_quote(quote, pair_sv, entry);
 
         auto b_result = data["b"];
         if (!b_result.error() && b_result.is_array()) [[likely]] {
@@ -169,12 +169,12 @@ void KrakenWsIn::handle_message(KrakenAdapter& adapter, std::string_view msg) {
             }
         }
 
-        quote.ts_local = timer::mono_ns();
+        quote.ts_local = tsc_cycles();
         adapter.state_.cb_quote(&quote, adapter.state_.cb_quote_user);
         return;
     }
 
-    if (channel_sv == "trade" && adapter.state_.cb_trade) {
+    if (channel_sv == "trade" && adapter.state_.cb_trade) [[likely]] {
         dom::element data_elem = arr.at(1);
         if (!data_elem.is_array()) [[unlikely]] return;
 
@@ -184,7 +184,7 @@ void KrakenWsIn::handle_message(KrakenAdapter& adapter, std::string_view msg) {
             if (fields.size() < 4) [[unlikely]] continue;
 
             venue_trade_t trade{};
-            adapter.init_trade(trade, pair, entry);
+            adapter.init_trade(trade, pair_sv, entry);
 
             auto it = fields.begin();
             if ((*it).is_string()) fast_parse::parse_double((*it).get_string().value(), trade.price);
@@ -197,7 +197,7 @@ void KrakenWsIn::handle_message(KrakenAdapter& adapter, std::string_view msg) {
                 trade.is_buy = (side == "b") ? 1 : 0;
             }
 
-            trade.ts_local = timer::mono_ns();
+            trade.ts_local = tsc_cycles();
             adapter.state_.cb_trade(&trade, adapter.state_.cb_trade_user);
         }
         return;
@@ -210,9 +210,16 @@ void KrakenWsIn::handle_message(KrakenAdapter& adapter, std::string_view msg) {
         bool emit_depth = false;
         bool need_resync = false;
 
+        // HOT PATH FIX: Minimize mutex scope to only map lookup
+        // Uses transparent hash - string_view lookup without allocation
+        hft::HftOrderBook* book_ptr;
         {
             std::lock_guard<std::mutex> lock(adapter.state_.books_mtx);
-            auto& book = adapter.state_.get_or_create_book(pair);
+            book_ptr = &adapter.state_.get_or_create_book(pair_sv);
+        }
+        auto& book = *book_ptr;
+
+        {
             bool saw_snapshot = false;
             bool saw_update = false;
 
@@ -272,27 +279,28 @@ void KrakenWsIn::handle_message(KrakenAdapter& adapter, std::string_view msg) {
 
             const auto& updated = book.front();
             if (!need_resync && adapter.state_.cb_quote && !updated.bids.empty() && !updated.asks.empty()) [[likely]] {
-                adapter.init_quote(quote, pair, entry);
+                adapter.init_quote(quote, pair_sv, entry);
                 quote.bid = updated.bids.begin()->first;
                 quote.bid_size = updated.bids.begin()->second;
                 quote.ask = updated.asks.begin()->first;
                 quote.ask_size = updated.asks.begin()->second;
-                quote.ts_local = timer::mono_ns();
+                quote.ts_local = tsc_cycles();
                 emit_quote = true;
             }
 
-            if (!need_resync && adapter.state_.cb_depth) {
-                adapter.init_depth(depth, pair, entry);
+            if (!need_resync && adapter.state_.cb_depth) [[likely]] {
+                adapter.init_depth(depth, pair_sv, entry);
                 depth.is_snapshot = 0;
                 depth.n_bids = updated.bids.size();
                 depth.n_asks = updated.asks.size();
-                depth.ts_local = timer::mono_ns();
+                depth.ts_local = tsc_cycles();
                 emit_depth = true;
             }
         }
 
         if (need_resync) {
-            adapter.request_book_resync("kraken_book_gap", pair.c_str());
+            // Cold path: only allocate string when c_str() is needed
+            adapter.request_book_resync("kraken_book_gap", std::string(pair_sv).c_str());
             return;
         }
 

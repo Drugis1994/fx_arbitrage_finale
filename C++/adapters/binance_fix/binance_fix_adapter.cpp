@@ -1,7 +1,7 @@
 // binance_fix_adapter.cpp - Binance FIX API adapter implementation
 #include "binance_fix_adapter.h"
-#include "../common/http_client.h"  // http_get, http_post
-#include "../common/auth/hmac_sha256.h"
+#include "http_client.h"  // http_get, http_post
+#include "auth/hmac_sha256.h"
 #include "utils/logger.h"
 #include "utils/ticks.h"
 #include "venue/venue_symbol_normalizer.h"  // sym_to_venue

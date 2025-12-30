@@ -5,7 +5,7 @@
  */
 
 #include "coinbase_ws_input.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 
 using namespace simdjson;
 
@@ -172,7 +172,7 @@ void CoinbaseWsInput::parse_ticker(dom::element& events) {
             if (!ticker["best_bid_quantity"].get_string().get(sv)) fast_parse::parse_double(sv, quote.bid_size);
             if (!ticker["best_ask_quantity"].get_string().get(sv)) fast_parse::parse_double(sv, quote.ask_size);
 
-            quote.ts_local = timer::mono_ns();
+            quote.ts_local = tsc_cycles();
 
             if (entry) {
                 quote.instrument_id = entry->instrument_id;
@@ -213,7 +213,7 @@ void CoinbaseWsInput::parse_market_trades(dom::element& events) {
                 fast_parse::copy_to_buffer(sv, trade.trade_id, sizeof(trade.trade_id));
             }
 
-            trade.ts_local = timer::mono_ns();
+            trade.ts_local = tsc_cycles();
 
             if (entry) {
                 trade.instrument_id = entry->instrument_id;
@@ -291,7 +291,7 @@ void CoinbaseWsInput::parse_level2(dom::element& events) {
                     quote.bid_size = book.bids.begin()->second;
                     quote.ask = book.asks.begin()->first;
                     quote.ask_size = book.asks.begin()->second;
-                    quote.ts_local = timer::mono_ns();
+                    quote.ts_local = tsc_cycles();
 
                     if (entry) {
                         quote.instrument_id = entry->instrument_id;

@@ -107,7 +107,7 @@ inline bool sv_equals(std::string_view sv, const char *str) {
 // =============================================================================
 
 /** Get current monotonic time in nanoseconds (for ts_local) */
-inline uint64_t now_ns() { return timer::mono_ns(); }
+inline uint64_t now_ns() { return mono_ns_fast(); }
 
 /** Get current wall clock time in milliseconds (for API timestamps) */
 inline uint64_t now_ms() { return timer::wall_ms(); }
@@ -249,6 +249,80 @@ template<typename T>
 inline bool get_bool(T &&elem, bool default_val = false) noexcept {
     auto b = elem.get_bool();
     return b.error() ? default_val : b.value_unsafe();
+}
+
+/**
+ * Get double from DOM element by key - handles string values
+ * (For REST API responses where numbers are often strings)
+ */
+[[gnu::hot]]
+inline double dom_get_double_str(dom::element& elem, const char* key) noexcept {
+    auto result = elem[key];
+    if (result.error()) return 0.0;
+
+    // Try double first
+    double d;
+    if (!result.get_double().get(d)) return d;
+
+    // Fall back to string parsing
+    std::string_view sv;
+    if (!result.get_string().get(sv)) {
+        double out;
+        if (fast_parse::parse_double(sv, out)) return out;
+    }
+    return 0.0;
+}
+
+/**
+ * Pre-padded buffer for simdjson ondemand parsing
+ * simdjson requires SIMDJSON_PADDING bytes after the JSON content
+ * This class provides a reusable buffer for zero-allocation hot paths
+ */
+class WsBuffer {
+public:
+    explicit WsBuffer(size_t initial_capacity = DEFAULT_CAPACITY)
+        : capacity_(initial_capacity + SIMDJSON_PADDING)
+        , buffer_(new char[capacity_]) {}
+
+    ~WsBuffer() { delete[] buffer_; }
+
+    // Non-copyable, movable
+    WsBuffer(const WsBuffer&) = delete;
+    WsBuffer& operator=(const WsBuffer&) = delete;
+    WsBuffer(WsBuffer&&) = default;
+    WsBuffer& operator=(WsBuffer&&) = default;
+
+    /**
+     * Prepare buffer with message content
+     * Returns pointer to buffer (valid until next prepare call)
+     */
+    [[gnu::hot]]
+    const char* prepare(std::string_view msg) {
+        size_t needed = msg.size() + SIMDJSON_PADDING;
+        if (needed > capacity_) {
+            delete[] buffer_;
+            capacity_ = needed * 2;  // Grow with headroom
+            buffer_ = new char[capacity_];
+        }
+        std::memcpy(buffer_, msg.data(), msg.size());
+        // Zero padding for simdjson safety
+        std::memset(buffer_ + msg.size(), 0, SIMDJSON_PADDING);
+        return buffer_;
+    }
+
+    [[nodiscard]] size_t capacity() const noexcept { return capacity_; }
+
+private:
+    size_t capacity_;
+    char* buffer_;
+};
+
+/**
+ * Thread-local WebSocket buffer for zero-allocation JSON parsing
+ */
+inline WsBuffer& get_ws_buffer() {
+    thread_local WsBuffer buffer;
+    return buffer;
 }
 
 } // namespace fast_json

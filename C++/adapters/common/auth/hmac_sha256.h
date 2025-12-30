@@ -5,6 +5,8 @@
 #include <string>
 #include <openssl/hmac.h>
 #include <openssl/evp.h>
+#include <openssl/bio.h>
+#include <openssl/buffer.h>
 
 namespace auth {
 

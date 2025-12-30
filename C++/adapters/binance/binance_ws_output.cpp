@@ -9,7 +9,7 @@
  */
 
 #include "binance_ws_output.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 #include "order_event_bus_binance.h"
 #include "utils/logger.h"
 
@@ -152,7 +152,7 @@ void BinanceWsOutput::disconnect() {
             result.venue_id = config_.venue_id;
             result.success = false;
             result.error_msg = "WebSocket disconnected";
-            result.ts_local = timer::mono_ns();
+            result.ts_local = tsc_cycles();
             pending.callback(result);
         }
     }
@@ -346,7 +346,7 @@ std::string BinanceWsOutput::place_market_order(const char* symbol, const char* 
     pending.symbol = bn_symbol;
     pending.side = bn_side;
     pending.callback = std::move(cb);
-    pending.submit_time_ns = timer::mono_ns();
+    pending.submit_time_ns = tsc_cycles();
 
     send_request("order.place", params, request_id, std::move(pending));
     return request_id;
@@ -382,7 +382,7 @@ std::string BinanceWsOutput::place_limit_order(const char* symbol, const char* s
     pending.symbol = bn_symbol;
     pending.side = bn_side;
     pending.callback = std::move(cb);
-    pending.submit_time_ns = timer::mono_ns();
+    pending.submit_time_ns = tsc_cycles();
 
     send_request("order.place", params, request_id, std::move(pending));
     return request_id;
@@ -412,7 +412,7 @@ std::string BinanceWsOutput::cancel_order(const char* symbol, const char* order_
     pending.request_id = request_id;
     pending.symbol = bn_symbol;
     pending.callback = std::move(cb);
-    pending.submit_time_ns = timer::mono_ns();
+    pending.submit_time_ns = tsc_cycles();
 
     send_request("order.cancel", params, request_id, std::move(pending));
     return request_id;
@@ -442,7 +442,7 @@ std::string BinanceWsOutput::query_order(const char* symbol, const char* order_i
     pending.request_id = request_id;
     pending.symbol = bn_symbol;
     pending.callback = std::move(cb);
-    pending.submit_time_ns = timer::mono_ns();
+    pending.submit_time_ns = tsc_cycles();
 
     send_request("order.status", params, request_id, std::move(pending));
     return request_id;
@@ -465,13 +465,13 @@ void BinanceWsOutput::parse_order_response(const std::string& request_id,
         pending_orders_.erase(it);
     }
 
-    uint64_t now_ns = timer::mono_ns();
-    uint64_t latency_ns = now_ns - pending.submit_time_ns;
+    uint64_t now_cycles = tsc_cycles();
+    uint64_t latency_ns = tsc_to_ns_fast(now_cycles - pending.submit_time_ns);
 
     BinanceOrderResult out{};
     out.venue_id = config_.venue_id;
     out.success = true;
-    out.ts_local = now_ns;
+    out.ts_local = now_cycles;
 
     // Parse order ID
     auto order_id_val = result["orderId"];
@@ -580,7 +580,7 @@ void BinanceWsOutput::fail_pending_order(const std::string& request_id, const ch
         result.venue_id = config_.venue_id;
         result.success = false;
         result.error_msg = error;
-        result.ts_local = timer::mono_ns();
+        result.ts_local = tsc_cycles();
         fast_parse::copy_to_buffer(pending.symbol, result.symbol, sizeof(result.symbol));
         fast_parse::copy_to_buffer(pending.side, result.side, sizeof(result.side));
         pending.callback(result);

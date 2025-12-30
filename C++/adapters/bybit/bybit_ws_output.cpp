@@ -5,7 +5,7 @@
  */
 
 #include "bybit_ws_output.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 
 #include <ctime>
 #include <cstdio>
@@ -68,7 +68,7 @@ std::string BybitWsOutput::place_market_order_impl(const char* symbol, const cha
     pending.symbol = symbol;
     pending.side = side;
     pending.callback = std::move(cb);
-    pending.submit_time_ns = timer::mono_ns();
+    pending.submit_time_ns = tsc_cycles();
     add_pending(client_id, std::move(pending));
 
     // Bybit V5 order format
@@ -81,7 +81,7 @@ std::string BybitWsOutput::place_market_order_impl(const char* symbol, const cha
         R"({"reqId":"%s","header":{"X-BAPI-TIMESTAMP":"%llu"},"op":"order.create","args":[{"category":"spot","symbol":"%s","side":"%s","orderType":"Market","qty":"%.8f","orderLinkId":"%s"}]})",
         client_id.c_str(), (unsigned long long)ts, symbol, bybit_side, qty, client_id.c_str());
 
-    ws_->send(std::string_view(buf, len));
+    ws_->send(std::string(buf, len));
     return client_id;
 }
 
@@ -108,7 +108,7 @@ std::string BybitWsOutput::place_limit_order_impl(const char* symbol, const char
     pending.symbol = symbol;
     pending.side = side;
     pending.callback = std::move(cb);
-    pending.submit_time_ns = timer::mono_ns();
+    pending.submit_time_ns = tsc_cycles();
     add_pending(client_id, std::move(pending));
 
     const char* bybit_side = (strcmp(side, "buy") == 0) ? "Buy" : "Sell";
@@ -126,7 +126,7 @@ std::string BybitWsOutput::place_limit_order_impl(const char* symbol, const char
         R"({"reqId":"%s","header":{"X-BAPI-TIMESTAMP":"%llu"},"op":"order.create","args":[{"category":"spot","symbol":"%s","side":"%s","orderType":"Limit","qty":"%.8f","price":"%.8f","timeInForce":"%s","orderLinkId":"%s"}]})",
         client_id.c_str(), (unsigned long long)ts, symbol, bybit_side, qty, price, time_in_force, client_id.c_str());
 
-    ws_->send(std::string_view(buf, len));
+    ws_->send(std::string(buf, len));
     return client_id;
 }
 
@@ -151,7 +151,7 @@ std::string BybitWsOutput::cancel_order_impl(const char* symbol, const char* ord
     pending.request_id = client_id;
     pending.symbol = symbol;
     pending.callback = std::move(cb);
-    pending.submit_time_ns = timer::mono_ns();
+    pending.submit_time_ns = tsc_cycles();
     add_pending(client_id, std::move(pending));
 
     uint64_t ts = static_cast<uint64_t>(std::time(nullptr)) * 1000;
@@ -161,7 +161,7 @@ std::string BybitWsOutput::cancel_order_impl(const char* symbol, const char* ord
         R"({"reqId":"%s","header":{"X-BAPI-TIMESTAMP":"%llu"},"op":"order.cancel","args":[{"category":"spot","symbol":"%s","orderId":"%s"}]})",
         client_id.c_str(), (unsigned long long)ts, symbol, order_id);
 
-    ws_->send(std::string_view(buf, len));
+    ws_->send(std::string(buf, len));
     return client_id;
 }
 
@@ -230,7 +230,7 @@ std::string BybitWsOutput::build_auth_payload() {
 
     char sign_str[64];
     snprintf(sign_str, sizeof(sign_str), "GET/realtime%llu", (unsigned long long)expires);
-    std::string signature = hmac_sha256_hex(config().api_secret, sign_str);
+    std::string signature = auth::hmac_sha256_hex(config().api_secret, sign_str);
 
     char buf[256];
     int len = snprintf(buf, sizeof(buf),
@@ -329,9 +329,9 @@ void BybitWsOutput::parse_order_response(dom::element& doc) {
     if (!get_pending(std::string(req_id), pending)) return;
 
     adapter::OrderResult result{};
-    result.ts_local = timer::mono_ns();
+    result.ts_local = tsc_cycles();
 
-    add_latency(result.ts_local - pending.submit_time_ns);
+    add_latency(tsc_to_ns_fast(result.ts_local - pending.submit_time_ns));
 
     int64_t ret_code = 0;
     doc["retCode"].get_int64().get(ret_code);

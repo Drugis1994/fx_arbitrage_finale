@@ -44,7 +44,7 @@ inline bool publish_fill(const char* client_id, const char* venue_id,
     ev.last_fill_price = avg_price;
     ev.commission = commission;
     ev.cumulative_quote = avg_price * filled_qty;
-    ev.ts_local = timer::mono_ns();
+    ev.ts_local = tsc_cycles();
     copy_str(client_id, ev.client_order_id, sizeof(ev.client_order_id));
     copy_str(venue_id, ev.venue_order_id, sizeof(ev.venue_order_id));
     copy_str(symbol, ev.symbol, sizeof(ev.symbol));
@@ -72,7 +72,7 @@ inline bool publish_partial(const char* client_id, const char* venue_id,
     ev.last_fill_price = last_price;
     ev.commission = commission;
     ev.cumulative_quote = avg_price * cumulative_qty;
-    ev.ts_local = timer::mono_ns();
+    ev.ts_local = tsc_cycles();
     copy_str(client_id, ev.client_order_id, sizeof(ev.client_order_id));
     copy_str(venue_id, ev.venue_order_id, sizeof(ev.venue_order_id));
     copy_str(symbol, ev.symbol, sizeof(ev.symbol));
@@ -97,7 +97,7 @@ inline bool publish_partial_canceled(const char* client_id, const char* venue_id
     ev.last_fill_price = avg_price;
     ev.commission = commission;
     ev.cumulative_quote = avg_price * filled_qty;
-    ev.ts_local = timer::mono_ns();
+    ev.ts_local = tsc_cycles();
     copy_str(client_id, ev.client_order_id, sizeof(ev.client_order_id));
     copy_str(venue_id, ev.venue_order_id, sizeof(ev.venue_order_id));
     copy_str(symbol, ev.symbol, sizeof(ev.symbol));
@@ -114,7 +114,7 @@ inline bool publish_ack(const char* client_id, const char* venue_id,
     ev.venue_id = VENUE_ID;
     ev.type = EventType::ACKED;
     ev.side = side;
-    ev.ts_local = timer::mono_ns();
+    ev.ts_local = tsc_cycles();
     copy_str(client_id, ev.client_order_id, sizeof(ev.client_order_id));
     copy_str(venue_id, ev.venue_order_id, sizeof(ev.venue_order_id));
     if (symbol) copy_str(symbol, ev.symbol, sizeof(ev.symbol));
@@ -128,7 +128,7 @@ inline bool publish_reject(const char* client_id, int16_t error_code,
     ev.type = EventType::REJECTED;
     ev.side = side;
     ev.error_code = error_code;
-    ev.ts_local = timer::mono_ns();
+    ev.ts_local = tsc_cycles();
     copy_str(client_id, ev.client_order_id, sizeof(ev.client_order_id));
     if (symbol) copy_str(symbol, ev.symbol, sizeof(ev.symbol));
     return publish_routed(ev);
@@ -142,7 +142,7 @@ inline bool publish_canceled(const char* client_id, const char* venue_id,
     ev.type = EventType::CANCELED;
     ev.side = side;
     ev.filled_qty = filled_qty;
-    ev.ts_local = timer::mono_ns();
+    ev.ts_local = tsc_cycles();
     copy_str(client_id, ev.client_order_id, sizeof(ev.client_order_id));
     copy_str(venue_id, ev.venue_order_id, sizeof(ev.venue_order_id));
     copy_str(symbol, ev.symbol, sizeof(ev.symbol));
@@ -157,7 +157,7 @@ inline bool publish_expired(const char* client_id, const char* venue_id,
     ev.type = EventType::EXPIRED;
     ev.side = side;
     ev.filled_qty = filled_qty;
-    ev.ts_local = timer::mono_ns();
+    ev.ts_local = tsc_cycles();
     copy_str(client_id, ev.client_order_id, sizeof(ev.client_order_id));
     copy_str(venue_id, ev.venue_order_id, sizeof(ev.venue_order_id));
     copy_str(symbol, ev.symbol, sizeof(ev.symbol));
@@ -172,7 +172,7 @@ inline bool publish_disconnect() {
     OrderEvent ev{};
     ev.venue_id = VENUE_ID;
     ev.type = EventType::DISCONNECT;
-    ev.ts_local = timer::mono_ns();
+    ev.ts_local = tsc_cycles();
     return publish_routed(ev);
 }
 
@@ -180,7 +180,7 @@ inline bool publish_reconnect() {
     OrderEvent ev{};
     ev.venue_id = VENUE_ID;
     ev.type = EventType::RECONNECT;
-    ev.ts_local = timer::mono_ns();
+    ev.ts_local = tsc_cycles();
     return publish_routed(ev);
 }
 

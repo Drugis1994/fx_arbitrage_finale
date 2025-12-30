@@ -155,7 +155,7 @@ public:
         pos->total_commission += commission;
         pos->total_volume += qty * price;
         pos->fill_count++;
-        pos->last_update_ns = timer::mono_ns();
+        pos->last_update_ns = mono_ns_fast();
     }
 
     /**

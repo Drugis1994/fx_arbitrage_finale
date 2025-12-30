@@ -9,6 +9,7 @@
  */
 
 #include "order_event_types.h"
+#include "infra/tsc_timer.h"
 #include <array>
 #include <cstring>
 
@@ -156,7 +157,7 @@ public:
         state->original_qty = qty;
         state->remaining_qty = qty;
         state->status = OrderStatus::PENDING;
-        state->submit_time_ns = timer::mono_ns();
+        state->submit_time_ns = tsc_cycles();
         stores_[venue_id].active_count++;
 
         return state;
@@ -188,7 +189,7 @@ public:
         }
 
         // Apply event
-        int64_t now = ev.ts_local > 0 ? ev.ts_local : timer::mono_ns();
+        int64_t now = ev.ts_local > 0 ? static_cast<int64_t>(tsc_to_ns_fast(static_cast<uint64_t>(ev.ts_local))) : mono_ns_fast();
 
         switch (ev.type) {
             case EventType::ACKED:

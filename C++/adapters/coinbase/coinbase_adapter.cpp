@@ -1,16 +1,16 @@
 // coinbase_adapter.cpp - Coinbase adapter implementation
-// Refactored using BaseAdapter CRTP (~550 lines, down from 1898)
+// Split files: coinbase_rest_orders.cpp, coinbase_exchange_info.cpp
 // CDP Advanced Trade API only
 
 #include "coinbase_adapter.h"
-#include "../common/base_adapter_impl.h"
-#include "../common/http_client.h"
-#include "../common/fast_parser.h"
-#include "../common/fast_format.h"
-#include "../common/json_helpers.h"
-#include "../common/http_helpers.h"
-#include "../common/rest_helpers.h"
-#include "../common/order_event_bus.h"
+#include "base_adapter_impl.h"
+#include "http_client.h"
+#include "fast_parser.h"
+#include "fast_format.h"
+#include "json_helpers.h"
+#include "http_helpers.h"
+#include "rest_helpers.h"
+#include "order_event_bus.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 #include "utils/units.h"
@@ -335,7 +335,7 @@ void CoinbaseAdapter::stop_rest_order_worker() {
             }
         }
         if (!found || !pending.order) continue;
-        pending.order->complete_time_ns = timer::mono_ns();
+        pending.order->complete_time_ns = tsc_cycles();
         pending.order->error_msg = "Order queue stopped";
         async_order_status_update(pending.order, ASYNC_ORDER_REJECTED);
         if (pending.callback) {
@@ -503,7 +503,7 @@ void CoinbaseAdapter::rest_order_worker() {
         }
 
         if (!resp.ok) {
-            pending.order->complete_time_ns = timer::mono_ns();
+            pending.order->complete_time_ns = tsc_cycles();
             pending.order->error_msg = "REST order failed";
             async_order_status_update(pending.order, ASYNC_ORDER_REJECTED);
             log_event("coinbase", "async_reject", "client_id=%s err=%s",
@@ -513,7 +513,7 @@ void CoinbaseAdapter::rest_order_worker() {
         }
 
         if (resp.have_fill) {
-            pending.order->complete_time_ns = timer::mono_ns();
+            pending.order->complete_time_ns = tsc_cycles();
             pending.order->fill.venue_id = state_.venue_id;
             if (!resp.order_id.empty()) {
                 rest_helpers::safe_strcpy(pending.order->fill.order_id, resp.order_id);
@@ -522,14 +522,14 @@ void CoinbaseAdapter::rest_order_worker() {
             rest_helpers::safe_strcpy(pending.order->fill.side, pending.side);
             pending.order->fill.size = resp.filled_size > 0.0 ? resp.filled_size : pending.qty;
             pending.order->fill.price = resp.avg_price > 0.0 ? resp.avg_price : pending.ref_price;
-            pending.order->fill.ts_local = timer::mono_ns();
+            pending.order->fill.ts_local = tsc_cycles();
             async_order_status_update(pending.order, ASYNC_ORDER_FILLED);
             if (pending.callback) pending.callback(pending.order, pending.user);
             continue;
         }
 
         if (!user_ws_connected_.load(std::memory_order_relaxed)) {
-            pending.order->complete_time_ns = timer::mono_ns();
+            pending.order->complete_time_ns = tsc_cycles();
             pending.order->error_msg = "No user WS for fill confirmation";
             async_order_status_update(pending.order, ASYNC_ORDER_REJECTED);
             log_event("coinbase", "async_reject", "client_id=%s no user ws", task.client_order_id.c_str());
@@ -538,193 +538,6 @@ void CoinbaseAdapter::rest_order_worker() {
         }
         // Await user WS events for final fill/cancel/reject.
     }
-}
-
-// =============================================================================
-// Exchange Info & Fees
-// =============================================================================
-
-void CoinbaseAdapter::load_exchange_info(const std::vector<std::string>& symbols) {
-    if (!rest_allow()) return;
-    sleep_backoff();
-
-    std::string path = "/api/v3/brokerage/products";
-    std::vector<std::string> headers;
-    if (!state_.api_key.empty() && !state_.api_secret.empty() && ec_key_) {
-        std::string jwt = create_jwt("GET", path);
-        if (jwt.empty()) {
-            log_event("coinbase", "auth_error", "CDP JWT creation failed");
-            return;
-        }
-        headers.push_back("Authorization: Bearer " + jwt);
-    } else {
-        log_event("coinbase", "auth_skip", "no CDP credentials; requesting public products");
-    }
-    std::string url = state_.rest_url + path;
-
-    HttpResponse resp;
-    if (http_get(url.c_str(), headers, resp, kCoinbaseHttpOpts) != 0 || resp.status != 200) {
-        if (resp.status == 401 || resp.status == 403) {
-            log_event("coinbase", "auth_error", "products HTTP %ld: check API key/secret", resp.status);
-        } else {
-            log_event("coinbase", "products_failed", "status=%ld body=%s",
-                      resp.status, resp.body.substr(0, 200).c_str());
-        }
-        return;
-    }
-    decay_backoff();
-
-    try {
-        auto j = json::parse(resp.body);
-
-        // Build set of wanted symbols (converted to Coinbase format)
-        std::unordered_set<std::string> wanted;
-        for (const auto& sym : symbols) {
-            wanted.insert(symbol_to_venue(sym));
-        }
-
-        // Parse products array (response shape can vary)
-        json products_array;
-        if (j.contains("products")) {
-            products_array = j["products"];
-        } else if (j.is_array()) {
-            products_array = j;
-        }
-
-        std::lock_guard<std::mutex> lock(state_.meta_mtx);
-        size_t found = 0;
-        for (const auto& product : products_array) {
-            std::string product_id;
-            if (product.contains("product_id")) {
-                product_id = product["product_id"].get<std::string>();
-            } else if (product.contains("id")) {
-                product_id = product["id"].get<std::string>();
-            }
-
-            if (product_id.empty()) continue;
-
-            // Check if this is a product we want
-            if (!wanted.empty() && wanted.find(product_id) == wanted.end()) continue;
-
-            CommonState::InstrumentMeta m;
-
-            // Parse trading constraints
-            if (product.contains("base_min_size"))
-                m.min_qty = std::stod(product["base_min_size"].get<std::string>());
-            if (product.contains("base_max_size"))
-                m.max_qty = std::stod(product["base_max_size"].get<std::string>());
-            if (product.contains("base_increment"))
-                m.lot_step = std::stod(product["base_increment"].get<std::string>());
-            if (product.contains("quote_increment"))
-                m.price_tick = std::stod(product["quote_increment"].get<std::string>());
-
-            state_.meta[product_id] = m;
-            found++;
-        }
-
-        log_event("coinbase", "metadata_loaded", "n=%zu wanted=%zu", found, wanted.size());
-
-        // Warn about missing products
-        for (const auto& w : wanted) {
-            if (state_.meta.find(w) == state_.meta.end()) {
-                log_event("coinbase", "product_not_found", "%s", w.c_str());
-            }
-        }
-    } catch (const std::exception& e) {
-        log_event("coinbase", "products_parse_error", "%s", e.what());
-    }
-}
-
-void CoinbaseAdapter::load_trading_fees() {
-    if (state_.api_key.empty() || state_.api_secret.empty()) {
-        log_warn("coinbase", "no_api_keys", "cannot fetch real fees without API credentials");
-        return;
-    }
-    if (!rest_allow()) return;
-
-    if (!ec_key_) {
-        log_event("coinbase", "auth_error", "CDP EC key invalid; cannot fetch fees");
-        return;
-    }
-    std::string path = "/api/v3/brokerage/transaction_summary";
-    std::string jwt = create_jwt("GET", path);
-    if (jwt.empty()) {
-        log_event("coinbase", "auth_error", "CDP JWT creation failed");
-        return;
-    }
-
-    std::string url = state_.rest_url + path;
-    std::vector<std::string> headers = {
-        "Authorization: Bearer " + jwt,
-        "Content-Type: application/json"
-    };
-
-    HttpResponse resp;
-    if (http_get(url.c_str(), headers, resp, kCoinbaseHttpOpts) != 0 || resp.status != 200) {
-        if (resp.status == 401 || resp.status == 403) {
-            log_event("coinbase", "auth_error", "fees HTTP %ld: check API key/secret", resp.status);
-        } else {
-            log_event("coinbase", "fees_failed", "status=%ld body=%s",
-                      resp.status, resp.body.substr(0, 200).c_str());
-        }
-        return;
-    }
-
-    try {
-        auto j = json::parse(resp.body);
-        if (j.contains("fee_tier")) {
-            auto& tier = j["fee_tier"];
-            if (tier.contains("taker_fee_rate")) {
-                double rate = std::stod(tier["taker_fee_rate"].get<std::string>());
-                state_.taker_fee_bps = rate * BPS_SCALE;
-            }
-            if (tier.contains("maker_fee_rate")) {
-                double rate = std::stod(tier["maker_fee_rate"].get<std::string>());
-                state_.maker_fee_bps = rate * BPS_SCALE;
-            }
-        }
-    } catch (const std::exception& e) {
-        log_event("coinbase", "fees_parse_error", "%s", e.what());
-    }
-    if (state_.taker_fee_bps > 0.0) {
-        log_event("coinbase", "fees_loaded", "taker=%.1f maker=%.1f bps (CDP)",
-                  state_.taker_fee_bps, state_.maker_fee_bps);
-    } else {
-        log_warn("coinbase", "zero_fees", "CDP API returned 0 fees");
-    }
-}
-
-// =============================================================================
-// Time Synchronization
-// =============================================================================
-
-int64_t CoinbaseAdapter::fetch_server_time_ms() {
-    if (!rest_allow()) return 0;
-
-    std::string url = state_.rest_url + "/api/v3/brokerage/time";
-
-    HttpResponse resp;
-    uint64_t t0 = timer::wall_ms();
-    if (http_get(url.c_str(), {}, resp, kCoinbaseHttpOpts) != 0 || resp.status != 200) {
-        return 0;
-    }
-    uint64_t t1 = timer::wall_ms();
-
-    try {
-        auto j = json::parse(resp.body);
-        int64_t server_ms = 0;
-
-        if (j.contains("epochMillis")) {
-            server_ms = std::stoll(j["epochMillis"].get<std::string>());
-        } else if (j.contains("epochSeconds")) {
-            server_ms = std::stoll(j["epochSeconds"].get<std::string>()) * 1000;
-        }
-
-        if (server_ms > 0) {
-            return server_ms + (int64_t)(t1 - t0) / 2;
-        }
-    } catch (...) {}
-    return 0;
 }
 
 // =============================================================================
@@ -780,7 +593,7 @@ int CoinbaseAdapter::get_balances_impl(venue_balance_t* out, size_t max, size_t*
             out[count].locked = std::stod(acc["hold"]["value"].get<std::string>());
         }
         out[count].total = out[count].free + out[count].locked;
-        out[count].ts_local = timer::mono_ns();
+        out[count].ts_local = tsc_cycles();
 
         if (out[count].total > 0.0) {
             count++;
@@ -834,7 +647,7 @@ int CoinbaseAdapter::place_market_impl(const char* sym, const char* side, double
         rest_helpers::safe_strcpy(out->symbol, product_id);
         rest_helpers::safe_strcpy(out->side, side);
         out->size = size;
-        out->ts_local = timer::mono_ns();
+        out->ts_local = tsc_cycles();
     }
     return 0;
 }
@@ -887,7 +700,7 @@ int CoinbaseAdapter::place_limit_impl(const char* sym, const char* side, double 
         rest_helpers::safe_strcpy(out->status, "new");
         out->price = price;
         out->size = size;
-        out->ts_local = timer::mono_ns();
+        out->ts_local = tsc_cycles();
     }
     return 0;
 }
@@ -956,7 +769,7 @@ int CoinbaseAdapter::get_open_orders_impl(venue_order_t* out, size_t max, size_t
             if (o.contains("side")) {
                 rest_helpers::safe_strcpy(out[count].side, o["side"].get<std::string>());
             }
-            out[count].ts_local = timer::mono_ns();
+            out[count].ts_local = tsc_cycles();
             count++;
         }
     }
@@ -1023,7 +836,7 @@ int CoinbaseAdapter::place_ioc_impl(const char* sym, const char* side, double si
         rest_helpers::safe_strcpy(out->side, side);
         out->price = price;
         out->size = size;  // Requested size; actual fill may be partial
-        out->ts_local = timer::mono_ns();
+        out->ts_local = tsc_cycles();
     }
     log_event("coinbase", "place_ioc", "sym=%s side=%s size=%.8f price=%.8f",
               product_id.c_str(), side, size, price);
@@ -1096,7 +909,7 @@ int CoinbaseAdapter::place_fok_impl(const char* sym, const char* side, double si
         rest_helpers::safe_strcpy(out->side, side);
         out->price = price;
         out->size = size;  // FOK fills completely or not at all
-        out->ts_local = timer::mono_ns();
+        out->ts_local = tsc_cycles();
     }
     log_event("coinbase", "place_fok", "sym=%s side=%s size=%.8f price=%.8f",
               product_id.c_str(), side, size, price);
@@ -1138,7 +951,7 @@ async_order_t* CoinbaseAdapter::place_market_async_impl(const char* symbol, cons
     order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
     order->venue_id = state_.venue_id;
     async_order_status_store(order, ASYNC_ORDER_PENDING);
-    order->submit_time_ns = timer::mono_ns();
+    order->submit_time_ns = tsc_cycles();
     order->user_data = user;
 
     std::string client_order_id = generate_nonce();
@@ -1199,7 +1012,7 @@ async_order_t* CoinbaseAdapter::place_ioc_async_impl(const char* symbol, const c
     order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
     order->venue_id = state_.venue_id;
     async_order_status_store(order, ASYNC_ORDER_PENDING);
-    order->submit_time_ns = timer::mono_ns();
+    order->submit_time_ns = tsc_cycles();
     order->user_data = user;
 
     std::string client_order_id = generate_nonce();
@@ -1247,8 +1060,8 @@ int CoinbaseAdapter::poll_async_order_impl(async_order_t* order) {
     int status = async_order_status_load(order);
     if (status != ASYNC_ORDER_PENDING) return status;
 
-    uint64_t now = timer::mono_ns();
-    if (now - order->submit_time_ns <= pending_order_timeout_ns_) {
+    uint64_t now = tsc_cycles();
+    if (tsc_to_ns_fast(now - order->submit_time_ns) <= pending_order_timeout_ns_) {
         return async_order_status_load(order);
     }
 
@@ -1327,7 +1140,7 @@ void CoinbaseAdapter::update_pending_async_order(const OrderEvent& ev, double le
                 }
                 it->second.order->fill.size = ev.filled_qty;
                 it->second.order->fill.price = ev.avg_price > 0.0 ? ev.avg_price : it->second.ref_price;
-                it->second.order->fill.ts_local = timer::mono_ns();
+                it->second.order->fill.ts_local = tsc_cycles();
             }
             return;
         }
@@ -1348,7 +1161,7 @@ void CoinbaseAdapter::update_pending_async_order(const OrderEvent& ev, double le
 
     if (!finalize || !pending.order) return;
 
-    pending.order->complete_time_ns = timer::mono_ns();
+    pending.order->complete_time_ns = tsc_cycles();
     async_order_status_update(pending.order, final_status);
 
     if (final_status == ASYNC_ORDER_FILLED) {
@@ -1362,7 +1175,7 @@ void CoinbaseAdapter::update_pending_async_order(const OrderEvent& ev, double le
         rest_helpers::safe_strcpy(pending.order->fill.side, pending.side);
         pending.order->fill.size = ev.filled_qty > 0.0 ? ev.filled_qty : pending.qty;
         pending.order->fill.price = ev.avg_price > 0.0 ? ev.avg_price : pending.ref_price;
-        pending.order->fill.ts_local = timer::mono_ns();
+        pending.order->fill.ts_local = tsc_cycles();
     } else {
         pending.order->error_msg = "Order rejected/canceled";
     }

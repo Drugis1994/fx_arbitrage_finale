@@ -7,10 +7,10 @@
 
 #include "coinbase_rest_orders.h"
 #include "coinbase_adapter.h"
-#include "../common/http_client.h"
-#include "../common/http_helpers.h"
-#include "../common/json_helpers.h"
-#include "../common/rest_helpers.h"
+#include "http_client.h"
+#include "http_helpers.h"
+#include "json_helpers.h"
+#include "rest_helpers.h"
 #include "../order_event_bus/order_event_types.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
@@ -113,7 +113,7 @@ void CoinbaseRestOrders::stop_worker(CoinbaseAdapter& adapter) {
             }
         }
         if (!found || !pending.order) continue;
-        pending.order->complete_time_ns = timer::mono_ns();
+        pending.order->complete_time_ns = tsc_cycles();
         pending.order->error_msg = "Order queue stopped";
         async_order_status_update(pending.order, ASYNC_ORDER_REJECTED);
         if (pending.callback) {
@@ -170,7 +170,7 @@ void CoinbaseRestOrders::rest_order_worker(CoinbaseAdapter& adapter) {
         }
 
         if (!resp.ok) {
-            pending.order->complete_time_ns = timer::mono_ns();
+            pending.order->complete_time_ns = tsc_cycles();
             pending.order->error_msg = "REST order failed";
             async_order_status_update(pending.order, ASYNC_ORDER_REJECTED);
             log_event("coinbase", "async_reject", "client_id=%s err=%s",
@@ -180,7 +180,7 @@ void CoinbaseRestOrders::rest_order_worker(CoinbaseAdapter& adapter) {
         }
 
         if (resp.have_fill) {
-            pending.order->complete_time_ns = timer::mono_ns();
+            pending.order->complete_time_ns = tsc_cycles();
             pending.order->fill.venue_id = adapter.state_.venue_id;
             if (!resp.order_id.empty()) {
                 rest_helpers::safe_strcpy(pending.order->fill.order_id, resp.order_id);
@@ -189,14 +189,14 @@ void CoinbaseRestOrders::rest_order_worker(CoinbaseAdapter& adapter) {
             rest_helpers::safe_strcpy(pending.order->fill.side, pending.side);
             pending.order->fill.size = resp.filled_size > 0.0 ? resp.filled_size : pending.qty;
             pending.order->fill.price = resp.avg_price > 0.0 ? resp.avg_price : pending.ref_price;
-            pending.order->fill.ts_local = timer::mono_ns();
+            pending.order->fill.ts_local = tsc_cycles();
             async_order_status_update(pending.order, ASYNC_ORDER_FILLED);
             if (pending.callback) pending.callback(pending.order, pending.user);
             continue;
         }
 
         if (!adapter.user_ws_connected_.load(std::memory_order_relaxed)) {
-            pending.order->complete_time_ns = timer::mono_ns();
+            pending.order->complete_time_ns = tsc_cycles();
             pending.order->error_msg = "No user WS for fill confirmation";
             async_order_status_update(pending.order, ASYNC_ORDER_REJECTED);
             log_event("coinbase", "async_reject", "client_id=%s no user ws",
@@ -377,7 +377,7 @@ int CoinbaseRestOrders::get_balances(CoinbaseAdapter& adapter, venue_balance_t* 
             out[count].locked = std::stod(acc["hold"]["value"].get<std::string>());
         }
         out[count].total = out[count].free + out[count].locked;
-        out[count].ts_local = timer::mono_ns();
+        out[count].ts_local = tsc_cycles();
 
         if (out[count].total > 0.0) {
             count++;
@@ -434,7 +434,7 @@ int CoinbaseRestOrders::place_market(CoinbaseAdapter& adapter, const char* sym,
         rest_helpers::safe_strcpy(out->symbol, product_id);
         rest_helpers::safe_strcpy(out->side, side);
         out->size = size;
-        out->ts_local = timer::mono_ns();
+        out->ts_local = tsc_cycles();
     }
     return 0;
 }
@@ -492,7 +492,7 @@ int CoinbaseRestOrders::place_limit(CoinbaseAdapter& adapter, const char* sym,
         rest_helpers::safe_strcpy(out->status, "new");
         out->price = price;
         out->size = size;
-        out->ts_local = timer::mono_ns();
+        out->ts_local = tsc_cycles();
     }
     return 0;
 }
@@ -553,7 +553,7 @@ int CoinbaseRestOrders::place_ioc(CoinbaseAdapter& adapter, const char* sym,
         rest_helpers::safe_strcpy(out->side, side);
         out->price = price;
         out->size = size;
-        out->ts_local = timer::mono_ns();
+        out->ts_local = tsc_cycles();
     }
     log_event("coinbase", "place_ioc", "sym=%s side=%s size=%.8f price=%.8f",
               product_id.c_str(), side, size, price);
@@ -627,7 +627,7 @@ int CoinbaseRestOrders::place_fok(CoinbaseAdapter& adapter, const char* sym,
         rest_helpers::safe_strcpy(out->side, side);
         out->price = price;
         out->size = size;
-        out->ts_local = timer::mono_ns();
+        out->ts_local = tsc_cycles();
     }
     log_event("coinbase", "place_fok", "sym=%s side=%s size=%.8f price=%.8f",
               product_id.c_str(), side, size, price);
@@ -701,7 +701,7 @@ int CoinbaseRestOrders::get_open_orders(CoinbaseAdapter& adapter, venue_order_t*
             if (o.contains("side")) {
                 rest_helpers::safe_strcpy(out[count].side, o["side"].get<std::string>());
             }
-            out[count].ts_local = timer::mono_ns();
+            out[count].ts_local = tsc_cycles();
             count++;
         }
     }
@@ -746,7 +746,7 @@ async_order_t* CoinbaseRestOrders::place_market_async(CoinbaseAdapter& adapter,
     order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
     order->venue_id = adapter.state_.venue_id;
     async_order_status_store(order, ASYNC_ORDER_PENDING);
-    order->submit_time_ns = timer::mono_ns();
+    order->submit_time_ns = tsc_cycles();
     order->user_data = user;
 
     std::string client_order_id = generate_nonce();
@@ -808,7 +808,7 @@ async_order_t* CoinbaseRestOrders::place_ioc_async(CoinbaseAdapter& adapter,
     order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
     order->venue_id = adapter.state_.venue_id;
     async_order_status_store(order, ASYNC_ORDER_PENDING);
-    order->submit_time_ns = timer::mono_ns();
+    order->submit_time_ns = tsc_cycles();
     order->user_data = user;
 
     std::string client_order_id = generate_nonce();
@@ -856,8 +856,8 @@ int CoinbaseRestOrders::poll_async_order(CoinbaseAdapter& adapter, async_order_t
     int status = async_order_status_load(order);
     if (status != ASYNC_ORDER_PENDING) return status;
 
-    uint64_t now = timer::mono_ns();
-    if (now - order->submit_time_ns <= adapter.pending_order_timeout_ns_) {
+    uint64_t now = tsc_cycles();
+    if (tsc_to_ns_fast(now - order->submit_time_ns) <= adapter.pending_order_timeout_ns_) {
         return async_order_status_load(order);
     }
 
@@ -940,7 +940,7 @@ void CoinbaseRestOrders::update_pending_async_order(CoinbaseAdapter& adapter,
                 it->second.order->fill.size = ev.filled_qty;
                 it->second.order->fill.price = ev.avg_price > 0.0 ? ev.avg_price
                                                                    : it->second.ref_price;
-                it->second.order->fill.ts_local = timer::mono_ns();
+                it->second.order->fill.ts_local = tsc_cycles();
             }
             return;
         }
@@ -961,7 +961,7 @@ void CoinbaseRestOrders::update_pending_async_order(CoinbaseAdapter& adapter,
 
     if (!finalize || !pending.order) return;
 
-    pending.order->complete_time_ns = timer::mono_ns();
+    pending.order->complete_time_ns = tsc_cycles();
     async_order_status_update(pending.order, final_status);
 
     if (final_status == ASYNC_ORDER_FILLED) {
@@ -975,7 +975,7 @@ void CoinbaseRestOrders::update_pending_async_order(CoinbaseAdapter& adapter,
         rest_helpers::safe_strcpy(pending.order->fill.side, pending.side);
         pending.order->fill.size = ev.filled_qty > 0.0 ? ev.filled_qty : pending.qty;
         pending.order->fill.price = ev.avg_price > 0.0 ? ev.avg_price : pending.ref_price;
-        pending.order->fill.ts_local = timer::mono_ns();
+        pending.order->fill.ts_local = tsc_cycles();
     } else {
         pending.order->error_msg = "Order rejected/canceled";
     }

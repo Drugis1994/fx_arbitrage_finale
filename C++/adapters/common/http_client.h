@@ -31,6 +31,7 @@ inline HttpOptions hft_order_options() {
 // Returns 0 on success (HTTP status stored in resp.status), nonzero on curl error.
 int http_get(const std::string &url, const std::vector<std::string> &headers, HttpResponse &resp, const HttpOptions &opt = {});
 int http_post(const std::string &url, const std::vector<std::string> &headers, const std::string &payload, HttpResponse &resp, const HttpOptions &opt = {});
+int http_put(const std::string &url, const std::vector<std::string> &headers, const std::string &payload, HttpResponse &resp, const HttpOptions &opt = {});
 int http_delete(const std::string &url, const std::vector<std::string> &headers, HttpResponse &resp, const HttpOptions &opt = {});
 
 // Warm TCP+TLS connection to an endpoint (call on startup for each venue's REST API)

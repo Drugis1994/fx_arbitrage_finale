@@ -1,6 +1,6 @@
 #include "coinbase_out_ws.h"
 #include "coinbase_adapter.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 
@@ -73,7 +73,7 @@ void CoinbaseWsOut::start(CoinbaseAdapter& adapter, const std::vector<std::strin
                 OrderEvent ev{};
                 ev.venue_id = adapter.state_.venue_id;
                 ev.type = OrderEventType::DISCONNECT;
-                ev.ts_ns_local = timer::mono_ns();
+                ev.ts_ns_local = mono_ns_fast();
                 adapter.submit_order_event(ev);
             }
         }
@@ -89,7 +89,7 @@ void CoinbaseWsOut::start(CoinbaseAdapter& adapter, const std::vector<std::strin
             OrderEvent ev{};
             ev.venue_id = adapter.state_.venue_id;
             ev.type = OrderEventType::RECONNECT;
-            ev.ts_ns_local = timer::mono_ns();
+            ev.ts_ns_local = mono_ns_fast();
             adapter.submit_order_event(ev);
             // Note: RESYNC_BEGIN events are handled internally by adapter.start_resync()
             // but not published to the new per-venue order_bus (no EventType for it)
@@ -271,29 +271,29 @@ void CoinbaseWsOut::handle_user_channel(CoinbaseAdapter& adapter, simdjson::dom:
                 if (status == "FILLED") {
                     ev.type = OrderEventType::FILLED;
                     adapter.update_pending_async_order(ev, leaves_qty);
-                    ev.ts_ns_local = timer::mono_ns();
+                    ev.ts_ns_local = mono_ns_fast();
                     adapter.submit_order_event(ev);
                 } else if (status == "CANCELLED" || status == "EXPIRED" || status == "CANCEL_QUEUED") {
                     ev.type = OrderEventType::CANCELED;
                     adapter.update_pending_async_order(ev, leaves_qty);
-                    ev.ts_ns_local = timer::mono_ns();
+                    ev.ts_ns_local = mono_ns_fast();
                     adapter.submit_order_event(ev);
                 } else if (status == "FAILED") {
                     ev.type = OrderEventType::REJECTED;
                     ev.error_code = -1;
                     adapter.update_pending_async_order(ev, leaves_qty);
-                    ev.ts_ns_local = timer::mono_ns();
+                    ev.ts_ns_local = mono_ns_fast();
                     adapter.submit_order_event(ev);
                 } else if (status == "OPEN" || status == "PENDING") {
                     if (filled_qty > 0.0 && leaves_qty > 0.0) {
                         ev.type = OrderEventType::PARTIAL;
                         adapter.update_pending_async_order(ev, leaves_qty);
-                        ev.ts_ns_local = timer::mono_ns();
+                        ev.ts_ns_local = mono_ns_fast();
                         adapter.submit_order_event(ev);
                     } else {
                         ev.type = OrderEventType::ACKED;
                         adapter.update_pending_async_order(ev, leaves_qty);
-                        ev.ts_ns_local = timer::mono_ns();
+                        ev.ts_ns_local = mono_ns_fast();
                         adapter.submit_order_event(ev);
                     }
                 }

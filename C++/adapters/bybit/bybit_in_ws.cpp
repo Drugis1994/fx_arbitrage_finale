@@ -1,6 +1,6 @@
 #include "bybit_in_ws.h"
 #include "bybit_adapter.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 #include "utils/timer.h"
 
 #include <simdjson.h>
@@ -12,7 +12,7 @@ namespace adapter {
 void BybitWsIn::handle_message(BybitAdapter& adapter, std::string_view msg) {
     adapter.record_activity();
 
-    if (adapter.state_.cb_message) {
+    if (adapter.state_.cb_message) [[unlikely]] {
         std::string msg_copy(msg);
         adapter.state_.cb_message(adapter.state_.venue_id, msg_copy.c_str(), adapter.state_.cb_message_user);
     }
@@ -56,7 +56,7 @@ void BybitWsIn::handle_message(BybitAdapter& adapter, std::string_view msg) {
         if (data.error()) [[unlikely]] return;
         auto data_obj = data.value_unsafe();
 
-        std::string sym(sym_sv);
+        // HOT PATH: Use string_view directly (transparent hash lookup, no allocation)
         venue_quote_t quote{};
         bool emit_quote = false;
         bool need_resync = false;
@@ -77,10 +77,16 @@ void BybitWsIn::handle_message(BybitAdapter& adapter, std::string_view msg) {
             return false;
         };
 
+        // HOT PATH FIX: Minimize mutex scope to only map lookup
+        // Uses transparent hash - string_view lookup without allocation
+        hft::HftOrderBook* book_ptr;
         {
             std::lock_guard<std::mutex> lock(adapter.state_.books_mtx);
-            auto& book = adapter.state_.get_or_create_book(sym);
+            book_ptr = &adapter.state_.get_or_create_book(sym_sv);
+        }
+        auto& book = *book_ptr;
 
+        {
             uint64_t update_id = 0;
             bool have_update_id = parse_u64(data_obj["u"], &update_id);
 
@@ -135,25 +141,26 @@ void BybitWsIn::handle_message(BybitAdapter& adapter, std::string_view msg) {
                 const auto& updated = book.front();
                 if (adapter.state_.cb_quote && updated.ready &&
                     !updated.bids.empty() && !updated.asks.empty()) [[likely]] {
-                    adapter.init_quote(quote, sym, entry);
+                    adapter.init_quote(quote, sym_sv, entry);
                     quote.bid = updated.bids.begin()->first;
                     quote.bid_size = updated.bids.begin()->second;
                     quote.ask = updated.asks.begin()->first;
                     quote.ask_size = updated.asks.begin()->second;
-                    quote.ts_local = timer::mono_ns();
+                    quote.ts_local = tsc_cycles();
                     emit_quote = true;
                 }
             }
         }
 
         if (need_resync) {
-            adapter.request_book_resync("bybit_seq_gap", sym.c_str());
+            // Cold path: only allocate string when c_str() is needed
+            adapter.request_book_resync("bybit_seq_gap", std::string(sym_sv).c_str());
         } else if (emit_quote) [[likely]] {
             adapter.state_.cb_quote(&quote, adapter.state_.cb_quote_user);
         }
     }
     // Tickers
-    else if (topic.rfind("tickers.", 0) == 0 && adapter.state_.cb_quote) {
+    else if (topic.rfind("tickers.", 0) == 0 && adapter.state_.cb_quote) [[likely]] {
         auto data = data_result.get_object();
         if (data.error()) [[unlikely]] return;
         auto data_obj = data.value_unsafe();
@@ -164,11 +171,11 @@ void BybitWsIn::handle_message(BybitAdapter& adapter, std::string_view msg) {
         fast_parse::parse_double(data_obj["bid1Size"].get_string().value_unsafe(), quote.bid_size);
         fast_parse::parse_double(data_obj["ask1Price"].get_string().value_unsafe(), quote.ask);
         fast_parse::parse_double(data_obj["ask1Size"].get_string().value_unsafe(), quote.ask_size);
-        quote.ts_local = timer::mono_ns();
+        quote.ts_local = tsc_cycles();
         adapter.state_.cb_quote(&quote, adapter.state_.cb_quote_user);
     }
     // Trades
-    else if (topic.rfind("publicTrade.", 0) == 0 && adapter.state_.cb_trade) {
+    else if (topic.rfind("publicTrade.", 0) == 0 && adapter.state_.cb_trade) [[likely]] {
         auto data_arr = data_result.get_array();
         if (data_arr.error()) [[unlikely]] return;
 
@@ -179,7 +186,7 @@ void BybitWsIn::handle_message(BybitAdapter& adapter, std::string_view msg) {
             fast_parse::parse_double(td["p"].get_string().value_unsafe(), trade.price);
             fast_parse::parse_double(td["v"].get_string().value_unsafe(), trade.size);
             trade.is_buy = (td["S"].get_string().value_unsafe() == "Buy") ? 1 : 0;
-            trade.ts_local = timer::mono_ns();
+            trade.ts_local = tsc_cycles();
             adapter.state_.cb_trade(&trade, adapter.state_.cb_trade_user);
         }
     }

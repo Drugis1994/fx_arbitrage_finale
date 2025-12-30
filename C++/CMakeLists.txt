@@ -276,6 +276,7 @@ set(COMMON_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/adapters/kucoin
     ${CMAKE_CURRENT_SOURCE_DIR}/adapters/binance_fix
     ${CMAKE_CURRENT_SOURCE_DIR}/health
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/common
 )
 
 set(COMMON_LIBS nlohmann_json::nlohmann_json simdjson fast_float
@@ -322,23 +323,36 @@ if(BUILD_RUN_BOT)
         apps/events/order_state.cpp
         apps/events/order_handler.cpp
         apps/events/hft_eval.cpp
-        apps/init/venue_init.cpp
+        apps/init/venue_init.cpp apps/init/startup_reconcile.cpp
         trading/bot/trading_bot.cpp trading/bot/trading_bot_helpers.cpp trading/bot/trading_bot_async.cpp
         trading/planning/arb_coordinator.cpp
         trading/registry/instrument_registry.cpp trading/execution/order_executor.cpp
+        core/utils/order_payload_log.cpp
         adapters/common/ws_client.cpp
-        adapters/binance/binance_adapter.cpp adapters/kraken/kraken_adapter.cpp
-        adapters/coinbase/coinbase_adapter.cpp adapters/bybit/bybit_adapter.cpp
-        adapters/okx/okx_adapter.cpp adapters/gateio/gateio_adapter.cpp
+        adapters/binance/binance_adapter.cpp adapters/binance/binance_book_snapshot.cpp
+        adapters/binance/binance_user_stream.cpp adapters/binance/binance_rest_orders.cpp
+        adapters/kraken/kraken_adapter.cpp adapters/kraken/kraken_book_snapshot.cpp
+        adapters/kraken/kraken_rest_orders.cpp adapters/kraken/kraken_exchange_info.cpp
+        adapters/kraken/kraken_async_orders.cpp
+        adapters/coinbase/coinbase_adapter.cpp adapters/coinbase/coinbase_exchange_info.cpp
+        adapters/bybit/bybit_adapter.cpp
+        adapters/bybit/bybit_rest_orders.cpp adapters/bybit/bybit_async_orders.cpp
+        adapters/okx/okx_adapter.cpp adapters/okx/okx_rest_orders.cpp
+        adapters/okx/okx_async_orders.cpp adapters/gateio/gateio_adapter.cpp
+        adapters/gateio/gateio_rest_orders.cpp
         adapters/kucoin/kucoin_adapter.cpp
+        adapters/kucoin/kucoin_exchange_info.cpp
+        adapters/kucoin/kucoin_rest_orders.cpp
         adapters/okx/okx_in_ws.cpp
         adapters/okx/okx_out_ws.cpp
+        adapters/okx/okx_ws_output.cpp
         adapters/coinbase/coinbase_in_ws.cpp
         adapters/coinbase/coinbase_out_ws.cpp
         adapters/kraken/kraken_in_ws.cpp
         adapters/kraken/kraken_out_ws.cpp
         adapters/bybit/bybit_in_ws.cpp
         adapters/bybit/bybit_out_ws.cpp
+        adapters/bybit/bybit_ws_output.cpp
         adapters/gateio/gateio_in_ws.cpp
         adapters/gateio/gateio_out_ws.cpp
         adapters/kucoin/kucoin_in_ws.cpp
@@ -403,7 +417,10 @@ if(BUILD_BENCHMARKS)
     hft_apply_optimization_flags(json_benchmark)
 
     add_executable(adapter_benchmark tests/adapters/adapter_benchmark.cpp
-        adapters/binance/binance_adapter.cpp adapters/common/ws_client.cpp)
+        adapters/binance/binance_adapter.cpp adapters/binance/binance_book_snapshot.cpp
+        adapters/binance/binance_user_stream.cpp adapters/binance/binance_rest_orders.cpp
+        adapters/common/ws_client.cpp
+        core/utils/order_payload_log.cpp)
     target_include_directories(adapter_benchmark PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(adapter_benchmark PRIVATE engine_v4 ${COMMON_LIBS} pthread)
     hft_apply_optimization_flags(adapter_benchmark)
@@ -482,10 +499,20 @@ if(BUILD_TESTS)
 
     # Individual stream test (tests each exchange separately for freeze debugging)
     add_executable(individual_stream_test tests/adapters/individual_stream_test.cpp
-        adapters/binance/binance_adapter.cpp adapters/kraken/kraken_adapter.cpp
-        adapters/coinbase/coinbase_adapter.cpp adapters/bybit/bybit_adapter.cpp
-        adapters/okx/okx_adapter.cpp adapters/gateio/gateio_adapter.cpp
+        adapters/binance/binance_adapter.cpp adapters/binance/binance_book_snapshot.cpp
+        adapters/binance/binance_user_stream.cpp adapters/binance/binance_rest_orders.cpp
+        adapters/kraken/kraken_adapter.cpp adapters/kraken/kraken_book_snapshot.cpp
+        adapters/kraken/kraken_rest_orders.cpp adapters/kraken/kraken_exchange_info.cpp
+        adapters/kraken/kraken_async_orders.cpp
+        adapters/coinbase/coinbase_adapter.cpp adapters/coinbase/coinbase_exchange_info.cpp
+        adapters/bybit/bybit_adapter.cpp
+        adapters/bybit/bybit_rest_orders.cpp adapters/bybit/bybit_async_orders.cpp
+        adapters/okx/okx_adapter.cpp adapters/okx/okx_rest_orders.cpp
+        adapters/okx/okx_async_orders.cpp adapters/gateio/gateio_adapter.cpp
+        adapters/gateio/gateio_rest_orders.cpp
         adapters/kucoin/kucoin_adapter.cpp
+        adapters/kucoin/kucoin_exchange_info.cpp
+        adapters/kucoin/kucoin_rest_orders.cpp
         adapters/okx/okx_in_ws.cpp
         adapters/okx/okx_out_ws.cpp
         adapters/coinbase/coinbase_in_ws.cpp
@@ -504,10 +531,20 @@ if(BUILD_TESTS)
 
     # Multi-stream test (tests multiple exchanges simultaneously for freeze debugging)
     add_executable(multi_stream_test tests/adapters/multi_stream_test.cpp
-        adapters/binance/binance_adapter.cpp adapters/kraken/kraken_adapter.cpp
-        adapters/coinbase/coinbase_adapter.cpp adapters/bybit/bybit_adapter.cpp
-        adapters/okx/okx_adapter.cpp adapters/gateio/gateio_adapter.cpp
+        adapters/binance/binance_adapter.cpp adapters/binance/binance_book_snapshot.cpp
+        adapters/binance/binance_user_stream.cpp adapters/binance/binance_rest_orders.cpp
+        adapters/kraken/kraken_adapter.cpp adapters/kraken/kraken_book_snapshot.cpp
+        adapters/kraken/kraken_rest_orders.cpp adapters/kraken/kraken_exchange_info.cpp
+        adapters/kraken/kraken_async_orders.cpp
+        adapters/coinbase/coinbase_adapter.cpp adapters/coinbase/coinbase_exchange_info.cpp
+        adapters/bybit/bybit_adapter.cpp
+        adapters/bybit/bybit_rest_orders.cpp adapters/bybit/bybit_async_orders.cpp
+        adapters/okx/okx_adapter.cpp adapters/okx/okx_rest_orders.cpp
+        adapters/okx/okx_async_orders.cpp adapters/gateio/gateio_adapter.cpp
+        adapters/gateio/gateio_rest_orders.cpp
         adapters/kucoin/kucoin_adapter.cpp
+        adapters/kucoin/kucoin_exchange_info.cpp
+        adapters/kucoin/kucoin_rest_orders.cpp
         adapters/okx/okx_in_ws.cpp
         adapters/okx/okx_out_ws.cpp
         adapters/coinbase/coinbase_in_ws.cpp
@@ -526,7 +563,8 @@ if(BUILD_TESTS)
 
     # New websocket test (tests adapters/ folder directly)
     add_executable(new_websocket_test tests/adapters/new_websocket_test.cpp
-        adapters/coinbase/coinbase_adapter.cpp adapters/okx/okx_adapter.cpp
+        adapters/coinbase/coinbase_adapter.cpp adapters/coinbase/coinbase_exchange_info.cpp
+        adapters/okx/okx_adapter.cpp
         adapters/binance/binance_ws_input.cpp
         adapters/okx/okx_in_ws.cpp
         adapters/okx/okx_out_ws.cpp

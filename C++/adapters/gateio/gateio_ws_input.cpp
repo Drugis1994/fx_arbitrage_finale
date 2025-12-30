@@ -5,7 +5,7 @@
  */
 
 #include "gateio_ws_input.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 
 using namespace simdjson;
 
@@ -113,7 +113,7 @@ void GateioWsInput::parse_book_ticker(dom::element& result) {
     if (!result["a"].get_string().get(sv)) fast_parse::parse_double(sv, quote.ask);
     if (!result["A"].get_string().get(sv)) fast_parse::parse_double(sv, quote.ask_size);
 
-    quote.ts_local = timer::mono_ns();
+    quote.ts_local = tsc_cycles();
 
     if (entry) {
         quote.instrument_id = entry->instrument_id;
@@ -143,7 +143,7 @@ void GateioWsInput::parse_trades(dom::element& result) {
     if (!result["amount"].get_string().get(sv)) fast_parse::parse_double(sv, trade.size);
     if (!result["side"].get_string().get(sv)) trade.is_buy = (sv == "buy") ? 1 : 0;
 
-    trade.ts_local = timer::mono_ns();
+    trade.ts_local = tsc_cycles();
 
     if (entry) {
         trade.instrument_id = entry->instrument_id;
@@ -229,7 +229,7 @@ void GateioWsInput::parse_order_book(dom::element& result) {
             quote.bid_size = book.bids.begin()->second;
             quote.ask = book.asks.begin()->first;
             quote.ask_size = book.asks.begin()->second;
-            quote.ts_local = timer::mono_ns();
+            quote.ts_local = tsc_cycles();
 
             if (entry) {
                 quote.instrument_id = entry->instrument_id;

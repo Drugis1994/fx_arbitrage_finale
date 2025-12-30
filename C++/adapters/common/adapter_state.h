@@ -27,6 +27,24 @@ struct runtime_ctx;
 namespace adapter {
 
 // =============================================================================
+// Transparent string hash for heterogeneous lookup (string_view -> string map)
+// Enables O(1) lookup with string_view key without allocating std::string
+// NOTE: Named BookStringHash to avoid conflict with FNV1aHash alias in symbol_cache.h
+// =============================================================================
+struct BookStringHash {
+    using is_transparent = void;
+    [[gnu::always_inline]] size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+    [[gnu::always_inline]] size_t operator()(const std::string& s) const noexcept {
+        return std::hash<std::string_view>{}(std::string_view(s));
+    }
+    [[gnu::always_inline]] size_t operator()(const char* s) const noexcept {
+        return std::hash<std::string_view>{}(std::string_view(s));
+    }
+};
+
+// =============================================================================
 // CommonState - Shared state for all adapters
 // =============================================================================
 struct CommonState {
@@ -68,7 +86,7 @@ struct CommonState {
     bool should_rotate_connection() const {
         uint64_t connect_ts = connect_time_ns.load(std::memory_order_relaxed);
         if (connect_ts == 0) return false;
-        return (timer::mono_ns() - connect_ts) > MAX_CONNECTION_AGE_NS;
+        return (mono_ns_fast() - connect_ts) > MAX_CONNECTION_AGE_NS;
     }
 
     // Subscriptions
@@ -79,14 +97,16 @@ struct CommonState {
     // Order books (HFT-optimized: double-buffer + lock-free top levels)
     // - Readers never block (seqlock for top levels, atomic swap for full depth)
     // - Single writer (WS thread) updates back buffer, then swaps
-    std::unordered_map<std::string, std::unique_ptr<hft::HftOrderBook>> books;
+    // - Uses transparent hash for string_view lookup without allocation
+    std::unordered_map<std::string, std::unique_ptr<hft::HftOrderBook>, BookStringHash, std::equal_to<>> books;
     std::mutex books_mtx;  // Only for map access (add/find), not for book reads
 
     // Get or create book for symbol (call under books_mtx lock)
-    hft::HftOrderBook& get_or_create_book(const std::string& symbol) {
+    // Accepts string_view for zero-allocation lookup on hot path
+    hft::HftOrderBook& get_or_create_book(std::string_view symbol) {
         auto it = books.find(symbol);
-        if (it == books.end()) {
-            it = books.emplace(symbol, std::make_unique<hft::HftOrderBook>()).first;
+        if (it == books.end()) [[unlikely]] {
+            it = books.emplace(std::string(symbol), std::make_unique<hft::HftOrderBook>()).first;
         }
         return *it->second;
     }
@@ -104,8 +124,8 @@ struct CommonState {
             }
             // Touch memory pages to bring into cache
             auto& book = *it->second;
-            volatile double touch = book.front().best_bid_price();
-            touch += book.front().best_ask_price();
+            volatile double touch = book.front().best_bid();
+            touch += book.front().best_ask();
             (void)touch;
         }
     }
@@ -113,8 +133,8 @@ struct CommonState {
     // Validate orderbook state (detect corruption)
     static bool validate_book(const hft::FullBook& book) {
         // Check for crossed book (best bid >= best ask)
-        double best_bid = book.best_bid_price();
-        double best_ask = book.best_ask_price();
+        double best_bid = book.best_bid();
+        double best_ask = book.best_ask();
         if (best_bid > 0.0 && best_ask > 0.0) {
             if (best_bid >= best_ask) {
                 return false;  // Crossed!

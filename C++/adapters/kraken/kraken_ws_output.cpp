@@ -5,7 +5,7 @@
  */
 
 #include "kraken_ws_output.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 
 #include <ctime>
 #include <cstdio>
@@ -68,7 +68,7 @@ std::string KrakenWsOutput::place_market_order_impl(const char* symbol, const ch
     pending.symbol = symbol;
     pending.side = side;
     pending.callback = std::move(cb);
-    pending.submit_time_ns = timer::mono_ns();
+    pending.submit_time_ns = tsc_cycles();
     add_pending(client_id, std::move(pending));
 
     // Kraken V2 order format - fast snprintf
@@ -105,7 +105,7 @@ std::string KrakenWsOutput::place_limit_order_impl(const char* symbol, const cha
     pending.symbol = symbol;
     pending.side = side;
     pending.callback = std::move(cb);
-    pending.submit_time_ns = timer::mono_ns();
+    pending.submit_time_ns = tsc_cycles();
     add_pending(client_id, std::move(pending));
 
     // Map TIF: GTC, IOC, GTD
@@ -145,7 +145,7 @@ std::string KrakenWsOutput::cancel_order_impl(const char* symbol, const char* or
     pending.request_id = client_id;
     pending.symbol = symbol;
     pending.callback = std::move(cb);
-    pending.submit_time_ns = timer::mono_ns();
+    pending.submit_time_ns = tsc_cycles();
     add_pending(client_id, std::move(pending));
 
     // Fast snprintf
@@ -278,9 +278,9 @@ void KrakenWsOutput::parse_order_response(dom::element& doc) {
     }
 
     adapter::OrderResult order_result{};
-    order_result.ts_local = timer::mono_ns();
+    order_result.ts_local = tsc_cycles();
 
-    add_latency(order_result.ts_local - pending.submit_time_ns);
+    add_latency(tsc_to_ns_fast(order_result.ts_local - pending.submit_time_ns));
 
     bool success = false;
     if (!result.error()) {

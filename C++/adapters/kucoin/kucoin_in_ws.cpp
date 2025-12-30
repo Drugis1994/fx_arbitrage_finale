@@ -1,6 +1,6 @@
 #include "kucoin_in_ws.h"
 #include "kucoin_adapter.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 #include "utils/timer.h"
 
 #include <simdjson.h>
@@ -12,7 +12,7 @@ namespace adapter {
 void KucoinWsIn::handle_message(KucoinAdapter& adapter, std::string_view msg) {
     adapter.record_activity();
 
-    if (adapter.state_.cb_message) {
+    if (adapter.state_.cb_message) [[unlikely]] {
         std::string msg_copy(msg);
         adapter.state_.cb_message(adapter.state_.venue_id, msg_copy.c_str(), adapter.state_.cb_message_user);
     }
@@ -72,7 +72,7 @@ void KucoinWsIn::handle_message(KucoinAdapter& adapter, std::string_view msg) {
         if (!data["bestBidSize"].get_string().get(sv)) fast_parse::parse_double(sv, quote.bid_size);
         if (!data["bestAsk"].get_string().get(sv)) fast_parse::parse_double(sv, quote.ask);
         if (!data["bestAskSize"].get_string().get(sv)) fast_parse::parse_double(sv, quote.ask_size);
-        quote.ts_local = timer::mono_ns();
+        quote.ts_local = tsc_cycles();
         adapter.state_.cb_quote(&quote, adapter.state_.cb_quote_user);
     }
     else if (topic_sv.size() > PREFIX_MATCH.size() &&
@@ -93,7 +93,7 @@ void KucoinWsIn::handle_message(KucoinAdapter& adapter, std::string_view msg) {
         if (!data["tradeId"].get_string().get(sv)) {
             fast_parse::copy_to_buffer(sv, trade.trade_id, sizeof(trade.trade_id));
         }
-        trade.ts_local = timer::mono_ns();
+        trade.ts_local = tsc_cycles();
         adapter.state_.cb_trade(&trade, adapter.state_.cb_trade_user);
     }
     else if (topic_sv.size() > PREFIX_DEPTH.size() &&
@@ -104,7 +104,8 @@ void KucoinWsIn::handle_message(KucoinAdapter& adapter, std::string_view msg) {
         if (sym_sv.empty()) [[unlikely]] return;
 
         const auto* entry = adapter.state_.sym_cache.lookup(sym_sv);
-        std::string sym(sym_sv);
+        // HOT PATH: Use string_view for book lookup (transparent hash, no allocation)
+        // Only allocate std::string on cold path (resync) where c_str() is needed
 
         venue_quote_t quote{};
         bool emit_quote = false;
@@ -125,10 +126,16 @@ void KucoinWsIn::handle_message(KucoinAdapter& adapter, std::string_view msg) {
             return false;
         };
 
+        // HOT PATH FIX: Minimize mutex scope to only map lookup
+        // Uses transparent hash - string_view lookup without allocation
+        hft::HftOrderBook* book_ptr;
         {
             std::lock_guard<std::mutex> lock(adapter.state_.books_mtx);
-            auto& book = adapter.state_.get_or_create_book(sym);
+            book_ptr = &adapter.state_.get_or_create_book(sym_sv);
+        }
+        auto& book = *book_ptr;
 
+        {
             uint64_t seq_start = 0;
             uint64_t seq_end = 0;
             bool have_seq_start = parse_u64(data["sequenceStart"], &seq_start);
@@ -180,19 +187,20 @@ void KucoinWsIn::handle_message(KucoinAdapter& adapter, std::string_view msg) {
 
                 const auto& updated = book.front();
                 if (adapter.state_.cb_quote && !updated.bids.empty() && !updated.asks.empty()) [[likely]] {
-                    adapter.init_quote(quote, sym, entry);
+                    adapter.init_quote(quote, sym_sv, entry);
                     quote.bid = updated.bids.begin()->first;
                     quote.bid_size = updated.bids.begin()->second;
                     quote.ask = updated.asks.begin()->first;
                     quote.ask_size = updated.asks.begin()->second;
-                    quote.ts_local = timer::mono_ns();
+                    quote.ts_local = tsc_cycles();
                     emit_quote = true;
                 }
             }
         }
 
         if (need_resync) {
-            adapter.request_book_resync("kucoin_seq_gap", sym.c_str());
+            // Cold path: only allocate string when c_str() is needed
+            adapter.request_book_resync("kucoin_seq_gap", std::string(sym_sv).c_str());
         } else if (emit_quote) [[likely]] {
             adapter.state_.cb_quote(&quote, adapter.state_.cb_quote_user);
         }

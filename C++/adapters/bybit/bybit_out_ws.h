@@ -30,6 +30,7 @@ public:
     void start();
     void stop();
     bool is_connected() const;
+    bool is_authenticated() const { return is_connected(); }  // Auth happens on connect
 
     void place_market_order(const std::string& symbol,
                             const std::string& side,

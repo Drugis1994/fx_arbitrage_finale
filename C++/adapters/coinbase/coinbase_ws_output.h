@@ -7,7 +7,7 @@
  */
 
 #include "../ws_base.h"
-#include "../common/auth/jwt_es256.h"
+#include "auth/jwt_es256.h"
 #include "order_event_bus_coinbase.h"
 #include "utils/logger.h"
 

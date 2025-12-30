@@ -45,7 +45,7 @@ void init_adapter_state(AdapterClass *adapter, const venue_config_t *cfg) {
     s.depth_levels = cfg->depth_levels > 0 ? cfg->depth_levels : 5;
     s.rest_rate = cfg->rate_limit_per_sec > 0 ? cfg->rate_limit_per_sec : Traits::default_rate_limit;
     s.rest_burst = cfg->rate_limit_burst > 0 ? cfg->rate_limit_burst : Traits::default_rate_burst;
-    s.msg_count_start.store(timer::mono_ns());
+    s.msg_count_start.store(mono_ns_fast());
 
     // HFT: Use shared io_context if provided
     if (cfg->shared_ioc) {

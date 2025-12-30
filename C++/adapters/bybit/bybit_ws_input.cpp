@@ -3,7 +3,7 @@
  */
 
 #include "bybit_ws_input.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 
 using namespace simdjson;
 
@@ -146,7 +146,7 @@ void BybitWsInput::parse_tickers(std::string_view symbol, ondemand::object& data
     if (!ask_px.error()) fast_parse::parse_double(ask_px.value_unsafe(), quote.ask);
     if (!ask_sz.error()) fast_parse::parse_double(ask_sz.value_unsafe(), quote.ask_size);
 
-    quote.ts_local = timer::mono_ns();
+    quote.ts_local = tsc_cycles();
 
     if (entry) {
         quote.instrument_id = entry->instrument_id;
@@ -182,7 +182,7 @@ void BybitWsInput::parse_trades(std::string_view symbol, ondemand::array& data) 
         if (!sz.error()) fast_parse::parse_double(sz.value_unsafe(), trade.size);
         if (!side.error()) trade.is_buy = (side.value_unsafe() == "Buy") ? 1 : 0;
 
-        trade.ts_local = timer::mono_ns();
+        trade.ts_local = tsc_cycles();
 
         if (entry) {
             trade.instrument_id = entry->instrument_id;
@@ -282,7 +282,7 @@ void BybitWsInput::parse_orderbook(std::string_view symbol, ondemand::object& da
             quote.bid_size = book.bids.begin()->second;
             quote.ask = book.asks.begin()->first;
             quote.ask_size = book.asks.begin()->second;
-            quote.ts_local = timer::mono_ns();
+            quote.ts_local = tsc_cycles();
 
             if (entry) {
                 quote.instrument_id = entry->instrument_id;

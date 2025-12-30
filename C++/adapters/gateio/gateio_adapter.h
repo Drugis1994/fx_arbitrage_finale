@@ -1,8 +1,8 @@
 // gateio_adapter.h - Gate.io adapter using BaseAdapter CRTP
 #pragma once
 
-#include "../common/base_adapter.h"
-#include "../common/auth/hmac_sha512.h"
+#include "base_adapter.h"
+#include "auth/hmac_sha512.h"
 #include "venue/venue_symbol_normalizer.h"
 #include <simdjson.h>
 #include <mutex>

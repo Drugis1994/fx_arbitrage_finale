@@ -4,7 +4,7 @@
 
 #include "binance_fix_types.h"
 #include "binance_fix_msg.h"
-#include "../common/auth/ed25519_sign.h"
+#include "auth/ed25519_sign.h"
 #include "utils/logger.h"
 #include "utils/ticks.h"
 

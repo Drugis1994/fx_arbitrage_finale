@@ -124,6 +124,11 @@ int http_post(const std::string &url, const std::vector<std::string> &headers, c
     return do_request(url, headers, &payload, resp, "POST", opt);
 }
 
+int http_put(const std::string &url, const std::vector<std::string> &headers, const std::string &payload, HttpResponse &resp, const HttpOptions &opt)
+{
+    return do_request(url, headers, &payload, resp, "PUT", opt);
+}
+
 int http_delete(const std::string &url, const std::vector<std::string> &headers, HttpResponse &resp, const HttpOptions &opt)
 {
     return do_request(url, headers, nullptr, resp, "DELETE", opt);

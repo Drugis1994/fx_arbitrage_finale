@@ -1,0 +1,204 @@
+#pragma once
+/**
+ * ws_types.h - Common Types for WebSocket Handlers
+ *
+ * Split from ws_base.h for modularity.
+ * Contains: Callback types, configurations, statistics, OrderResult
+ */
+
+#include "venue/venue_types.h"
+#include "utils/timer.h"
+
+#include <atomic>
+#include <functional>
+#include <string>
+#include <cstring>
+
+namespace adapter {
+
+// =============================================================================
+// Channel Flags - Use global definitions from venue_types.h
+// =============================================================================
+// CHANNEL_NONE, CHANNEL_QUOTES, CHANNEL_TRADES, CHANNEL_DEPTH, CHANNEL_USER
+// are defined in core/venue/venue_types.h to avoid duplicate definitions
+
+// =============================================================================
+// Common Callback Types
+// =============================================================================
+using QuoteCallback  = std::function<void(const venue_quote_t&)>;
+using TradeCallback  = std::function<void(const venue_trade_t&)>;
+using DepthCallback  = std::function<void(const venue_depth_t&)>;
+using ErrorCallback  = std::function<void(int venue_id, const char* msg)>;
+using StatusCallback = std::function<void(int venue_id, venue_conn_status_t)>;
+using ConnectCallback = std::function<void(int venue_id, bool connected)>;
+
+// =============================================================================
+// Base Configuration (extend in derived classes)
+// =============================================================================
+struct WsConfigBase {
+    int venue_id{0};
+    std::string ws_url;
+    int ping_interval_sec{30};
+    int reconnect_delay_ms{1000};
+    int max_reconnect_attempts{10};
+    bool compression_enabled{false};  // permessage-deflate (recommended for Coinbase, OKX)
+};
+
+// =============================================================================
+// Statistics tracking (shared between input/output)
+// =============================================================================
+struct WsStats {
+    std::atomic<bool> connected{false};
+    std::atomic<uint64_t> msg_count{0};
+    std::atomic<uint64_t> last_activity_ns{0};
+    std::atomic<uint64_t> reconnect_count{0};
+    std::atomic<uint64_t> error_count{0};
+    uint64_t msg_count_start_ns{0};
+
+    void reset() {
+        connected.store(false, std::memory_order_relaxed);
+        msg_count.store(0, std::memory_order_relaxed);
+        last_activity_ns.store(0, std::memory_order_relaxed);
+        reconnect_count.store(0, std::memory_order_relaxed);
+        error_count.store(0, std::memory_order_relaxed);
+        msg_count_start_ns = 0;
+    }
+
+    void on_message() {
+        msg_count.fetch_add(1, std::memory_order_relaxed);
+        last_activity_ns.store(mono_ns_fast(), std::memory_order_relaxed);
+    }
+
+    void on_connect() {
+        connected.store(true, std::memory_order_relaxed);
+        if (msg_count_start_ns == 0) {
+            msg_count_start_ns = mono_ns_fast();
+        }
+    }
+
+    void on_disconnect() {
+        connected.store(false, std::memory_order_relaxed);
+    }
+
+    void on_reconnect() {
+        reconnect_count.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void on_error() {
+        error_count.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    double messages_per_sec() const {
+        uint64_t count = msg_count.load(std::memory_order_relaxed);
+        if (count == 0 || msg_count_start_ns == 0) return 0.0;
+        uint64_t elapsed_ns = mono_ns_fast() - msg_count_start_ns;
+        if (elapsed_ns == 0) return 0.0;
+        return static_cast<double>(count) * 1e9 / static_cast<double>(elapsed_ns);
+    }
+};
+
+// =============================================================================
+// Order Result (common structure for all venues)
+// =============================================================================
+struct OrderResult {
+    bool success{false};
+    int venue_id{0};
+    char order_id[64]{};
+    char client_order_id[64]{};
+    char symbol[32]{};
+    char side[8]{};
+    char status[24]{};
+    double filled_qty{0.0};
+    double remaining_qty{0.0};
+    double avg_price{0.0};
+    double last_fill_qty{0.0};
+    double last_fill_price{0.0};
+    double commission{0.0};
+    char commission_asset[16]{};
+    int64_t ts_exchange{0};
+    int64_t ts_local{0};
+    int error_code{0};
+    const char* error_msg{nullptr};
+
+    // Helper to copy strings safely
+    static void copy_str(const char* src, char* dst, size_t dst_size) {
+        if (!src || !dst || dst_size == 0) return;
+        size_t len = std::strlen(src);
+        if (len >= dst_size) len = dst_size - 1;
+        std::memcpy(dst, src, len);
+        dst[len] = '\0';
+    }
+};
+
+using OrderCallback = std::function<void(const OrderResult&)>;
+
+// =============================================================================
+// Order Output Configuration
+// =============================================================================
+struct WsOutputConfig : WsConfigBase {
+    std::string api_key;
+    std::string api_secret;
+    std::string passphrase;           // For OKX, Coinbase
+    int order_timeout_ms{5000};
+    bool use_dedicated_thread{true};  // Run on separate io_context
+};
+
+// =============================================================================
+// Order Output Statistics
+// =============================================================================
+struct OrderStats {
+    std::atomic<uint64_t> orders_sent{0};
+    std::atomic<uint64_t> orders_filled{0};
+    std::atomic<uint64_t> orders_partial{0};
+    std::atomic<uint64_t> orders_rejected{0};
+    std::atomic<uint64_t> orders_canceled{0};
+    std::atomic<uint64_t> orders_timeout{0};
+    std::atomic<uint64_t> total_latency_ns{0};
+
+    void reset() {
+        orders_sent.store(0, std::memory_order_relaxed);
+        orders_filled.store(0, std::memory_order_relaxed);
+        orders_partial.store(0, std::memory_order_relaxed);
+        orders_rejected.store(0, std::memory_order_relaxed);
+        orders_canceled.store(0, std::memory_order_relaxed);
+        orders_timeout.store(0, std::memory_order_relaxed);
+        total_latency_ns.store(0, std::memory_order_relaxed);
+    }
+
+    void on_sent() {
+        orders_sent.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void on_filled() {
+        orders_filled.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void on_partial() {
+        orders_partial.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void on_rejected() {
+        orders_rejected.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void on_canceled() {
+        orders_canceled.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void on_timeout() {
+        orders_timeout.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void add_latency(uint64_t latency_ns) {
+        total_latency_ns.fetch_add(latency_ns, std::memory_order_relaxed);
+    }
+
+    double avg_latency_us() const {
+        uint64_t sent = orders_sent.load(std::memory_order_relaxed);
+        if (sent == 0) return 0.0;
+        uint64_t total = total_latency_ns.load(std::memory_order_relaxed);
+        return static_cast<double>(total) / static_cast<double>(sent) / 1000.0;
+    }
+};
+
+} // namespace adapter

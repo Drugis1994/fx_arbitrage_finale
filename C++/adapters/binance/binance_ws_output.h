@@ -20,11 +20,11 @@
  * - OrderEvents published to bus (drain from main thread)
  */
 
-#include "../common/ws_client_async.h"
+#include "ws_client_async.h"
 #include "../order_event_bus/order_event_bus_core.h"
-#include "../common/auth/hmac_sha256.h"
-#include "../common/auth/ed25519_sign.h"
-#include "../common/fast_parser.h"
+#include "auth/hmac_sha256.h"
+#include "auth/ed25519_sign.h"
+#include "fast_parser.h"
 #include "venue/venue_stream.h"
 #include "venue/venue_types.h"
 #include "utils/timer.h"

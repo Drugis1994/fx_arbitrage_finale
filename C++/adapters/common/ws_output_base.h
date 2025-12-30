@@ -1,0 +1,272 @@
+#pragma once
+/**
+ * ws_output_base.h - CRTP Base for Order Execution Output Handlers
+ *
+ * Split from ws_base.h for modularity.
+ *
+ * Usage:
+ *   class BinanceWsOutput : public WsOutputBase<BinanceWsOutput> { ... };
+ *
+ * Thread model:
+ * - place_*() thread-safe, responses on io_context thread
+ */
+
+#include "ws_types.h"
+
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/executor_work_guard.hpp>
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+
+namespace adapter {
+
+// =============================================================================
+// WsOutputBase - CRTP Base for Order Execution Output Handlers
+// =============================================================================
+/**
+ * Base class for venue-specific order execution WebSocket handlers.
+ *
+ * Derived class must implement:
+ *   - bool connect_impl()
+ *   - void disconnect_impl()
+ *   - std::string place_market_order_impl(const char* symbol, const char* side, double qty, OrderCallback cb)
+ *   - std::string place_limit_order_impl(const char* symbol, const char* side, double qty, double price, const char* tif, OrderCallback cb)
+ *   - std::string cancel_order_impl(const char* symbol, const char* order_id, OrderCallback cb)
+ *   - void parse_response_impl(std::string_view msg)
+ */
+template <typename Derived>
+class WsOutputBase {
+public:
+    WsOutputBase() = default;
+
+    virtual ~WsOutputBase() {
+        stop();
+    }
+
+    // Non-copyable, non-movable
+    WsOutputBase(const WsOutputBase&) = delete;
+    WsOutputBase& operator=(const WsOutputBase&) = delete;
+    WsOutputBase(WsOutputBase&&) = delete;
+    WsOutputBase& operator=(WsOutputBase&&) = delete;
+
+    // ---------------------------------------------------------------------------
+    // Configuration (call before start)
+    // ---------------------------------------------------------------------------
+    void set_config(const WsOutputConfig& cfg) { config_ = cfg; }
+    void set_venue_id(int id) { config_.venue_id = id; }
+    int venue_id() const { return config_.venue_id; }
+
+    void set_credentials(const std::string& key, const std::string& secret,
+                         const std::string& passphrase = "") {
+        config_.api_key = key;
+        config_.api_secret = secret;
+        config_.passphrase = passphrase;
+    }
+
+    // ---------------------------------------------------------------------------
+    // Callbacks
+    // ---------------------------------------------------------------------------
+    void on_error(ErrorCallback cb)     { cb_error_ = std::move(cb); }
+    void on_connect(ConnectCallback cb) { cb_connect_ = std::move(cb); }
+
+    // ---------------------------------------------------------------------------
+    // Lifecycle
+    // ---------------------------------------------------------------------------
+    void start() {
+        if (running_.load(std::memory_order_relaxed)) return;
+
+        if (config_.use_dedicated_thread) {
+            // Create dedicated io_context + thread for order traffic
+            ioc_ = std::make_unique<boost::asio::io_context>();
+            work_ = std::make_unique<boost::asio::executor_work_guard<
+                boost::asio::io_context::executor_type>>(ioc_->get_executor());
+
+            io_thread_ = std::thread([this]() {
+                ioc_->run();
+            });
+        }
+
+        running_.store(true, std::memory_order_relaxed);
+
+        // Let derived class establish connection
+        static_cast<Derived*>(this)->connect_impl();
+    }
+
+    void stop() {
+        if (!running_.load(std::memory_order_relaxed)) return;
+
+        running_.store(false, std::memory_order_relaxed);
+        conn_stats_.on_disconnect();
+
+        // Let derived class cleanup
+        static_cast<Derived*>(this)->disconnect_impl();
+
+        if (config_.use_dedicated_thread) {
+            if (work_) work_.reset();
+            if (ioc_) ioc_->stop();
+            if (io_thread_.joinable()) io_thread_.join();
+            ioc_.reset();
+        }
+    }
+
+    bool is_connected() const {
+        return conn_stats_.connected.load(std::memory_order_relaxed);
+    }
+
+    bool is_running() const {
+        return running_.load(std::memory_order_relaxed);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Order Operations (thread-safe)
+    // ---------------------------------------------------------------------------
+    std::string place_market_order(const char* symbol, const char* side,
+                                   double qty, OrderCallback cb) {
+        order_stats_.on_sent();
+        return static_cast<Derived*>(this)->place_market_order_impl(symbol, side, qty, std::move(cb));
+    }
+
+    std::string place_limit_order(const char* symbol, const char* side,
+                                  double qty, double price,
+                                  const char* time_in_force,
+                                  OrderCallback cb) {
+        order_stats_.on_sent();
+        return static_cast<Derived*>(this)->place_limit_order_impl(
+            symbol, side, qty, price, time_in_force, std::move(cb));
+    }
+
+    std::string cancel_order(const char* symbol, const char* order_id,
+                             OrderCallback cb) {
+        return static_cast<Derived*>(this)->cancel_order_impl(symbol, order_id, std::move(cb));
+    }
+
+    // ---------------------------------------------------------------------------
+    // Statistics
+    // ---------------------------------------------------------------------------
+    const WsStats& conn_stats() const { return conn_stats_; }
+    const OrderStats& order_stats() const { return order_stats_; }
+
+    uint64_t orders_sent() const { return order_stats_.orders_sent.load(std::memory_order_relaxed); }
+    uint64_t orders_filled() const { return order_stats_.orders_filled.load(std::memory_order_relaxed); }
+    uint64_t orders_rejected() const { return order_stats_.orders_rejected.load(std::memory_order_relaxed); }
+    double avg_latency_us() const { return order_stats_.avg_latency_us(); }
+
+protected:
+    // ---------------------------------------------------------------------------
+    // For derived classes
+    // ---------------------------------------------------------------------------
+    boost::asio::io_context& ioc() {
+        return config_.use_dedicated_thread ? *ioc_ : *external_ioc_;
+    }
+
+    void set_external_ioc(boost::asio::io_context& ioc) {
+        external_ioc_ = &ioc;
+    }
+
+    const WsOutputConfig& config() const { return config_; }
+    WsOutputConfig& config() { return config_; }
+
+    // Callback helpers
+    void emit_error(const char* msg) {
+        conn_stats_.on_error();
+        if (cb_error_) cb_error_(config_.venue_id, msg);
+    }
+
+    // Zero-copy overload: stack buffer for null-termination
+    void emit_error(std::string_view msg) {
+        char buf[256];
+        size_t len = std::min(msg.size(), sizeof(buf) - 1);
+        std::memcpy(buf, msg.data(), len);
+        buf[len] = '\0';
+        emit_error(buf);
+    }
+
+    void emit_connect(bool connected) {
+        if (connected) {
+            conn_stats_.on_connect();
+        } else {
+            conn_stats_.on_disconnect();
+        }
+        if (cb_connect_) cb_connect_(config_.venue_id, connected);
+    }
+
+    // Stats tracking helpers
+    void on_fill()     { order_stats_.on_filled(); }
+    void on_partial()  { order_stats_.on_partial(); }
+    void on_reject()   { order_stats_.on_rejected(); }
+    void on_cancel()   { order_stats_.on_canceled(); }
+    void on_timeout()  { order_stats_.on_timeout(); }
+    void add_latency(uint64_t ns) { order_stats_.add_latency(ns); }
+
+    // ---------------------------------------------------------------------------
+    // Pending order management
+    // ---------------------------------------------------------------------------
+    struct PendingOrder {
+        std::string request_id;
+        std::string symbol;
+        std::string side;
+        OrderCallback callback;
+        uint64_t submit_time_ns{0};
+    };
+
+    void add_pending(const std::string& request_id, PendingOrder order) {
+        std::lock_guard<std::mutex> lock(pending_mtx_);
+        pending_orders_[request_id] = std::move(order);
+    }
+
+    bool get_pending(const std::string& request_id, PendingOrder& out) {
+        std::lock_guard<std::mutex> lock(pending_mtx_);
+        auto it = pending_orders_.find(request_id);
+        if (it == pending_orders_.end()) return false;
+        out = std::move(it->second);
+        pending_orders_.erase(it);
+        return true;
+    }
+
+    bool has_pending(const std::string& request_id) {
+        std::lock_guard<std::mutex> lock(pending_mtx_);
+        return pending_orders_.find(request_id) != pending_orders_.end();
+    }
+
+    void clear_pending() {
+        std::lock_guard<std::mutex> lock(pending_mtx_);
+        pending_orders_.clear();
+    }
+
+    // Generate unique request ID
+    std::string generate_request_id() {
+        uint64_t id = request_counter_.fetch_add(1, std::memory_order_relaxed);
+        return std::to_string(mono_ns_fast()) + "_" + std::to_string(id);
+    }
+
+private:
+    // Configuration
+    WsOutputConfig config_;
+
+    // Dedicated thread mode
+    std::unique_ptr<boost::asio::io_context> ioc_;
+    std::unique_ptr<boost::asio::executor_work_guard<
+        boost::asio::io_context::executor_type>> work_;
+    std::thread io_thread_;
+    boost::asio::io_context* external_ioc_{nullptr};
+
+    // State
+    std::atomic<bool> running_{false};
+    WsStats conn_stats_;
+    OrderStats order_stats_;
+
+    // Callbacks
+    ErrorCallback cb_error_;
+    ConnectCallback cb_connect_;
+
+    // Pending orders
+    std::mutex pending_mtx_;
+    std::unordered_map<std::string, PendingOrder> pending_orders_;
+    std::atomic<uint64_t> request_counter_{0};
+};
+
+} // namespace adapter

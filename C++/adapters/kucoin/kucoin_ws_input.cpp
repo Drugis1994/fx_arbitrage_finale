@@ -6,7 +6,7 @@
  */
 
 #include "kucoin_ws_input.h"
-#include "../common/fast_parser.h"
+#include "fast_parser.h"
 
 using namespace simdjson;
 
@@ -157,7 +157,7 @@ void KucoinWsInput::parse_ticker(std::string_view symbol, dom::object& data) {
     if (!data["bestAsk"].get_string().get(sv)) fast_parse::parse_double(sv, quote.ask);
     if (!data["bestAskSize"].get_string().get(sv)) fast_parse::parse_double(sv, quote.ask_size);
 
-    quote.ts_local = timer::mono_ns();
+    quote.ts_local = tsc_cycles();
 
     if (entry) {
         quote.instrument_id = entry->instrument_id;
@@ -190,7 +190,7 @@ void KucoinWsInput::parse_match(dom::object& data) {
         fast_parse::copy_to_buffer(sv, trade.trade_id, sizeof(trade.trade_id));
     }
 
-    trade.ts_local = timer::mono_ns();
+    trade.ts_local = tsc_cycles();
 
     if (entry) {
         trade.instrument_id = entry->instrument_id;
@@ -250,7 +250,7 @@ void KucoinWsInput::parse_depth(std::string_view symbol, dom::object& data) {
             quote.bid_size = book.bids.begin()->second;
             quote.ask = book.asks.begin()->first;
             quote.ask_size = book.asks.begin()->second;
-            quote.ts_local = timer::mono_ns();
+            quote.ts_local = tsc_cycles();
 
             if (entry) {
                 quote.instrument_id = entry->instrument_id;

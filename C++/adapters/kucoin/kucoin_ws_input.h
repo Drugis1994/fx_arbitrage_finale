@@ -13,8 +13,8 @@
 #include <simdjson.h>
 #include <unordered_map>
 #include <mutex>
-#include "../common/flat_orderbook.h"
-#include "../common/string_hash.h"
+#include "flat_orderbook.h"
+#include "string_hash.h"
 
 namespace ws {
 

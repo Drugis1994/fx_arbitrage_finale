@@ -2,9 +2,9 @@
 // Full trading support with HFT WebSocket Order API
 #pragma once
 
-#include "../common/base_adapter.h"
-#include "../common/auth/hmac_sha256.h"
-#include "../common/auth/ed25519_sign.h"
+#include "base_adapter.h"
+#include "auth/hmac_sha256.h"
+#include "auth/ed25519_sign.h"
 #include "venue/venue_symbol_normalizer.h"
 #include "binance_ws_api.h"
 #if USE_BINANCE_FIX
