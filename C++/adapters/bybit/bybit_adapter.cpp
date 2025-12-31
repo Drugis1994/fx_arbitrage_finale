@@ -12,7 +12,7 @@
 #include "parsing/fast_format.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
-#include "./bybit_in_ws.h"
+#include "./bybit_ws_input.h"
 #include <nlohmann/json.hpp>
 
 using json = nlohmann::json;

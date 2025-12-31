@@ -1,4 +1,4 @@
-#include "gateio_in_ws.h"
+#include "gateio_ws_input.h"
 #include "gateio_adapter.h"
 #include "parsing/fast_parser.h"
 #include "utils/timer.h"

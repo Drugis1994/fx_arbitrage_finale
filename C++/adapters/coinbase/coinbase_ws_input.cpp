@@ -1,5 +1,5 @@
-#include "coinbase_in_ws.h"
-#include "coinbase_out_ws.h"
+#include "coinbase_ws_input.h"
+#include "coinbase_ws_output.h"
 #include "coinbase_adapter.h"
 #include "parsing/fast_parser.h"
 #include "utils/logger.h"

@@ -9,7 +9,7 @@
 #include <mutex>
 #include <memory>
 #include <atomic>
-#include "kraken_out_ws.h"
+#include "kraken_ws_output.h"
 
 namespace adapter {
 

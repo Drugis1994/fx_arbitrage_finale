@@ -1,6 +1,6 @@
 #pragma once
 /**
- * bybit_in_ws.h - Bybit Incoming (Public) WebSocket Handler
+ * bybit_ws_input.h - Bybit Incoming (Public) WebSocket Handler
  *
  * Extracted parser for Bybit public feed. Uses adapter state and global
  * wrappers for symbol cache and callbacks.

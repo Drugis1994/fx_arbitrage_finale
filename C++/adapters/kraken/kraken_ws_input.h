@@ -1,6 +1,6 @@
 #pragma once
 /**
- * kraken_in_ws.h - Kraken Incoming (Public) WebSocket Handler
+ * kraken_ws_input.h - Kraken Incoming (Public) WebSocket Handler
  *
  * Parses Kraken WS v1 array messages and subscription events.
  * Reference: https://docs.kraken.com/websockets/

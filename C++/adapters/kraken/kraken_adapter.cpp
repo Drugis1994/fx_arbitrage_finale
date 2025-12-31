@@ -6,7 +6,7 @@
 #include "kraken_adapter.h"
 #include "base_adapter_impl.h"
 #include "utils/logger.h"
-#include "./kraken_in_ws.h"
+#include "./kraken_ws_input.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 

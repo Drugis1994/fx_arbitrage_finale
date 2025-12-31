@@ -1,8 +1,8 @@
 #pragma once
 /**
- * gateio_out_ws.h - Gate.io Outgoing (Private) WebSocket Stub
+ * kucoin_ws_output.h - KuCoin Outgoing (Private) WebSocket Stub
  *
- * Gate.io spot does not expose a WS order API in this repo; keep a stub
+ * KuCoin spot does not expose a WS order API in this repo; keep a stub
  * so adapters can depend on a consistent interface without blocking.
  */
 
@@ -11,17 +11,17 @@
 
 namespace adapter {
 
-class GateioWsOut {
+class KucoinWsOut {
 public:
     using OrderCallback = std::function<void(bool success, const std::string& response)>;
 
-    GateioWsOut() = default;
-    ~GateioWsOut() = default;
+    KucoinWsOut() = default;
+    ~KucoinWsOut() = default;
 
-    GateioWsOut(const GateioWsOut&) = delete;
-    GateioWsOut& operator=(const GateioWsOut&) = delete;
-    GateioWsOut(GateioWsOut&&) = delete;
-    GateioWsOut& operator=(GateioWsOut&&) = delete;
+    KucoinWsOut(const KucoinWsOut&) = delete;
+    KucoinWsOut& operator=(const KucoinWsOut&) = delete;
+    KucoinWsOut(KucoinWsOut&&) = delete;
+    KucoinWsOut& operator=(KucoinWsOut&&) = delete;
 
     void start();
     void stop();

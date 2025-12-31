@@ -14,8 +14,8 @@
 #include "utils/logger.h"
 #include "utils/timer.h"
 #include "utils/units.h"
-#include "./coinbase_in_ws.h"
-#include "./coinbase_out_ws.h"
+#include "./coinbase_ws_input.h"
+#include "./coinbase_ws_output.h"
 #include <nlohmann/json.hpp>
 #include <random>
 #include <unordered_set>

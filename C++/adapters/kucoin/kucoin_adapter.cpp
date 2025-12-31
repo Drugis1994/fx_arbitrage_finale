@@ -9,7 +9,7 @@
 #include "http/http_helpers.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
-#include "./kucoin_in_ws.h"
+#include "./kucoin_ws_input.h"
 #include <nlohmann/json.hpp>
 #include <atomic>
 

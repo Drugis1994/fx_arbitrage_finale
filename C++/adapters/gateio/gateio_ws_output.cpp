@@ -1,4 +1,4 @@
-#include "gateio_out_ws.h"
+#include "gateio_ws_output.h"
 #include "utils/logger.h"
 
 namespace adapter {

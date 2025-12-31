@@ -1,6 +1,6 @@
 #pragma once
 /**
- * coinbase_out_ws.h - Coinbase Outgoing (Private/User) WebSocket Handler
+ * coinbase_ws_output.h - Coinbase Outgoing (Private/User) WebSocket Handler
  *
  * Manages user channel connection, JWT refresh, and order lifecycle events.
  */

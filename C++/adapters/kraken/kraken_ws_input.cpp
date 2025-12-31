@@ -1,4 +1,4 @@
-#include "kraken_in_ws.h"
+#include "kraken_ws_input.h"
 #include "kraken_adapter.h"
 #include "parsing/fast_parser.h"
 #include "utils/logger.h"

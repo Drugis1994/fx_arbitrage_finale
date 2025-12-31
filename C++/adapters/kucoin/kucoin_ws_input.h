@@ -1,6 +1,6 @@
 #pragma once
 /**
- * kucoin_in_ws.h - KuCoin Incoming (Public) WebSocket Handler
+ * kucoin_ws_input.h - KuCoin Incoming (Public) WebSocket Handler
  *
  * Extracted parser for KuCoin public feed. Uses adapter state and global
  * wrappers for symbol cache and callbacks.

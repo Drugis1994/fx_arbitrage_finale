@@ -11,7 +11,7 @@
 #include "utils/logger.h"
 #include "utils/timer.h"
 #include "utils/units.h"
-#include "./gateio_in_ws.h"
+#include "./gateio_ws_input.h"
 #include <nlohmann/json.hpp>
 #include <openssl/sha.h>
 

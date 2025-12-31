@@ -14,7 +14,7 @@
 #include "utilities/time_sync.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
-#include "./okx_in_ws.h"
+#include "./okx_ws_input.h"
 #include <nlohmann/json.hpp>
 #include <chrono>
 

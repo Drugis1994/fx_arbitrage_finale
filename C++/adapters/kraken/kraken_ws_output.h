@@ -1,6 +1,6 @@
 #pragma once
 /**
- * kraken_out_ws.h - Kraken Outgoing (Private) WebSocket Wrapper
+ * kraken_ws_output.h - Kraken Outgoing (Private) WebSocket Wrapper
  *
  * Uses KrakenWsApi (global wrapper) on a dedicated io_context thread so order
  * traffic stays isolated from market-data IO.

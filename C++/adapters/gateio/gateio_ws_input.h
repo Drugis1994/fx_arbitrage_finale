@@ -1,6 +1,6 @@
 #pragma once
 /**
- * gateio_in_ws.h - Gate.io Incoming (Public) WebSocket Handler
+ * gateio_ws_input.h - Gate.io Incoming (Public) WebSocket Handler
  *
  * Extracted parser for Gate.io public feed. Uses adapter state and global
  * wrappers for symbol cache and callbacks.

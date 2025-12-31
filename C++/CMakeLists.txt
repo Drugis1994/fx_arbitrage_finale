@@ -365,20 +365,18 @@ if(BUILD_RUN_BOT)
         adapters/kucoin/kucoin_adapter.cpp
         adapters/kucoin/kucoin_exchange_info.cpp
         adapters/kucoin/kucoin_rest_orders.cpp
-        adapters/okx/okx_in_ws.cpp
-        adapters/okx/okx_out_ws.cpp
+        adapters/okx/okx_ws_input.cpp
         adapters/okx/okx_ws_output.cpp
-        adapters/coinbase/coinbase_in_ws.cpp
-        adapters/coinbase/coinbase_out_ws.cpp
-        adapters/kraken/kraken_in_ws.cpp
-        adapters/kraken/kraken_out_ws.cpp
-        adapters/bybit/bybit_in_ws.cpp
-        adapters/bybit/bybit_out_ws.cpp
+        adapters/coinbase/coinbase_ws_input.cpp
+        adapters/coinbase/coinbase_ws_output.cpp
+        adapters/kraken/kraken_ws_input.cpp
+        adapters/kraken/kraken_ws_output.cpp
+        adapters/bybit/bybit_ws_input.cpp
         adapters/bybit/bybit_ws_output.cpp
-        adapters/gateio/gateio_in_ws.cpp
-        adapters/gateio/gateio_out_ws.cpp
-        adapters/kucoin/kucoin_in_ws.cpp
-        adapters/kucoin/kucoin_out_ws.cpp
+        adapters/gateio/gateio_ws_input.cpp
+        adapters/gateio/gateio_ws_output.cpp
+        adapters/kucoin/kucoin_ws_input.cpp
+        adapters/kucoin/kucoin_ws_output.cpp
         adapters/binance_fix/binance_fix_adapter.cpp
         adapters/binance_fix/binance_fix_order_executor.cpp
     )
@@ -558,20 +556,18 @@ if(BUILD_TESTS)
         adapters/kucoin/kucoin_adapter.cpp
         adapters/kucoin/kucoin_exchange_info.cpp
         adapters/kucoin/kucoin_rest_orders.cpp
-        adapters/okx/okx_in_ws.cpp
-        adapters/okx/okx_out_ws.cpp
-        adapters/coinbase/coinbase_in_ws.cpp
-        adapters/coinbase/coinbase_out_ws.cpp
-        adapters/kraken/kraken_in_ws.cpp
-        adapters/kraken/kraken_out_ws.cpp
-        adapters/bybit/bybit_in_ws.cpp
-        adapters/bybit/bybit_out_ws.cpp
-        adapters/gateio/gateio_in_ws.cpp
-        adapters/gateio/gateio_out_ws.cpp
-        adapters/kucoin/kucoin_in_ws.cpp
-        adapters/kucoin/kucoin_out_ws.cpp
+        adapters/okx/okx_ws_input.cpp
         adapters/okx/okx_ws_output.cpp
-        adapters/bybit/bybit_ws_output.cpp)
+        adapters/coinbase/coinbase_ws_input.cpp
+        adapters/coinbase/coinbase_ws_output.cpp
+        adapters/kraken/kraken_ws_input.cpp
+        adapters/kraken/kraken_ws_output.cpp
+        adapters/bybit/bybit_ws_input.cpp
+        adapters/bybit/bybit_ws_output.cpp
+        adapters/gateio/gateio_ws_input.cpp
+        adapters/gateio/gateio_ws_output.cpp
+        adapters/kucoin/kucoin_ws_input.cpp
+        adapters/kucoin/kucoin_ws_output.cpp)
     target_include_directories(individual_stream_test PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(individual_stream_test PRIVATE engine_v4 ${COMMON_LIBS} pthread)
     hft_apply_optimization_flags(individual_stream_test)
@@ -596,20 +592,18 @@ if(BUILD_TESTS)
         adapters/kucoin/kucoin_adapter.cpp
         adapters/kucoin/kucoin_exchange_info.cpp
         adapters/kucoin/kucoin_rest_orders.cpp
-        adapters/okx/okx_in_ws.cpp
-        adapters/okx/okx_out_ws.cpp
-        adapters/coinbase/coinbase_in_ws.cpp
-        adapters/coinbase/coinbase_out_ws.cpp
-        adapters/kraken/kraken_in_ws.cpp
-        adapters/kraken/kraken_out_ws.cpp
-        adapters/bybit/bybit_in_ws.cpp
-        adapters/bybit/bybit_out_ws.cpp
-        adapters/gateio/gateio_in_ws.cpp
-        adapters/gateio/gateio_out_ws.cpp
-        adapters/kucoin/kucoin_in_ws.cpp
-        adapters/kucoin/kucoin_out_ws.cpp
+        adapters/okx/okx_ws_input.cpp
         adapters/okx/okx_ws_output.cpp
-        adapters/bybit/bybit_ws_output.cpp)
+        adapters/coinbase/coinbase_ws_input.cpp
+        adapters/coinbase/coinbase_ws_output.cpp
+        adapters/kraken/kraken_ws_input.cpp
+        adapters/kraken/kraken_ws_output.cpp
+        adapters/bybit/bybit_ws_input.cpp
+        adapters/bybit/bybit_ws_output.cpp
+        adapters/gateio/gateio_ws_input.cpp
+        adapters/gateio/gateio_ws_output.cpp
+        adapters/kucoin/kucoin_ws_input.cpp
+        adapters/kucoin/kucoin_ws_output.cpp)
     target_include_directories(multi_stream_test PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(multi_stream_test PRIVATE engine_v4 ${COMMON_LIBS} pthread)
     hft_apply_optimization_flags(multi_stream_test)
@@ -621,11 +615,10 @@ if(BUILD_TESTS)
         adapters/okx/okx_adapter.cpp adapters/okx/okx_rest_orders.cpp
         adapters/okx/okx_async_orders.cpp adapters/okx/okx_prebuilt.cpp
         adapters/binance/binance_ws_input.cpp
-        adapters/okx/okx_in_ws.cpp
-        adapters/okx/okx_out_ws.cpp
+        adapters/okx/okx_ws_input.cpp
         adapters/okx/okx_ws_output.cpp
-        adapters/coinbase/coinbase_in_ws.cpp
-        adapters/coinbase/coinbase_out_ws.cpp)
+        adapters/coinbase/coinbase_ws_input.cpp
+        adapters/coinbase/coinbase_ws_output.cpp)
     target_include_directories(new_websocket_test PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(new_websocket_test PRIVATE engine_v4 ${COMMON_LIBS} pthread)
     hft_apply_optimization_flags(new_websocket_test)

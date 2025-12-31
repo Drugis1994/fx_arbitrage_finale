@@ -1,6 +1,6 @@
 #pragma once
 /**
- * okx_in_ws.h - OKX Incoming (Public) WebSocket Handler
+ * okx_ws_input.h - OKX Incoming (Public) WebSocket Handler
  *
  * Extracted parser for OKX public feed. Uses global wrappers and venue ID
  * mapping via the adapter state.

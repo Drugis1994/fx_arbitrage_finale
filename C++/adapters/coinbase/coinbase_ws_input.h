@@ -1,6 +1,6 @@
 #pragma once
 /**
- * coinbase_in_ws.h - Coinbase Incoming (Public) WebSocket Handler
+ * coinbase_ws_input.h - Coinbase Incoming (Public) WebSocket Handler
  *
  * Parses Advanced Trade (CDP) public channels.
  * Uses adapter state for symbol cache and callbacks.

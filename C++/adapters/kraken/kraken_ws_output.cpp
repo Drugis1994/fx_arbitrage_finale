@@ -1,4 +1,4 @@
-#include "kraken_out_ws.h"
+#include "kraken_ws_output.h"
 #include "utils/logger.h"
 #include "infra/cpu_affinity.h"
 

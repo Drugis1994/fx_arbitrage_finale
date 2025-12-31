@@ -2,7 +2,7 @@
 // Split from kraken_adapter.cpp for modularity
 
 #include "kraken_adapter.h"
-#include "./kraken_out_ws.h"
+#include "./kraken_ws_output.h"
 #include "parsing/json_helpers.h"
 #include "http/rest_helpers.h"
 #include "config/params.h"

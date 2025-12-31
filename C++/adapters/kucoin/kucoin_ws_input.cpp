@@ -1,4 +1,4 @@
-#include "kucoin_in_ws.h"
+#include "kucoin_ws_input.h"
 #include "kucoin_adapter.h"
 #include "parsing/fast_parser.h"
 #include "utils/timer.h"

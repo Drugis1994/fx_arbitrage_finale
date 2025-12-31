@@ -1,4 +1,4 @@
-#include "kucoin_out_ws.h"
+#include "kucoin_ws_output.h"
 #include "utils/logger.h"
 
 namespace adapter {
