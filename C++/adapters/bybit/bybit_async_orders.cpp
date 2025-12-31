@@ -2,7 +2,8 @@
 // Split from bybit_adapter.cpp for modularity
 
 #include "bybit_adapter.h"
-#include "lock_free_pool.h"
+#include "utilities/lock_free_pool.h"
+#include "config/params.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 
@@ -37,7 +38,7 @@ async_order_t* BybitAdapter::place_market_async_impl(const char* symbol, const c
         return nullptr;
     }
 
-    if (feed_stale(5000)) {
+    if (feed_stale(params::venues::bybit::STALE_TIMEOUT_MS)) {
         emit_error("async order rejected: stale feed");
         return nullptr;
     }

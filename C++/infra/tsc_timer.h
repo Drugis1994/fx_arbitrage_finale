@@ -112,6 +112,64 @@ bool tsc_available(void);
  */
 uint64_t tsc_overhead_cycles(void);
 
+/**
+ * Get nanoseconds per cycle (float, for deferred conversion).
+ */
+double tsc_ns_per_cycle(void);
+
+/**
+ * Get fixed-point Q32.32 nanoseconds per cycle.
+ * Use: ns = (cycles * tsc_ns_per_cycle_q32_get()) >> 32
+ */
+uint64_t tsc_ns_per_cycle_q32_get(void);
+
 #ifdef __cplusplus
 }
+
+// =============================================================================
+// INLINE TSC FOR HOT PATH (C++ only)
+// =============================================================================
+// These inline functions bypass function call overhead for maximum performance.
+// Requires tsc_init() called at startup.
+
+// Exported fixed-point conversion factor (set by tsc_init)
+extern uint64_t g_tsc_ns_per_cycle_q32;
+
+/**
+ * Inline TSC read (~2-3ns vs ~5ns for tsc_now())
+ * Direct asm, no function call overhead.
+ */
+[[gnu::always_inline]] inline uint64_t tsc_cycles() {
+#if defined(__x86_64__) || defined(_M_X64)
+    uint32_t lo, hi;
+    __asm__ __volatile__ ("rdtscp" : "=a"(lo), "=d"(hi) :: "rcx");
+    return ((uint64_t)hi << 32) | lo;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    uint64_t val;
+    __asm__ __volatile__ ("mrs %0, cntvct_el0" : "=r"(val));
+    return val;
+#endif
+}
+
+/**
+ * Inline TSC to nanoseconds conversion using fixed-point math.
+ * ~2ns (integer shift) vs ~5ns (float multiply in tsc_to_ns)
+ */
+[[gnu::always_inline]] inline uint64_t tsc_to_ns_fast(uint64_t cycles) {
+    // Q32.32 fixed-point: multiply then shift right 32 bits
+    // Handles up to ~4 billion nanoseconds (~4 seconds) without overflow
+    return (cycles * g_tsc_ns_per_cycle_q32) >> 32;
+}
+
+/**
+ * Ultra-fast monotonic nanoseconds (~4-5ns total).
+ * Combines inline TSC read + fixed-point conversion.
+ *
+ * IMPORTANT: Only use after tsc_init() has been called.
+ * Does NOT check tsc_available() for speed - caller must ensure init.
+ */
+[[gnu::always_inline]] inline uint64_t mono_ns_fast() {
+    return tsc_to_ns_fast(tsc_cycles());
+}
+
 #endif

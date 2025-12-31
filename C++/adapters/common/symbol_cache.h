@@ -122,8 +122,9 @@ class SymbolCache {
 public:
     SymbolCache() {
         // Pre-allocate for typical use case (reduces rehashing)
-        venue_to_entry_.reserve(128);
-        canonical_to_entry_.reserve(64);
+        // Increased 2024-12-31: 512 handles larger instrument sets
+        venue_to_entry_.reserve(512);
+        canonical_to_entry_.reserve(512);
     }
 
     void add(std::string_view canonical, std::string_view venue_sym,

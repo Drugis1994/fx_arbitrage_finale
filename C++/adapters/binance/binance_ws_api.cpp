@@ -1,10 +1,11 @@
 #include "binance_ws_api.h"
-#include "../adapters/common/ws_client_async.h"
-#include "../adapters/common/http_client.h"
-#include "../adapters/common/fast_format.h"
+#include "../adapters/common/websocket/ws_client_async.h"
+#include "../adapters/common/http/http_client.h"
+#include "../adapters/common/parsing/fast_format.h"
+#include "../adapters/common/parsing/fast_parser.h"
+#include "config/params.h"
 #include <nlohmann/json.hpp>
 #include <simdjson.h>
-#include <openssl/hmac.h>
 #include <chrono>
 #include <cmath>
 #include <algorithm>
@@ -31,21 +32,6 @@ static uint64_t now_ms() {
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-static std::string hmac_sha256_hex(const std::string& key, const std::string& data) {
-    unsigned char md[EVP_MAX_MD_SIZE];
-    unsigned int md_len = 0;
-    HMAC(EVP_sha256(), key.data(), (int)key.size(),
-         (const unsigned char*)data.data(), data.size(), md, &md_len);
-    static const char* hex = "0123456789abcdef";
-    std::string out;
-    out.resize(md_len * 2);
-    for (unsigned int i = 0; i < md_len; ++i) {
-        out[2 * i] = hex[(md[i] >> 4) & 0xF];
-        out[2 * i + 1] = hex[md[i] & 0xF];
-    }
-    return out;
-}
-
 static std::string double_to_string(double val, int precision = 8) {
     char buf[32];
     int len = snprintf(buf, sizeof(buf), "%.*f", precision, val);
@@ -67,7 +53,13 @@ BinanceWsApi::BinanceWsApi(boost::asio::io_context& ioc,
     ws_url_ = "wss://ws-api.binance.com/ws-api/v3";
     rest_url_ = "https://api.binance.com";
 
-    // Initialize Ed25519 signer if key provided
+    // Initialize ultra-fast HMAC signer with IPAD/OPAD pre-computation
+    if (!api_secret.empty()) {
+        hmac_signer_.init(api_secret);
+        hmac_signer_.warmup();  // Pre-heat caches
+    }
+
+    // Initialize Ed25519 signer if key provided (even faster than HMAC)
     if (!ed25519_private_key.empty()) {
         set_ed25519_key(ed25519_private_key);
     }
@@ -101,7 +93,7 @@ void BinanceWsApi::connect() {
         [this](std::string_view err) { on_error(err); }
     );
 
-    ws_client_->set_ping_interval(30);
+    ws_client_->set_ping_interval(params::venues::binance::WS_PING_SEC);
     ws_client_->set_max_retries(0);  // Infinite retries
     ws_client_->start();
     connected_.store(true, std::memory_order_relaxed);
@@ -138,7 +130,8 @@ std::string BinanceWsApi::sign_request(const std::string& params, uint64_t times
     std::string to_sign = params;
     if (!to_sign.empty()) to_sign += "&";
     to_sign.append(ts_buf, ts_len);
-    return hmac_sha256_hex(api_secret_, to_sign);
+    // Use ultra-fast HMAC with IPAD/OPAD pre-computation (~70ns vs ~500ns)
+    return std::string(hmac_signer_.sign_hex(to_sign));
 }
 
 void BinanceWsApi::send_request(const std::string& method,
@@ -179,12 +172,12 @@ void BinanceWsApi::send_request(const std::string& method,
                 sig_str += key + "=" + double_to_string(val.get<double>());
             }
         }
-        // Use Ed25519 if available (faster), otherwise fall back to HMAC-SHA256
+        // Use Ed25519 if available (fastest), otherwise use ultra-fast HMAC
         std::string signature;
         if (ed25519_signer_ && ed25519_signer_->is_valid()) {
             signature = ed25519_signer_->sign(sig_str);
         } else {
-            signature = hmac_sha256_hex(api_secret_, sig_str);
+            signature = std::string(hmac_signer_.sign_hex(sig_str));
         }
         params["signature"] = signature;
     }
@@ -213,12 +206,13 @@ void BinanceWsApi::send_request(const std::string& method,
 }
 
 void BinanceWsApi::on_message(std::string_view msg) {
-    // Use simdjson for fast hot-path parsing
+    // Use simdjson for fast hot-path parsing (zero-allocation via thread-local buffer)
     auto& parser = get_simdjson_parser();
-    padded_string padded(msg.data(), msg.size());
+    auto& ws_buf = fast_json::get_ws_buffer();
+    const char* buf = ws_buf.prepare(msg);
 
     ondemand::document doc;
-    if (parser.iterate(padded).get(doc) != SUCCESS) {
+    if (parser.iterate(buf, msg.size(), msg.size() + SIMDJSON_PADDING).get(doc) != SUCCESS) {
         fprintf(stderr, "BinanceWsApi: simdjson parse error\n");
         return;
     }

@@ -15,12 +15,13 @@
  * Thread model: All callbacks fire on io_context thread
  */
 
-#include "ws_client_async.h"
+#include "websocket/ws_client_async.h"
 #include "symbol_cache.h"
-#include "fast_parser.h"
+#include "parsing/fast_parser.h"
 #include "venue/venue_stream.h"
 #include "venue/venue_types.h"
 #include "utils/timer.h"
+#include "config/params.h"
 
 #include <boost/asio/io_context.hpp>
 #include <atomic>
@@ -36,7 +37,7 @@ namespace adapter {
 struct BinanceWsInputConfig {
     int venue_id{1};                              // Venue identifier for callbacks
     std::string ws_url{"wss://stream.binance.com:9443"};
-    int ping_interval_sec{30};
+    int ping_interval_sec{params::venues::binance::WS_PING_SEC};
     int depth_levels{5};                          // For depth channel (5 sufficient for arb)
 };
 

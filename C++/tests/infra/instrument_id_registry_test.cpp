@@ -1,5 +1,5 @@
 #include "instrument_id_registry.h"
-#include "common/test_framework.h"
+#include "test_framework.h"
 #include <assert.h>
 #include <string.h>
 

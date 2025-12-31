@@ -4,6 +4,7 @@
 #include "balance_cache.h"
 #include "inventory_ledger.h"
 #include "core/utils/timer.h"
+#include "trading/risk/balance_poller.h"
 
 namespace order_handler {
 
@@ -71,7 +72,7 @@ void on_order_event_v2(const order_bus::OrderEvent& ev, void* user) {
     out.last_fill_price = ev.last_fill_price;
     out.commission = ev.commission;
     out.cumulative_quote = ev.cumulative_quote;
-    out.ts_ns_local = ev.ts_local;
+    out.ts_ns_local = ev.ts_local > 0 ? static_cast<int64_t>(tsc_to_ns_fast(static_cast<uint64_t>(ev.ts_local))) : 0;
     out.ts_ns_exchange = ev.ts_exchange;
     out.error_code = ev.error_code;
     on_order_event(out, user);
@@ -194,6 +195,11 @@ void on_order_event(const adapter::OrderEvent& ev, void* user) {
 
         // HFT: Force balance cache refetch after order completes
         balance_cache_force_refetch(ev.venue_id);
+
+        // Signal balance poller for immediate wakeup (event-driven)
+        if (g_balance_poller) {
+            g_balance_poller->signal_wakeup();
+        }
     }
 }
 

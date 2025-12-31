@@ -74,19 +74,31 @@ int depth_simulate_route(
     double step_leg1, double step_leg2, double step_leg3,
     depth_result_t *out);
 
-// Find maximum trade size that maintains edge above threshold.
-// Uses binary search through order book depth.
-// Returns: optimal_qty (0 if no profitable size found)
-// out_result: filled with simulation at optimal size
-// step_leg1/2/3: LOT_SIZE step for per-leg quantization (0 = no quantization)
+// Find trade size that maximizes realized PnL using O(L1+L2+L3) incremental walk.
+// Walks all three legs forward, cascading quantities, tracking peak cumulative PnL.
+// Supports per-leg fees and LOT_SIZE rounding.
+// Returns: optimal start_qty (0 if no profitable size found)
+// out_result: filled with simulation at optimal size (VWAPs, PnL, limiting_leg)
+double depth_find_max_pnl_incremental(
+    const depth_snapshot_t *snap_leg1,
+    const depth_snapshot_t *snap_leg2,
+    const depth_snapshot_t *snap_leg3,
+    int leg1_inverted, int leg2_inverted, int leg3_inverted,
+    double fee_bps_leg1, double fee_bps_leg2, double fee_bps_leg3,
+    double min_start_qty,     // lower bound (e.g., min order size)
+    double step_leg1, double step_leg2, double step_leg3,
+    depth_result_t *out_result);
+
+// Legacy wrapper - delegates to depth_find_max_pnl_incremental
+// Kept for backward compatibility; prefer using depth_find_max_pnl_incremental directly
 double depth_find_max_size(
     const depth_snapshot_t *snap_leg1,
     const depth_snapshot_t *snap_leg2,
     const depth_snapshot_t *snap_leg3,
     int leg1_inverted, int leg2_inverted, int leg3_inverted,
     double fee_bps,
-    double min_edge_bps,      // minimum acceptable edge
-    double max_start_qty,     // upper bound for search
+    double min_edge_bps,      // ignored - new algo optimizes for max PnL
+    double max_start_qty,     // ignored - new algo finds natural optimal size
     double min_start_qty,     // lower bound (e.g., min order size)
     double step_leg1, double step_leg2, double step_leg3,
     depth_result_t *out_result);

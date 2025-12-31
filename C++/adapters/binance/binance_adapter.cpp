@@ -3,14 +3,14 @@
 
 #include "binance_adapter.h"
 #include "base_adapter_impl.h"
-#include "http_client.h"
-#include "fast_parser.h"
-#include "fast_format.h"
-#include "http_helpers.h"
-#include "rest_helpers.h"
-#include "lock_free_pool.h"
-#include "simdjson_helpers.h"
-#include "ws_constants.h"
+#include "http/http_client.h"
+#include "parsing/fast_parser.h"
+#include "parsing/fast_format.h"
+#include "http/http_helpers.h"
+#include "http/rest_helpers.h"
+#include "utilities/lock_free_pool.h"
+#include "parsing/simdjson_helpers.h"
+#include "websocket/ws_constants.h"
 #include "utils/logger.h"
 #include "utils/order_payload_log.h"
 #include "utils/timer.h"
@@ -89,6 +89,13 @@ void BinanceAdapter::init_extra_state(const venue_config_t* /*cfg*/) {
         }
     }
 
+    // Initialize ultra-fast HMAC signer with IPAD/OPAD pre-computation
+    if (!state_.api_secret.empty()) {
+        hmac_signer_.init(state_.api_secret);
+        hmac_signer_.warmup();  // Pre-heat caches for first order
+        auth::warmup_hmac_ultra(state_.api_secret);  // Warm thread-local signers too
+    }
+
     // Initialize FIX order executor if use_fix is enabled
 #if USE_BINANCE_FIX
     if (state_.use_fix) {
@@ -156,12 +163,27 @@ int BinanceAdapter::connect_impl(const char** symbols, size_t n_symbols, int cha
 // Signing (Ed25519 preferred, HMAC-SHA256 fallback)
 // =============================================================================
 std::string BinanceAdapter::sign_query(const std::string& query) {
-    // Use Ed25519 if available (faster and more secure)
+    // Use Ed25519 if available (fastest)
     if (ed25519_signer_ && ed25519_signer_->is_valid()) {
         return ed25519_signer_->sign(query);
     }
-    // Fallback to HMAC-SHA256
-    return auth::hmac_sha256_hex(state_.api_secret, query);
+    // Use ultra-fast HMAC with IPAD/OPAD pre-computation (~70ns)
+    if (hmac_signer_.is_valid()) {
+        return std::string(hmac_signer_.sign_hex(query));
+    }
+    // Fallback to thread-local ultra-fast path
+    return std::string(auth::hmac_sha256_hex_ultra(state_.api_secret, query));
+}
+
+// Zero-allocation signing for prebuilt orders (hot path)
+// Returns string_view to thread-local buffer - ZERO ALLOCATION
+std::string_view BinanceAdapter::sign_query_view(std::string_view query) {
+    // Use ultra-fast HMAC with IPAD/OPAD pre-computation (~70ns)
+    if (hmac_signer_.is_valid()) {
+        return hmac_signer_.sign_hex(query);
+    }
+    // Fallback to thread-local ultra-fast path
+    return auth::hmac_sha256_hex_ultra(state_.api_secret, query);
 }
 
 // =============================================================================
@@ -304,8 +326,22 @@ void BinanceAdapter::load_exchange_info(const std::vector<std::string>& symbols)
             };
             symbol_limits_register(state_.venue_id, canonical.c_str(), &lim);
         }
+
+        // Initialize prebuilt orders for this symbol (both BUY and SELL)
+        // Calculate qty_precision from lot_step (e.g., 0.00001 -> 5)
+        int qty_prec = 0;
+        if (m.lot_step > 0.0) {
+            double step = m.lot_step;
+            while (step < 1.0 && qty_prec < 8) {
+                step *= 10.0;
+                qty_prec++;
+            }
+        }
+        symbol_prebuilts_.init_symbol(sym.c_str(), "BUY", qty_prec, m.lot_step, m.min_notional);
+        symbol_prebuilts_.init_symbol(sym.c_str(), "SELL", qty_prec, m.lot_step, m.min_notional);
     }
-    log_event("binance", "metadata_loaded", "n=%zu", state_.meta.size());
+    log_event("binance", "metadata_loaded", "n=%zu prebuilts=%zu",
+              state_.meta.size(), symbol_prebuilts_.size());
 }
 
 void BinanceAdapter::load_trading_fees() {
@@ -544,9 +580,13 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
         size_t n_bids = 0, n_asks = 0;
         bool need_snapshot = false;
 
-        // HOT PATH FIX: Minimize mutex scope to only map lookup
-        hft::HftOrderBook* book_ptr;
-        {
+        // HOT PATH: O(1) book access via instrument_id - NO LOCK, NO HASH
+        hft::HftOrderBook* book_ptr = nullptr;
+        if (entry) [[likely]] {
+            book_ptr = state_.get_book_fast(entry->instrument_id);
+        }
+        if (!book_ptr) [[unlikely]] {
+            // Fallback to cold path (backward compat for unknown symbols)
             std::lock_guard<std::mutex> lock(state_.books_mtx);
             book_ptr = &state_.get_or_create_book(sym);
         }
@@ -576,8 +616,7 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
                         auto qty_elem = (*it).value_unsafe();
                         double px = sj_get_double(px_elem);
                         double qty = sj_get_double(qty_elem);
-                        if (qty == 0.0) back.bids.erase(px);
-                        else back.bids[px] = qty;
+                        back.set_bid(px, qty);  // SoA: handles qty=0 as erase
                         n_bids++;
                     }
                 }
@@ -590,8 +629,7 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
                         auto qty_elem = (*it).value_unsafe();
                         double px = sj_get_double(px_elem);
                         double qty = sj_get_double(qty_elem);
-                        if (qty == 0.0) back.asks.erase(px);
-                        else back.asks[px] = qty;
+                        back.set_ask(px, qty);  // SoA: handles qty=0 as erase
                         n_asks++;
                     }
                 }
@@ -600,13 +638,13 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
 
                 // Read updated book for quote emission
                 const auto& updated = book.front();
-                if (state_.cb_quote && updated.ready && !updated.bids.empty() && !updated.asks.empty()) {
+                if (state_.cb_quote && updated.ready && !updated.bids_empty() && !updated.asks_empty()) {
                     init_quote(quote, sym, entry);
-                    // Use flat_book accessors (bids are sorted ascending, best at rbegin)
-                    quote.bid = flat_book::best_bid_price(updated.bids);
-                    quote.bid_size = flat_book::best_bid_size(updated.bids);
-                    quote.ask = flat_book::best_ask_price(updated.asks);
-                    quote.ask_size = flat_book::best_ask_size(updated.asks);
+                    // SoA: use FullBook accessors directly
+                    quote.bid = updated.best_bid();
+                    quote.bid_size = updated.best_bid_size();
+                    quote.ask = updated.best_ask();
+                    quote.ask_size = updated.best_ask_size();
                     quote.ts_local = tsc_cycles();
                     emit_quote = true;
                 }
@@ -705,7 +743,7 @@ void BinanceAdapter::on_disconnect() {
         ws_api_->disconnect();
         log_event("binance", "ws_api_stats", "sent=%llu fallback=%llu",
                   (unsigned long long)ws_orders_sent_.load(),
-                  (unsigned long long)state_.ws_orders_fallback.load());
+                  (unsigned long long)state_.conn_stats.ws_orders_fallback.load());
         ws_api_.reset();
     }
 

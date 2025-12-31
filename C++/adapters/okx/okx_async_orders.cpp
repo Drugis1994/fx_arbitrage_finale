@@ -2,7 +2,8 @@
 // Split from okx_adapter.cpp for modularity
 
 #include "okx_adapter.h"
-#include "lock_free_pool.h"
+#include "utilities/lock_free_pool.h"
+#include "config/params.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 
@@ -37,7 +38,7 @@ async_order_t* OkxAdapter::place_market_async_impl(const char* symbol, const cha
         return nullptr;
     }
 
-    if (feed_stale(5000)) {
+    if (feed_stale(params::venues::okx::STALE_TIMEOUT_MS)) {
         emit_error("async order rejected: stale feed");
         return nullptr;
     }

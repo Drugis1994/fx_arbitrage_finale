@@ -8,7 +8,7 @@
  */
 
 #include "binance_ws_input.h"
-#include "fast_parser.h"
+#include "parsing/fast_parser.h"
 #include "utils/logger.h"
 #include "venue/venue_symbol_normalizer.h"
 
@@ -200,8 +200,9 @@ std::string BinanceWsInput::build_subscribe_payload(
         }
     }
 
-    // Batch into chunks (Binance allows 200+, using 50 conservatively)
-    const size_t BATCH_SIZE = 50;
+    // Batch into chunks (Binance allows 200+ per message)
+    // Larger batch = fewer messages = faster subscription setup
+    const size_t BATCH_SIZE = 150;
     std::string result;
     int msg_id = 1;
 
@@ -250,10 +251,11 @@ void BinanceWsInput::handle_message(std::string_view msg) {
     last_activity_ns_.store(mono_ns_fast(), std::memory_order_relaxed);
     msg_count_.fetch_add(1, std::memory_order_relaxed);
 
-    // Parse with simdjson
+    // Parse with simdjson (zero-allocation via thread-local buffer)
     auto& parser = fast_json::get_parser();
-    padded_string padded(msg.data(), msg.size());
-    auto doc_result = parser.iterate(padded);
+    auto& ws_buf = fast_json::get_ws_buffer();
+    const char* buf = ws_buf.prepare(msg);
+    auto doc_result = parser.iterate(buf, msg.size(), msg.size() + SIMDJSON_PADDING);
     if (doc_result.error()) [[unlikely]] return;
     auto doc = std::move(doc_result).value_unsafe();
 
@@ -279,8 +281,8 @@ void BinanceWsInput::handle_message(std::string_view msg) {
     bool is_book_ticker = (msg.size() > 5 && msg[2] == 'u' && msg[3] == '"');
 
     if (is_book_ticker && cb_quote_) [[likely]] {
-        // Re-parse for bookTicker
-        doc_result = parser.iterate(padded);
+        // Re-parse for bookTicker (reuse same buffer)
+        doc_result = parser.iterate(buf, msg.size(), msg.size() + SIMDJSON_PADDING);
         if (doc_result.error()) [[unlikely]] return;
         doc = std::move(doc_result).value_unsafe();
         auto obj_result = doc.get_object();
@@ -329,7 +331,7 @@ void BinanceWsInput::parse_book_ticker(ondemand::object& obj) {
         quote.indices_valid = entry->resolved;
     } else [[unlikely]] {
         fast_parse::copy_to_buffer(sym_sv, quote.symbol, sizeof(quote.symbol));
-        std::string canon = sym_from_venue(std::string(sym_sv), VENUE_BINANCE);
+        std::string canon = sym_from_venue(sym_sv, VENUE_BINANCE);
         fast_parse::copy_to_buffer(canon, quote.canonical, sizeof(quote.canonical));
         quote.indices_valid = 0;
     }
@@ -365,7 +367,7 @@ void BinanceWsInput::parse_agg_trade(ondemand::object& obj) {
         std::memcpy(trade.canonical, entry->canonical, entry->canonical_len + 1);
     } else [[unlikely]] {
         fast_parse::copy_to_buffer(sym_sv, trade.symbol, sizeof(trade.symbol));
-        std::string canon = sym_from_venue(std::string(sym_sv), VENUE_BINANCE);
+        std::string canon = sym_from_venue(sym_sv, VENUE_BINANCE);
         fast_parse::copy_to_buffer(canon, trade.canonical, sizeof(trade.canonical));
     }
 
@@ -406,7 +408,7 @@ void BinanceWsInput::parse_depth_update(ondemand::object& obj) {
         std::memcpy(depth.canonical, entry->canonical, entry->canonical_len + 1);
     } else [[unlikely]] {
         fast_parse::copy_to_buffer(sym_sv, depth.symbol, sizeof(depth.symbol));
-        std::string canon = sym_from_venue(std::string(sym_sv), VENUE_BINANCE);
+        std::string canon = sym_from_venue(sym_sv, VENUE_BINANCE);
         fast_parse::copy_to_buffer(canon, depth.canonical, sizeof(depth.canonical));
     }
 

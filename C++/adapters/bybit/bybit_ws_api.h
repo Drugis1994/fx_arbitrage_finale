@@ -28,6 +28,7 @@
 #include <condition_variable>
 #include <unordered_map>
 #include <memory>
+#include "config/params.h"
 #include <thread>
 #include <vector>
 #include <boost/asio/io_context.hpp>
@@ -149,7 +150,7 @@ private:
     mutable std::mutex meta_mtx_;
 
     // Timeout configuration
-    uint64_t request_timeout_ms_{5000};
+    uint64_t request_timeout_ms_{params::timing::ORDER_TIMEOUT_NS / params::timing::NS_PER_MS};
 
     // Background timeout sweeper
     std::thread sweeper_thread_;
@@ -159,5 +160,5 @@ private:
 
     // Keep-alive timer
     std::unique_ptr<boost::asio::steady_timer> keepalive_timer_;
-    static constexpr int KEEPALIVE_INTERVAL_SEC = 300;  // 5 min (ByBit disconnects at 10 min)
+    static constexpr int KEEPALIVE_INTERVAL_SEC = params::venues::bybit::WS_KEEPALIVE_SEC;
 };

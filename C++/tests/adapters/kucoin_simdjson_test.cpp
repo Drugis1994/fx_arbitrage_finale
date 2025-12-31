@@ -1,7 +1,7 @@
 // kucoin_simdjson_test.cpp - Test simdjson parsing for KuCoin adapter
 // Refactored to use common test harness (~150 lines, down from 383)
 
-#include "common/simdjson_test_harness.h"
+#include "simdjson_test_harness.h"
 #include <cstring>
 
 using namespace simdjson;

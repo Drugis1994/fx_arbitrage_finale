@@ -50,15 +50,18 @@ typedef enum async_order_status_t {
 } async_order_status_t;
 
 // Async order handle - tracks pending order state
-typedef struct async_order_t {
+// alignas(64): Prevents false sharing when multiple threads poll status
+typedef struct alignas(64) async_order_t {
+    // Hot fields (polled frequently) - kept in first cache line
+    std::atomic<int> status;        // async_order_status_t (atomic for cross-thread visibility)
     uint64_t id;                    // Unique order ID for tracking
     int venue_id;                   // Which venue this order is on
-    std::atomic<int> status;        // async_order_status_t (atomic for cross-thread visibility)
-    venue_fill_t fill;              // Fill details (valid when status > 0)
     uint64_t submit_time_ns;        // When order was submitted (for RTT calc)
     uint64_t complete_time_ns;      // When response received
     const char* error_msg;          // Error message (static string, valid when status < 0)
     void* user_data;                // User-provided context
+    // Cold field - fill data accessed only after completion
+    venue_fill_t fill;              // Fill details (valid when status > 0)
 } async_order_t;
 
 #ifdef __cplusplus
@@ -239,6 +242,12 @@ struct venue_stream_t {
                               venue_depth_level_t *bids, size_t *n_bids,
                               venue_depth_level_t *asks, size_t *n_asks,
                               size_t max_levels);
+
+    // === T3 FAST PATH: Pre-computed Flat Orderbook Access ===
+    // Returns adapter's CommonState for O(1) pre-computed FlatOrderbook access.
+    // Cast to adapter::CommonState* in C++ to use get_flat_book_fast().
+    // Returns NULL if not supported.
+    void* (*get_adapter_state)(venue_stream_t *self);
 
     // === Cleanup ===
     void (*destroy)(venue_stream_t *self);

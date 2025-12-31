@@ -2,10 +2,10 @@
 // Split from kraken_adapter.cpp for modularity
 
 #include "kraken_adapter.h"
-#include "http_client.h"
-#include "fast_format.h"
-#include "json_helpers.h"
-#include "http_helpers.h"
+#include "http/http_client.h"
+#include "parsing/fast_format.h"
+#include "parsing/json_helpers.h"
+#include "http/http_helpers.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 #include "registry/symbol_limits_registry.h"

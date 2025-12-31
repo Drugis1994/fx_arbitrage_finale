@@ -48,8 +48,8 @@ int main() {
 
     printf("Results: %zu\n", n);
     for (size_t i = 0; i < n; i++) {
-        printf("  [%zu] edge=%.2f bps, executable=%d, final_base=%.2f\n",
-               i, out[i].edge * 10000.0, out[i].executable, out[i].final_base);
+        printf("  [%zu] edge=%.2f bps, executable=%d\n",
+               i, out[i].edge * 10000.0, result_executable(&out[i]));
     }
 
     // Get engine stats

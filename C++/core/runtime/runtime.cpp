@@ -57,9 +57,11 @@ runtime_ctx *runtime_create(const char **instruments, int n_instruments, const c
             ctx->currency_index_map[ctx->ccys[i]] = i;
     }
 
-    // Build O(1) index lookup table
+    // Build O(1) index lookup table (64-byte aligned for cache efficiency)
     size_t idx_cells = (size_t)ctx->n_ccy * (size_t)ctx->n_ccy;
-    ctx->pair_by_indices = (int *)malloc(idx_cells * sizeof(int));
+    size_t idx_size = idx_cells * sizeof(int);
+    size_t idx_aligned = (idx_size + 63) & ~size_t(63);
+    ctx->pair_by_indices = (int *)std::aligned_alloc(64, idx_aligned);
     if (ctx->pair_by_indices) {
         for (size_t k = 0; k < idx_cells; ++k) ctx->pair_by_indices[k] = -1;
         for (int i = 0; i < ctx->n_pairs; ++i) {
@@ -118,7 +120,9 @@ runtime_ctx *runtime_create(const char **instruments, int n_instruments, const c
     }
 
     ctx->n_routes = n_routes;
-    ctx->routes_mid_end = (int *)malloc((size_t)n_routes * 2 * sizeof(int));
+    size_t routes_size = (size_t)n_routes * 2 * sizeof(int);
+    size_t routes_aligned = (routes_size + 63) & ~size_t(63);
+    ctx->routes_mid_end = (int *)std::aligned_alloc(64, routes_aligned);
     if (!ctx->routes_mid_end) {
         free(mid_end);
         runtime_destroy(ctx);
@@ -279,7 +283,7 @@ int runtime_poll(runtime_ctx *ctx, result_t *out, size_t cap, size_t *out_n) {
             continue;
 
         while (n < cap && engine_pop_result(eng, &r)) {
-            if (r.executable) {
+            if (result_executable(&r)) {
                 if (r.leg1_venue_id != r.leg2_venue_id || r.leg2_venue_id != r.leg3_venue_id) {
                     continue;
                 }

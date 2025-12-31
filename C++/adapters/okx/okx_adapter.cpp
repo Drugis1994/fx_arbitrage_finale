@@ -3,15 +3,15 @@
 
 #include "okx_adapter.h"
 #include "base_adapter_impl.h"
-#include "http_client.h"
-#include "fast_parser.h"
-#include "fast_format.h"
+#include "http/http_client.h"
+#include "parsing/fast_parser.h"
+#include "parsing/fast_format.h"
 #include "auth/hmac_sha256.h"
-#include "http_helpers.h"
-#include "simdjson_helpers.h"
-#include "ws_constants.h"
+#include "http/http_helpers.h"
+#include "parsing/simdjson_helpers.h"
+#include "websocket/ws_constants.h"
 #include "fee_loader.h"
-#include "time_sync.h"
+#include "utilities/time_sync.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 #include "./okx_in_ws.h"
@@ -139,8 +139,21 @@ void OkxAdapter::load_exchange_info(const std::vector<std::string>& symbols) {
         m.lot_step = fast_json::dom_get_double_str(item, "lotSz");
         m.price_tick = fast_json::dom_get_double_str(item, "tickSz");
         state_.meta[sym] = m;
+
+        // Initialize prebuilt orders for this symbol (both buy and sell)
+        int qty_prec = 0;
+        if (m.lot_step > 0.0) {
+            double step = m.lot_step;
+            while (step < 1.0 && qty_prec < 8) {
+                step *= 10.0;
+                qty_prec++;
+            }
+        }
+        symbol_prebuilts_.init_symbol(sym.c_str(), "buy", qty_prec, m.lot_step, 0.0);
+        symbol_prebuilts_.init_symbol(sym.c_str(), "sell", qty_prec, m.lot_step, 0.0);
     }
-    log_event("okx", "metadata_loaded", "n=%zu", state_.meta.size());
+    log_event("okx", "metadata_loaded", "n=%zu prebuilts=%zu",
+              state_.meta.size(), symbol_prebuilts_.size());
 }
 
 void OkxAdapter::load_trading_fees() {

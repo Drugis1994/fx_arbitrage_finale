@@ -2,11 +2,11 @@
 // Split from kraken_adapter.cpp for modularity
 
 #include "kraken_adapter.h"
-#include "http_client.h"
-#include "fast_format.h"
-#include "json_helpers.h"
-#include "http_helpers.h"
-#include "rest_helpers.h"
+#include "http/http_client.h"
+#include "parsing/fast_format.h"
+#include "parsing/json_helpers.h"
+#include "http/http_helpers.h"
+#include "http/rest_helpers.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 
@@ -397,12 +397,107 @@ int KrakenAdapter::cancel_order_impl(const char* order_id) {
 }
 
 // =============================================================================
-// Open Orders (not implemented)
+// Open Orders
 // =============================================================================
 
-int KrakenAdapter::get_open_orders_impl(venue_order_t* /*out*/, size_t /*max*/, size_t* n) {
+int KrakenAdapter::get_open_orders_impl(venue_order_t* out, size_t max, size_t* n) {
     std::lock_guard<std::mutex> rest_lock(rest_mutex_);  // REST Safety Contract
-    return rest_helpers::clear_count_and_fail(n);
+    if (!out || !n || state_.api_key.empty() || state_.api_secret.empty())
+        return rest_helpers::clear_count_and_fail(n);
+    if (!rest_allow())
+        return rest_helpers::clear_count_and_fail(n);
+
+    uint64_t nonce = timer::wall_ms() * 1000;
+    auto nonce_sv = fast_fmt::u64(nonce);
+    std::string nonce_str(nonce_sv);
+
+    char postdata[64];
+    snprintf(postdata, sizeof(postdata), "nonce=%s", nonce_str.c_str());
+
+    std::string uri = "/0/private/OpenOrders";
+    std::string sig = sign_request(uri, nonce_str, postdata);
+    if (sig.empty())
+        return rest_helpers::clear_count_and_fail(n);
+
+    std::string url = state_.rest_url + uri;
+    auto& hb = fast_fmt::get_header_builder();
+    hb.reset();
+    hb.add("API-Key", state_.api_key.c_str());
+    hb.add("API-Sign", sig.c_str());
+    hb.add_literal("Content-Type: application/x-www-form-urlencoded");
+    auto headers = hb.to_vector();
+
+    HttpResponse resp;
+    if (!http_helpers::check_http_result(http_post(url.c_str(), headers, postdata, resp), resp, 200)) {
+        log_event("kraken", "open_orders_failed", "status=%ld", resp.status);
+        return rest_helpers::clear_count_and_fail(n);
+    }
+
+    auto j = json_helpers::try_parse_logged(resp.body, "kraken", "open_orders");
+    if (!j)
+        return rest_helpers::clear_count_and_fail(n);
+
+    if (j->contains("error") && !(*j)["error"].empty()) {
+        log_event("kraken", "open_orders_error", "%s", (*j)["error"][0].get<std::string>().c_str());
+        return rest_helpers::clear_count_and_fail(n);
+    }
+    if (!j->contains("result") || !(*j)["result"].contains("open")) {
+        // No open orders is a valid response
+        *n = 0;
+        return 0;
+    }
+
+    // Parse open orders: result.open is object keyed by txid
+    size_t count = 0;
+    auto& open_orders = (*j)["result"]["open"];
+    for (auto& [txid, order] : open_orders.items()) {
+        if (count >= max) break;
+
+        out[count].venue_id = state_.venue_id;
+        rest_helpers::safe_strcpy(out[count].order_id, txid);
+
+        // Parse order details
+        if (order.contains("descr")) {
+            auto& descr = order["descr"];
+            if (descr.contains("pair")) {
+                rest_helpers::safe_strcpy(out[count].symbol, descr["pair"].get<std::string>());
+            }
+            if (descr.contains("type")) {
+                rest_helpers::safe_strcpy(out[count].side, descr["type"].get<std::string>());
+            }
+            if (descr.contains("ordertype")) {
+                rest_helpers::safe_strcpy(out[count].type, descr["ordertype"].get<std::string>());
+            }
+            if (descr.contains("price")) {
+                std::string price_str = descr["price"].get<std::string>();
+                out[count].price = price_str.empty() ? 0.0 : std::stod(price_str);
+            }
+        }
+
+        // Volume and fill info
+        if (order.contains("vol")) {
+            std::string vol_str = order["vol"].get<std::string>();
+            out[count].size = vol_str.empty() ? 0.0 : std::stod(vol_str);
+        }
+        if (order.contains("vol_exec")) {
+            std::string exec_str = order["vol_exec"].get<std::string>();
+            out[count].filled = exec_str.empty() ? 0.0 : std::stod(exec_str);
+        }
+
+        // Status
+        if (order.contains("status")) {
+            rest_helpers::safe_strcpy(out[count].status, order["status"].get<std::string>());
+        } else {
+            rest_helpers::safe_strcpy(out[count].status, "open");
+        }
+
+        out[count].ts_local = tsc_cycles();
+        count++;
+    }
+
+    *n = count;
+    log_event("kraken", "open_orders", "count=%zu", count);
+    return 0;
 }
 
 } // namespace adapter

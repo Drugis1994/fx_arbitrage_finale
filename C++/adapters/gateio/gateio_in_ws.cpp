@@ -1,6 +1,6 @@
 #include "gateio_in_ws.h"
 #include "gateio_adapter.h"
-#include "fast_parser.h"
+#include "parsing/fast_parser.h"
 #include "utils/timer.h"
 
 #include <simdjson.h>
@@ -18,9 +18,10 @@ void GateioWsIn::handle_message(GateioAdapter& adapter, std::string_view msg) {
     }
 
     auto& parser = fast_json::get_dom_parser();
-    padded_string padded(msg.data(), msg.size());
+    auto& ws_buf = fast_json::get_ws_buffer();
+    const char* buf = ws_buf.prepare(msg);
     dom::element doc;
-    if (parser.parse(padded).get(doc)) [[unlikely]] return;
+    if (parser.parse(buf, msg.size()).get(doc)) [[unlikely]] return;
 
     std::string_view channel, event;
     if (doc["channel"].get_string().get(channel)) [[unlikely]] return;
@@ -92,8 +93,7 @@ void GateioWsIn::handle_message(GateioAdapter& adapter, std::string_view msg) {
                 book.clear();
             } else {
                 auto& back = book.begin_write();
-                back.bids.clear();
-                back.asks.clear();
+                back.clear();
 
                 // Parse bids array: [["price", "amount"], ...]
                 auto bids_result = result["bids"];
@@ -108,7 +108,7 @@ void GateioWsIn::handle_message(GateioAdapter& adapter, std::string_view msg) {
                         if (!(*it).get_string().get(px_sv)) fast_parse::parse_double(px_sv, px);
                         ++it;
                         if (!(*it).get_string().get(qty_sv)) fast_parse::parse_double(qty_sv, qty);
-                        if (qty > 0.0) back.bids[px] = qty;
+                        if (qty > 0.0) back.set_bid(px, qty);
                     }
                 }
 
@@ -125,7 +125,7 @@ void GateioWsIn::handle_message(GateioAdapter& adapter, std::string_view msg) {
                         if (!(*it).get_string().get(px_sv)) fast_parse::parse_double(px_sv, px);
                         ++it;
                         if (!(*it).get_string().get(qty_sv)) fast_parse::parse_double(qty_sv, qty);
-                        if (qty > 0.0) back.asks[px] = qty;
+                        if (qty > 0.0) back.set_ask(px, qty);
                     }
                 }
 
@@ -135,12 +135,12 @@ void GateioWsIn::handle_message(GateioAdapter& adapter, std::string_view msg) {
 
                 const auto& updated = book.front();
                 if (adapter.state_.cb_quote &&
-                    !updated.bids.empty() && !updated.asks.empty()) [[likely]] {
+                    !updated.bids_empty() && !updated.asks_empty()) [[likely]] {
                     adapter.init_quote(quote, sym_sv, entry);
-                    quote.bid = updated.bids.begin()->first;
-                    quote.bid_size = updated.bids.begin()->second;
-                    quote.ask = updated.asks.begin()->first;
-                    quote.ask_size = updated.asks.begin()->second;
+                    quote.bid = updated.best_bid();
+                    quote.bid_size = updated.best_bid_size();
+                    quote.ask = updated.best_ask();
+                    quote.ask_size = updated.best_ask_size();
                     quote.ts_local = tsc_cycles();
                     emit_quote = true;
                 }

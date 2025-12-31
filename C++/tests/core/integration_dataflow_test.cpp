@@ -108,7 +108,7 @@ static void print_comparison(const char* label, const ExpectedResult& exp, const
     if (actual) {
         printf("    Actual:   edge=%.4f%% (%.2f bps) pnl=%.6f executable=%d\n",
                actual->edge * 100.0, actual->edge * 10000.0, actual->pnl,
-               actual->executable);
+               result_executable(actual));
     } else {
         printf("    Actual:   (no result returned)\n");
     }
@@ -239,7 +239,7 @@ static int test_scenario_1_profitable_triangle() {
         // The engine uses slightly different calculation, check it's in the ballpark
         // Engine edge should be positive and roughly match our calculation
         ASSERT_TRUE(results[0].edge > 0, "edge should be positive");
-        ASSERT_TRUE(results[0].executable == 1, "should be executable");
+        ASSERT_TRUE(result_executable(&results[0]) == 1, "should be executable");
 
         // Engine applies fees in detection
         double engine_edge_bps = results[0].edge * 10000.0;

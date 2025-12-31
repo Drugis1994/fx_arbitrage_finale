@@ -35,13 +35,16 @@ static constexpr double BPS_SCALE = 10000.0;
 
 #include <math.h>
 
+// Use negative sentinel instead of NAN for -ffast-math compatibility
+// NAN is broken with -ffast-math (isnan() always returns false)
 #ifdef __cplusplus
-static constexpr double INVALID_COST = NAN;
+static constexpr double INVALID_COST = -1e308;  // Large negative = always invalid for costs
 #else
-#define INVALID_COST NAN
+#define INVALID_COST (-1e308)
 #endif
 
-// Check if cost is invalid: isnan(cost)
+// Check if cost is valid: cost >= 0.0 (negative = invalid, including INVALID_COST)
+#define IS_VALID_COST(x) ((x) >= 0.0)
 
 // -----------------------------------------------------------------------------
 // BUFFER SIZES

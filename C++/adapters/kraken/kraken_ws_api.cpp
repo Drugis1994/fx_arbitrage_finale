@@ -1,8 +1,10 @@
 #include "kraken_ws_api.h"
-#include "../adapters/common/ws_client_async.h"
-#include "../adapters/common/http_client.h"
+#include "../adapters/common/websocket/ws_client_async.h"
+#include "../adapters/common/http/http_client.h"
 #include "../adapters/common/auth/hmac_sha512.h"
+#include "../adapters/common/parsing/fast_parser.h"
 #include "utils/logger.h"
+#include "config/params.h"
 #include <nlohmann/json.hpp>
 #include <simdjson.h>
 #include <chrono>
@@ -164,7 +166,7 @@ void KrakenWsApi::connect() {
         [this](std::string_view err) { on_error(err); }
     );
 
-    ws_client_->set_ping_interval(30);
+    ws_client_->set_ping_interval(params::venues::kraken::WS_PING_SEC);
     ws_client_->set_max_retries(0);  // Infinite retries
     ws_client_->start();
     connected_.store(true, std::memory_order_relaxed);
@@ -308,12 +310,13 @@ void KrakenWsApi::place_market_order(const std::string& symbol,
 }
 
 void KrakenWsApi::on_message(std::string_view msg) {
-    // Parse response with simdjson
+    // Parse response with simdjson (zero-allocation via thread-local buffer)
     auto& parser = get_simdjson_parser();
-    padded_string padded(msg.data(), msg.size());
+    auto& ws_buf = fast_json::get_ws_buffer();
+    const char* buf = ws_buf.prepare(msg);
 
     ondemand::document doc;
-    if (parser.iterate(padded).get(doc) != SUCCESS) {
+    if (parser.iterate(buf, msg.size(), msg.size() + SIMDJSON_PADDING).get(doc) != SUCCESS) {
         fprintf(stderr, "KrakenWsApi: simdjson parse error\n");
         return;
     }

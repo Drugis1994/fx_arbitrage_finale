@@ -44,6 +44,7 @@ typedef struct {
     int core_id;              // Physical core ID
     int package_id;           // CPU package/socket ID
     int is_hyperthread;       // 1 if this is a hyperthread, 0 if physical core
+    int is_performance_core;  // 1 if P-core (Apple Silicon), 0 if E-core, -1 if unknown
 } cpu_info_t;
 
 /**
@@ -53,6 +54,8 @@ typedef struct {
     int num_cpus;             // Total logical CPUs (includes hyperthreads)
     int num_physical_cores;   // Physical cores only
     int num_packages;         // Number of CPU sockets
+    int num_performance_cores; // P-cores (Apple Silicon), 0 if not detected
+    int num_efficiency_cores;  // E-cores (Apple Silicon), 0 if not detected
     cpu_info_t *cpus;         // Array of CPU info (size = num_cpus)
 } cpu_topology_t;
 

@@ -2,9 +2,9 @@
 // Split from coinbase_adapter.cpp for modularity
 
 #include "coinbase_adapter.h"
-#include "http_client.h"
-#include "json_helpers.h"
-#include "http_helpers.h"
+#include "http/http_client.h"
+#include "parsing/json_helpers.h"
+#include "http/http_helpers.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 #include "utils/units.h"

@@ -2,10 +2,10 @@
 // Split from binance_adapter.cpp for modularity
 
 #include "binance_adapter.h"
-#include "http_client.h"
-#include "fast_parser.h"
-#include "http_helpers.h"
-#include "simdjson_helpers.h"
+#include "http/http_client.h"
+#include "parsing/fast_parser.h"
+#include "http/http_helpers.h"
+#include "parsing/simdjson_helpers.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 
@@ -70,8 +70,7 @@ void BinanceAdapter::fetch_book_snapshot(const std::string& bn_sym) {
         std::lock_guard<std::mutex> lock(state_.books_mtx);
         auto& book = state_.get_or_create_book(bn_sym);
         auto& back = book.begin_write();
-        back.bids.clear();
-        back.asks.clear();
+        back.clear();
 
 #if USE_SLOT_ORDERBOOK
         // Slot-based: get tick info and convert prices to ticks
@@ -125,7 +124,7 @@ void BinanceAdapter::fetch_book_snapshot(const std::string& bn_sym) {
             if (!lvl_arr.at(0).get_string().get(px_sv)) fast_parse::parse_double(px_sv, px);
             if (!lvl_arr.at(1).get_string().get(qty_sv)) fast_parse::parse_double(qty_sv, qty);
             if (qty > 0.0) {
-                back.bids[px] = qty;
+                back.set_bid(px, qty);
                 n_bids++;
             }
         }
@@ -138,7 +137,7 @@ void BinanceAdapter::fetch_book_snapshot(const std::string& bn_sym) {
             if (!lvl_arr.at(0).get_string().get(px_sv)) fast_parse::parse_double(px_sv, px);
             if (!lvl_arr.at(1).get_string().get(qty_sv)) fast_parse::parse_double(qty_sv, qty);
             if (qty > 0.0) {
-                back.asks[px] = qty;
+                back.set_ask(px, qty);
                 n_asks++;
             }
         }

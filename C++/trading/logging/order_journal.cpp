@@ -6,21 +6,22 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <mutex>
 #include <thread>
 
 #include "execution/order_executor.h"
-#include "utils/ringbuffer.h"
+#include "utils/mpsc_ring.h"  // Lock-free MPSC queue (replaces mutex-protected SPSC)
 #include "utils/ticks.h"
+#include "infra/tsc_timer.h"
 #include "../adapters/order_event_bus/order_event_types.h"
 
 namespace {
 constexpr size_t ORDER_JOURNAL_RING_CAP = 4096;
 
-using order_ring_t = spsc_ring<order_journal_event_t, ORDER_JOURNAL_RING_CAP>;
+// MPSC queue: multiple executor threads can push concurrently without mutex
+using order_ring_t = mpsc_ring<order_journal_event_t, ORDER_JOURNAL_RING_CAP>;
 
 order_ring_t g_order_ring;
-std::mutex g_order_ring_mtx;
+// REMOVED: std::mutex g_order_ring_mtx (now using lock-free MPSC)
 std::atomic<bool> g_order_journal_running{false};
 std::atomic<bool> g_order_journal_enabled{false};
 std::atomic<uint64_t> g_order_journal_dropped{0};
@@ -226,11 +227,9 @@ void order_journal_emit(const order_journal_event_t *ev)
         tmp.ts_epoch_ms = now_epoch_ms();
     sanitize_note(tmp.note, sizeof(tmp.note), tmp.note);
 
-    {
-        std::lock_guard<std::mutex> lock(g_order_ring_mtx);
-        if (!g_order_ring.push(tmp)) {
-            g_order_journal_dropped.fetch_add(1, std::memory_order_relaxed);
-        }
+    // Lock-free push: MPSC queue handles concurrent producers safely
+    if (!g_order_ring.push(tmp)) {
+        g_order_journal_dropped.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -311,7 +310,7 @@ void order_journal_log_bus_event(const order_bus::OrderEvent &ev)
     out.order_type = -1;
     out.venue_id = ev.venue_id;
     out.error_code = ev.error_code;
-    out.ts_ns = ev.ts_local > 0 ? static_cast<uint64_t>(ev.ts_local) : ticks_now_ns();
+    out.ts_ns = ev.ts_local > 0 ? tsc_to_ns_fast(static_cast<uint64_t>(ev.ts_local)) : ticks_now_ns();
     out.ts_exchange_ns = ev.ts_exchange;
     copy_str(out.venue, sizeof(out.venue), order_bus::str::venue(ev.venue_id));
     copy_str(out.symbol, sizeof(out.symbol), ev.symbol);

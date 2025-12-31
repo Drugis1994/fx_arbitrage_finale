@@ -1,5 +1,5 @@
 #include "http_pool.h"
-#include "../adapters/common/http_client.h"
+#include "../adapters/common/http/http_client.h"
 #include <chrono>
 #include <cstring>
 
@@ -33,8 +33,8 @@ void HttpPool::add_host(const std::string& base_url, int num_connections) {
 
     auto pool = std::make_unique<HostPool>();
     pool->base_url = base_url;
-    pool->handles.resize(num_connections, nullptr);
-    pool->in_use.resize(num_connections, false);
+    pool->num_handles = std::min(num_connections, MAX_HANDLES_PER_HOST);
+    // handles array already zero-initialized
 
     pools_[host] = std::move(pool);
 }
@@ -44,8 +44,12 @@ int HttpPool::warmup() {
 
     std::lock_guard<std::mutex> lock(pools_mtx_);
     for (auto& [host, pool] : pools_) {
-        for (size_t i = 0; i < pool->handles.size(); i++) {
-            if (pool->handles[i]) continue;  // Already initialized
+        uint16_t available_mask = 0;
+        for (int i = 0; i < pool->num_handles; i++) {
+            if (pool->handles[i]) {
+                available_mask |= (1u << i);  // Already initialized
+                continue;
+            }
 
             CURL* h = curl_easy_init();
             if (!h) continue;
@@ -86,36 +90,58 @@ int HttpPool::warmup() {
             CURLcode res = curl_easy_perform(h);
             if (res == CURLE_OK) {
                 pool->handles[i] = h;
+                available_mask |= (1u << i);  // Mark as available
                 success++;
-                fprintf(stderr, "🔌 Warmed connection %zu to %s\n", i, host.c_str());
+                fprintf(stderr, "🔌 Warmed connection %d to %s\n", i, host.c_str());
             } else {
                 fprintf(stderr, "⚠️  Failed to warm connection to %s: %s\n",
                         host.c_str(), curl_easy_strerror(res));
                 curl_easy_cleanup(h);
             }
         }
+        // Set initial availability bitmap (all warmed handles available)
+        pool->available.store(available_mask, std::memory_order_release);
     }
+
+    // === Seal the host cache for lock-free lookup ===
+    // After this point, pools_ is immutable - safe to cache raw pointers
+    size_t cache_idx = 0;
+    for (auto& [host, pool] : pools_) {
+        if (cache_idx >= HOST_CACHE_SIZE) break;
+        host_cache_[cache_idx].host_ptr = host.c_str();  // Stable: map keys don't move
+        host_cache_[cache_idx].host_len = host.size();
+        host_cache_[cache_idx].pool = pool.get();
+        cache_idx++;
+    }
+    host_cache_count_.store(cache_idx, std::memory_order_relaxed);
+    cache_sealed_.store(true, std::memory_order_release);  // Publish cache
 
     return success;
 }
 
-CURL* HttpPool::acquire(const std::string& host) {
-    std::lock_guard<std::mutex> lock(pools_mtx_);
-    auto it = pools_.find(host);
-    if (it == pools_.end()) return nullptr;
+HttpPool::AcquireResult HttpPool::acquire(const std::string& host) {
+    // HOT PATH: Lock-free lookup via cached pointers (after warmup)
+    HostPool* pool = find_cached_pool(host);
 
-    HostPool* pool = it->second.get();
-    std::lock_guard<std::mutex> pool_lock(pool->mtx);
-
-    for (size_t i = 0; i < pool->handles.size(); i++) {
-        if (pool->handles[i] && !pool->in_use[i]) {
-            pool->in_use[i] = true;
-            requests_reused_.fetch_add(1, std::memory_order_relaxed);
-            return pool->handles[i];
+    // COLD PATH: Mutex fallback (only before warmup or cache miss)
+    if (!pool) {
+        std::lock_guard<std::mutex> lock(pools_mtx_);
+        auto it = pools_.find(host);
+        if (it != pools_.end()) {
+            pool = it->second.get();
         }
     }
 
-    // No available handle, create temporary one
+    if (pool) {
+        // Lock-free acquire from pool
+        int slot = pool->acquire_slot();
+        if (slot >= 0) {
+            requests_reused_.fetch_add(1, std::memory_order_relaxed);
+            return {pool->handles[slot], slot};
+        }
+    }
+
+    // Pool exhausted or not found: create temporary handle
     CURL* h = curl_easy_init();
     if (h) {
         curl_easy_setopt(h, CURLOPT_TCP_KEEPALIVE, 1L);
@@ -123,29 +149,30 @@ CURL* HttpPool::acquire(const std::string& host) {
         curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, options_.verify_tls ? 1L : 0L);
         curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, options_.verify_tls ? 2L : 0L);
     }
-    return h;
+    return {h, -1};  // slot = -1 indicates temporary handle
 }
 
-void HttpPool::release(const std::string& host, CURL* handle) {
-    std::lock_guard<std::mutex> lock(pools_mtx_);
-    auto it = pools_.find(host);
-    if (it == pools_.end()) {
-        // Not a pooled handle, clean it up
-        curl_easy_cleanup(handle);
-        return;
-    }
+void HttpPool::release(const std::string& host, CURL* handle, int slot) {
+    if (slot >= 0) {
+        // HOT PATH: Lock-free lookup + release
+        HostPool* pool = find_cached_pool(host);
 
-    HostPool* pool = it->second.get();
-    std::lock_guard<std::mutex> pool_lock(pool->mtx);
+        // COLD PATH: Mutex fallback (only before warmup or cache miss)
+        if (!pool) {
+            std::lock_guard<std::mutex> lock(pools_mtx_);
+            auto it = pools_.find(host);
+            if (it != pools_.end()) {
+                pool = it->second.get();
+            }
+        }
 
-    for (size_t i = 0; i < pool->handles.size(); i++) {
-        if (pool->handles[i] == handle) {
-            pool->in_use[i] = false;
+        if (pool) {
+            pool->release_slot(slot);
             return;
         }
     }
 
-    // Not a pooled handle
+    // Temporary handle: clean it up
     curl_easy_cleanup(handle);
 }
 
@@ -167,7 +194,7 @@ int HttpPool::get(const std::string& url, const std::vector<std::string>& header
     requests_total_.fetch_add(1, std::memory_order_relaxed);
 
     std::string host = extract_host(url);
-    CURL* h = acquire(host);
+    auto [h, slot] = acquire(host);
     if (!h) return -1;
 
     struct curl_slist* hdrs = nullptr;
@@ -188,7 +215,7 @@ int HttpPool::get(const std::string& url, const std::vector<std::string>& header
     }
 
     curl_slist_free_all(hdrs);
-    release(host, h);
+    release(host, h, slot);
 
     auto t1 = std::chrono::steady_clock::now();
     uint64_t lat_us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
@@ -203,7 +230,7 @@ int HttpPool::post(const std::string& url, const std::vector<std::string>& heade
     requests_total_.fetch_add(1, std::memory_order_relaxed);
 
     std::string host = extract_host(url);
-    CURL* h = acquire(host);
+    auto [h, slot] = acquire(host);
     if (!h) return -1;
 
     struct curl_slist* hdrs = nullptr;
@@ -226,7 +253,7 @@ int HttpPool::post(const std::string& url, const std::vector<std::string>& heade
     }
 
     curl_slist_free_all(hdrs);
-    release(host, h);
+    release(host, h, slot);
 
     auto t1 = std::chrono::steady_clock::now();
     uint64_t lat_us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();

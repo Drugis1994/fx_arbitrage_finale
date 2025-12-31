@@ -88,7 +88,7 @@ int runtime_push_tick_by_indices(runtime_ctx *ctx,
         return 0;
     }
 
-    if (!isfinite(bid) || !isfinite(ask)) [[unlikely]] {
+    if (!fast_isfinite(bid) || !fast_isfinite(ask)) [[unlikely]] {
         return 0;
     }
 
@@ -114,7 +114,7 @@ int runtime_push_full(runtime_ctx *ctx, const double *BID, const double *ASK) {
         for (int j = 0; j < n; ++j) {
             double b = BID[(size_t)i * (size_t)n + (size_t)j];
             double a = ASK[(size_t)i * (size_t)n + (size_t)j];
-            if (isfinite(b) && isfinite(a) && b > 0.0 && a > 0.0) {
+            if (fast_isfinite(b) && fast_isfinite(a) && b > 0.0 && a > 0.0) {
                 engine_push_tick(ctx->eng, i + 1, j + 1, /*venue_id=*/-1, b, a, now);
             }
         }
@@ -146,7 +146,7 @@ int runtime_push_tick_sync_by_indices(runtime_ctx *ctx,
     if (i0 == j0) [[unlikely]]
         return 0;
 
-    if (!(bid > 0.0) || !(ask > 0.0) || !isfinite(bid) || !isfinite(ask)) [[unlikely]]
+    if (!(bid > 0.0) || !(ask > 0.0) || !fast_isfinite(bid) || !fast_isfinite(ask)) [[unlikely]]
         return 0;
 
     if (bid > ask) [[unlikely]]

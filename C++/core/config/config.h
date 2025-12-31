@@ -108,6 +108,47 @@ struct HealthCheckConfig {
     size_t max_memory_bytes{0};                       // 0 = don't check
 };
 
+// Pair arb detection configuration (cross-venue 2-leg)
+struct PairArbDetectionConfig {
+    double min_spread_bps{5.0};           // Minimum net spread to trigger
+    double max_age_ms{100.0};             // Max quote age
+    double max_skew_ms{200.0};            // Max timestamp skew between venues
+    double min_fill_ratio{0.5};           // Minimum fill ratio after depth sim
+    bool check_balance{true};             // Check balance constraints
+    double balance_buffer{0.02};          // Balance safety buffer (2%)
+    bool use_expected_pnl{true};          // Use expected PnL for priority scoring
+};
+
+// Pair arb executor configuration (HFT 2-leg executor)
+struct PairArbExecutorConfig {
+    int sender_core{-1};                  // CPU core for sender thread (-1 = no pinning)
+    int reconciler_core{-1};              // CPU core for reconciler (-1 = no pinning)
+    uint64_t leg_timeout_ns{500000000ULL}; // 500ms per-leg timeout
+    uint64_t total_timeout_ns{2000000000ULL}; // 2s total order timeout
+    double max_imbalance_ratio{0.3};      // Max imbalance before unwind
+    bool use_market_exit{true};           // Use MARKET orders for exit/unwind
+    bool log_all_orders{false};           // Log every order (verbose)
+    int queue_size{64};                   // SPSC queue size
+    int max_active{16};                   // Max concurrent executions
+};
+
+// Triangle burst executor configuration (HFT 3-leg executor)
+struct BurstExecutorConfig {
+    int sender_core{-1};                  // CPU core for sender thread
+    int reconciler_core{-1};              // CPU core for reconciler
+    uint64_t leg_timeout_ns{300000000ULL}; // 300ms per-leg timeout
+    uint64_t burst_timeout_ns{1000000000ULL}; // 1s total burst timeout
+    uint64_t unwind_timeout_ns{500000000ULL}; // 500ms unwind timeout
+    double min_fill_ratio{0.8};           // Minimum fill ratio to continue
+    double max_imbalance_ratio{0.2};      // Max imbalance before exit
+    double max_exit_slippage_bps{50.0};   // Max slippage on exit orders
+    bool use_market_exit{true};           // Use MARKET orders for exit
+    bool enable_partial_unwind{true};     // Enable partial position unwind
+    bool log_all_bursts{false};           // Log every burst (verbose)
+    int queue_size{64};                   // SPSC queue size
+    int max_active{8};                    // Max concurrent bursts
+};
+
 struct AppConfig
 {
     // Trading mode: READONLY (default, safe) or PRODUCTION (requires confirmation)
@@ -119,6 +160,11 @@ struct AppConfig
     MonitoringConfig monitoring;
     RecoveryConfig recovery;
     HealthCheckConfig health_check;
+
+    // HFT Executor configuration
+    PairArbDetectionConfig pair_arb_detection;
+    PairArbExecutorConfig pair_arb_executor;
+    BurstExecutorConfig burst_executor;
 
     std::vector<std::string> instruments; // union of per-venue lists (global instruments[] ignored)
     std::string start_ccy{"USD"};

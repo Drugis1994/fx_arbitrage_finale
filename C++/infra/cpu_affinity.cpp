@@ -93,6 +93,13 @@ cpu_topology_t *cpu_topology_discover(void) {
 
     topo->num_physical_cores = physical_cores;
     topo->num_packages = packages;
+    topo->num_performance_cores = physical_cores;  // Linux: all cores treated as performance
+    topo->num_efficiency_cores = 0;
+
+    // Mark all Linux cores as performance cores (unknown P/E architecture)
+    for (int cpu = 0; cpu < topo->num_cpus; cpu++) {
+        topo->cpus[cpu].is_performance_core = -1;  // Unknown - treat as performance
+    }
 
     return topo;
 }
@@ -117,6 +124,21 @@ cpu_topology_t *cpu_topology_discover(void) {
 
     topo->num_packages = 1;  // macOS doesn't expose this easily
 
+    // Detect P-cores and E-cores on Apple Silicon
+    // hw.perflevel0.logicalcpu = P-cores (performance)
+    // hw.perflevel1.logicalcpu = E-cores (efficiency)
+    topo->num_performance_cores = 0;
+    topo->num_efficiency_cores = 0;
+    len = sizeof(int);
+    if (sysctlbyname("hw.perflevel0.logicalcpu", &topo->num_performance_cores, &len, NULL, 0) != 0) {
+        // Not Apple Silicon or perflevel not available - assume all cores are performance
+        topo->num_performance_cores = topo->num_physical_cores;
+    }
+    len = sizeof(int);
+    if (sysctlbyname("hw.perflevel1.logicalcpu", &topo->num_efficiency_cores, &len, NULL, 0) != 0) {
+        topo->num_efficiency_cores = 0;
+    }
+
     // Allocate CPU info array
     topo->cpus = (cpu_info_t *)calloc(topo->num_cpus, sizeof(cpu_info_t));
     if (!topo->cpus) {
@@ -124,12 +146,24 @@ cpu_topology_t *cpu_topology_discover(void) {
         return NULL;
     }
 
-    // Simple heuristic: first N CPUs are physical, rest are hyperthreads
+    // Apple Silicon layout: P-cores first, then E-cores
+    // M1: CPUs 0-3 = P-cores, 4-7 = E-cores
+    // M1 Pro/Max: CPUs 0-7 = P-cores, 8-9 = E-cores (varies)
+    // M2: Similar pattern
     for (int cpu = 0; cpu < topo->num_cpus; cpu++) {
         topo->cpus[cpu].cpu_id = cpu;
-        topo->cpus[cpu].core_id = cpu % topo->num_physical_cores;
+        topo->cpus[cpu].core_id = cpu;  // 1:1 on Apple Silicon (no hyperthreading)
         topo->cpus[cpu].package_id = 0;
-        topo->cpus[cpu].is_hyperthread = (cpu >= topo->num_physical_cores) ? 1 : 0;
+        topo->cpus[cpu].is_hyperthread = 0;  // Apple Silicon has no hyperthreading
+
+        // Determine if P-core or E-core based on CPU index
+        if (topo->num_performance_cores > 0 && topo->num_efficiency_cores > 0) {
+            // Apple Silicon: P-cores are first, E-cores follow
+            topo->cpus[cpu].is_performance_core = (cpu < topo->num_performance_cores) ? 1 : 0;
+        } else {
+            // Unknown architecture - assume all are performance cores
+            topo->cpus[cpu].is_performance_core = -1;
+        }
     }
 
     return topo;
@@ -214,45 +248,75 @@ int cpu_recommend_for_role(const cpu_topology_t *topo, int thread_role) {
         return -1;
     }
 
-    // Find physical cores only (avoid hyperthreads)
-    int *physical_cpus = (int *)malloc(topo->num_cpus * sizeof(int));
-    if (!physical_cpus) return -1;
-
-    int num_physical = 0;
-    for (int i = 0; i < topo->num_cpus; i++) {
-        if (!topo->cpus[i].is_hyperthread) {
-            physical_cpus[num_physical++] = topo->cpus[i].cpu_id;
-        }
-    }
-
-    if (num_physical == 0) {
-        free(physical_cpus);
+    // Build arrays of P-cores and E-cores (or physical cores on Intel)
+    int *p_cores = (int *)malloc(topo->num_cpus * sizeof(int));
+    int *e_cores = (int *)malloc(topo->num_cpus * sizeof(int));
+    if (!p_cores || !e_cores) {
+        free(p_cores);
+        free(e_cores);
         return -1;
     }
 
-    // Strategy: Avoid CPU 0 (OS uses it), distribute others
+    int num_p_cores = 0;
+    int num_e_cores = 0;
+
+    for (int i = 0; i < topo->num_cpus; i++) {
+        // Skip hyperthreads (Intel)
+        if (topo->cpus[i].is_hyperthread) continue;
+
+        if (topo->cpus[i].is_performance_core == 1) {
+            // P-core (Apple Silicon)
+            p_cores[num_p_cores++] = topo->cpus[i].cpu_id;
+        } else if (topo->cpus[i].is_performance_core == 0) {
+            // E-core (Apple Silicon)
+            e_cores[num_e_cores++] = topo->cpus[i].cpu_id;
+        } else {
+            // Unknown (-1) - treat as P-core
+            p_cores[num_p_cores++] = topo->cpus[i].cpu_id;
+        }
+    }
+
+    if (num_p_cores == 0) {
+        free(p_cores);
+        free(e_cores);
+        return -1;
+    }
+
     int recommended;
 
+    // Strategy for Apple Silicon:
+    // - Latency-critical threads (0, 1, 2) -> P-cores exclusively
+    // - Auxiliary threads (3+) -> E-cores if available, else P-cores
+    // - Avoid CPU 0 (OS uses it heavily)
+
     switch (thread_role) {
-    case 0:  // Ingestion thread - needs CPU 1 (close to CPU 0 for network interrupts)
-        recommended = (num_physical > 1) ? physical_cpus[1] : physical_cpus[0];
+    case 0:  // Ingestion thread - P-core 1 (close to CPU 0 for network interrupts)
+        recommended = (num_p_cores > 1) ? p_cores[1] : p_cores[0];
         break;
 
-    case 1:  // Engine thread - needs CPU 2 (dedicated for computation)
-        recommended = (num_physical > 2) ? physical_cpus[2] : physical_cpus[0];
+    case 1:  // Engine thread - P-core 2 (dedicated, highest priority for latency)
+        recommended = (num_p_cores > 2) ? p_cores[2] : p_cores[0];
         break;
 
-    case 2:  // Execution thread - needs CPU 3 (separate from engine)
-        recommended = (num_physical > 3) ? physical_cpus[3] : physical_cpus[0];
+    case 2:  // Execution thread - P-core 3 (separate from engine for parallelism)
+        recommended = (num_p_cores > 3) ? p_cores[3] : p_cores[0];
         break;
 
-    default:  // Auxiliary threads - round-robin on remaining CPUs
-        int idx = 4 + (thread_role - 3);
-        recommended = physical_cpus[idx % num_physical];
+    default:  // Auxiliary threads - prefer E-cores to leave P-cores for critical work
+        if (num_e_cores > 0) {
+            // Use E-cores for auxiliary work
+            int idx = (thread_role - 3) % num_e_cores;
+            recommended = e_cores[idx];
+        } else {
+            // Fallback to P-cores if no E-cores available
+            int idx = 4 + (thread_role - 3);
+            recommended = p_cores[idx % num_p_cores];
+        }
         break;
     }
 
-    free(physical_cpus);
+    free(p_cores);
+    free(e_cores);
     return recommended;
 }
 

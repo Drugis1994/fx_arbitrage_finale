@@ -354,4 +354,29 @@ inline std::string_view hmac_sha512_hex_fast(std::string_view key, std::string_v
     return detail::tls_signer_512.sign_hex(data);
 }
 
+// =============================================================================
+// Warm-up Functions
+// =============================================================================
+
+/**
+ * Warm up all HMAC signing paths - call once at startup per adapter
+ * This ensures all code paths, caches, and branch predictors are hot
+ */
+inline void warmup_hmac_signing(std::string_view api_secret) {
+    constexpr char dummy[] = "warmup_payload_12345678901234567890";
+
+    // Warm up SHA256 hex signer (Binance, Bybit)
+    [[maybe_unused]] auto h1 = hmac_sha256_hex_fast(api_secret, dummy);
+
+    // Warm up SHA256 base64 signer (OKX, KuCoin)
+    [[maybe_unused]] auto h2 = hmac_sha256_b64_fast(api_secret, dummy);
+
+    // Warm up SHA512 hex signer (Gate.io)
+    [[maybe_unused]] auto h3 = hmac_sha512_hex_fast(api_secret, dummy);
+
+    // Second round to train branch predictors
+    [[maybe_unused]] auto h4 = hmac_sha256_hex_fast(api_secret, dummy);
+    [[maybe_unused]] auto h5 = hmac_sha256_b64_fast(api_secret, dummy);
+}
+
 } // namespace auth

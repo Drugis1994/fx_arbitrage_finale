@@ -12,10 +12,10 @@
 #include <cstdlib>
 #include <random>
 
-#include "adapters/common/slot_orderbook.h"
-#include "adapters/common/tick_convert.h"
-#include "adapters/common/tick_sizes.h"
-#include "adapters/common/tick_table.h"
+#include "adapters/common/orderbook/slot_orderbook.h"
+#include "adapters/common/ticks/tick_convert.h"
+#include "adapters/common/ticks/tick_sizes.h"
+#include "adapters/common/ticks/tick_table.h"
 
 // =============================================================================
 // Test Helpers

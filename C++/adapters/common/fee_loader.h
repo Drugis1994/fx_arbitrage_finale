@@ -3,9 +3,9 @@
 // Consolidates duplicate load_trading_fees() logic
 
 #include "venue_registry.h"
-#include "http_client.h"
-#include "http_helpers.h"
-#include "fast_parser.h"
+#include "http/http_client.h"
+#include "http/http_helpers.h"
+#include "parsing/fast_parser.h"
 #include "utils/logger.h"
 #include <string>
 #include <functional>
@@ -103,15 +103,9 @@ inline FeeLoadResult okx_parser(simdjson::dom::element& j) {
         double maker = get_double_str(item, "maker");
         double taker = get_double_str(item, "taker");
 
-        // Debug: log raw OKX API values
-        fprintf(stderr, "[OKX fee_loader] raw API: maker=%f taker=%f\n", maker, taker);
-
         // OKX inverted convention: negate to get standard (positive = fee you pay)
         result.maker_fee_bps = -maker * 10000.0;
         result.taker_fee_bps = -taker * 10000.0;
-
-        fprintf(stderr, "[OKX fee_loader] converted: maker=%.2f bps, taker=%.2f bps\n",
-                result.maker_fee_bps, result.taker_fee_bps);
 
         result.success = true;
         return result;
@@ -236,8 +230,7 @@ FeeLoadResult load_fees_generic(
 ) {
     const auto& cfg = get_venue_config(venue_id);
     FeeLoadResult result;
-    result.maker_fee_bps = cfg.default_maker_fee_bps;
-    result.taker_fee_bps = cfg.default_taker_fee_bps;
+    // No default fees - must fetch from API
 
     HttpResponse resp;
     int ret = http_get(url.c_str(), headers, resp);
@@ -263,8 +256,6 @@ FeeLoadResult load_fees_generic(
         result = parser(doc);
         if (!result.success) {
             log_event(cfg.name, "fees_parse_error", "%s", result.error_msg.c_str());
-            result.maker_fee_bps = cfg.default_maker_fee_bps;
-            result.taker_fee_bps = cfg.default_taker_fee_bps;
         } else {
             log_event(cfg.name, "fees_loaded", "maker=%.2f bps, taker=%.2f bps",
                       result.maker_fee_bps, result.taker_fee_bps);

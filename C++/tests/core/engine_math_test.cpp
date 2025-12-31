@@ -103,7 +103,7 @@ int main() {
     for (size_t i = 0; i < n_results; i++) {
         double edge_bps = results[i].edge * 10000.0;
         printf("    Route %d: edge=%.2f bps, pnl=$%.2f, executable=%d\n",
-               results[i].route_id, edge_bps, results[i].pnl, results[i].executable);
+               results[i].route_id, edge_bps, results[i].pnl, result_executable(&results[i]));
     }
 
     bool test1_pass = true;
@@ -139,7 +139,7 @@ int main() {
     for (size_t i = 0; i < n_results; i++) {
         double edge_bps = results[i].edge * 10000.0;
         printf("    Route %d: edge=%.2f bps, pnl=$%.2f, exec=%d\n",
-               results[i].route_id, edge_bps, results[i].pnl, results[i].executable);
+               results[i].route_id, edge_bps, results[i].pnl, result_executable(&results[i]));
         if (edge_bps > best_edge) {
             best_edge = edge_bps;
             best_route = results[i].route_id;
@@ -220,7 +220,7 @@ int main() {
     for (size_t i = 0; i < n_results; i++) {
         double edge_bps = results[i].edge * 10000.0;
         printf("    Route %d: edge=%.2f bps, pnl=$%.2f, exec=%d\n",
-               results[i].route_id, edge_bps, results[i].pnl, results[i].executable);
+               results[i].route_id, edge_bps, results[i].pnl, result_executable(&results[i]));
         if (edge_bps > 0) found_profitable = true;
     }
 

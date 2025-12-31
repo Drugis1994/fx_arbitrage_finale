@@ -5,7 +5,7 @@
  */
 
 #include "bybit_ws_output.h"
-#include "fast_parser.h"
+#include "parsing/fast_parser.h"
 
 #include <ctime>
 #include <cstdio>
@@ -186,9 +186,10 @@ void BybitWsOutput::handle_ws_connect() {
 
 void BybitWsOutput::handle_message(std::string_view msg) {
     auto& parser = fast_json::get_dom_parser();
-    padded_string padded(msg.data(), msg.size());
+    auto& ws_buf = fast_json::get_ws_buffer();
+    const char* buf = ws_buf.prepare(msg);
     dom::element doc;
-    if (parser.parse(padded).get(doc)) return;
+    if (parser.parse(buf, msg.size()).get(doc)) return;
 
     // Check for auth response
     std::string_view op;
@@ -229,20 +230,21 @@ std::string BybitWsOutput::build_auth_payload() {
     uint64_t expires = static_cast<uint64_t>(std::time(nullptr)) * 1000 + 10000;
 
     char sign_str[64];
-    snprintf(sign_str, sizeof(sign_str), "GET/realtime%llu", (unsigned long long)expires);
-    std::string signature = auth::hmac_sha256_hex(config().api_secret, sign_str);
+    int sign_len = snprintf(sign_str, sizeof(sign_str), "GET/realtime%llu", (unsigned long long)expires);
+    // Use ultra-fast HMAC with IPAD/OPAD pre-computation
+    std::string_view signature = auth::hmac_sha256_hex_ultra(config().api_secret, {sign_str, static_cast<size_t>(sign_len)});
 
     char buf[256];
     int len = snprintf(buf, sizeof(buf),
-        R"({"op":"auth","args":["%s",%llu,"%s"]})",
-        config().api_key.c_str(), (unsigned long long)expires, signature.c_str());
+        R"({"op":"auth","args":["%s",%llu,"%.*s"]})",
+        config().api_key.c_str(), (unsigned long long)expires, (int)signature.size(), signature.data());
 
     return std::string(buf, len);
 }
 
 void BybitWsOutput::on_auth_response(dom::element& doc) {
     bool success = false;
-    doc["success"].get_bool().get(success);
+    (void)doc["success"].get_bool().get(success);
 
     if (success) {
         authenticated_.store(true, std::memory_order_relaxed);
@@ -258,7 +260,7 @@ void BybitWsOutput::on_auth_response(dom::element& doc) {
         emit_connect(true);
     } else {
         std::string_view ret_msg;
-        doc["ret_msg"].get_string().get(ret_msg);
+        (void)doc["ret_msg"].get_string().get(ret_msg);
         log_event("bybit_out", "auth_failed", "msg=%.*s",
                   static_cast<int>(ret_msg.size()), ret_msg.data());
     }
@@ -281,11 +283,11 @@ void BybitWsOutput::parse_execution_fast(dom::element& doc) {
         std::string_view symbol, order_id, order_link_id, side_sv, exec_type;
         double exec_qty = 0.0, exec_price = 0.0, exec_fee = 0.0;
 
-        exec["symbol"].get_string().get(symbol);
-        exec["orderId"].get_string().get(order_id);
-        exec["orderLinkId"].get_string().get(order_link_id);
-        exec["side"].get_string().get(side_sv);
-        exec["execType"].get_string().get(exec_type);
+        (void)exec["symbol"].get_string().get(symbol);
+        (void)exec["orderId"].get_string().get(order_id);
+        (void)exec["orderLinkId"].get_string().get(order_link_id);
+        (void)exec["side"].get_string().get(side_sv);
+        (void)exec["execType"].get_string().get(exec_type);
 
         // Parse numeric fields (come as strings)
         std::string_view sv;
@@ -334,7 +336,7 @@ void BybitWsOutput::parse_order_response(dom::element& doc) {
     add_latency(tsc_to_ns_fast(result.ts_local - pending.submit_time_ns));
 
     int64_t ret_code = 0;
-    doc["retCode"].get_int64().get(ret_code);
+    (void)doc["retCode"].get_int64().get(ret_code);
 
     if (ret_code == 0) {
         result.success = true;
@@ -362,7 +364,7 @@ void BybitWsOutput::parse_order_response(dom::element& doc) {
         on_reject();
 
         std::string_view error_msg;
-        doc["retMsg"].get_string().get(error_msg);
+        (void)doc["retMsg"].get_string().get(error_msg);
 
         result.error_code = static_cast<int16_t>(ret_code);
 

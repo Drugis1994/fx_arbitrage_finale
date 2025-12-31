@@ -11,12 +11,14 @@
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
 #include <functional>
 #include <memory>
 #include <string>
 #include <deque>
 #include <atomic>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 
 namespace binance_fix {
@@ -70,6 +72,7 @@ public:
         , ssl_ctx_(boost::asio::ssl::context::tlsv12_client)
         , socket_(io_, ssl_ctx_)
         , heartbeat_timer_(io_)
+        , send_strand_(boost::asio::make_strand(io_))  // Strand for lock-free send serialization
         , endpoint_(endpoint)
         , api_key_(api_key)
         , signer_(ed25519_private_key)
@@ -155,7 +158,7 @@ public:
             sender_comp_id_, seq, cl_ord_id, symbol, side, ordtype::Market, qty);
 
         if (on_fill) {
-            std::lock_guard<std::mutex> lock(pending_mutex_);
+            std::unique_lock lock(pending_mutex_);
             pending_orders_[cl_ord_id] = PendingOrder{cl_ord_id, ticks_now_ns(), std::move(on_fill)};
         }
 
@@ -175,7 +178,7 @@ public:
             sender_comp_id_, seq, cl_ord_id, symbol, side, ordtype::Limit, qty, price, time_in_force);
 
         if (on_fill) {
-            std::lock_guard<std::mutex> lock(pending_mutex_);
+            std::unique_lock lock(pending_mutex_);
             pending_orders_[cl_ord_id] = PendingOrder{cl_ord_id, ticks_now_ns(), std::move(on_fill)};
         }
 
@@ -263,48 +266,42 @@ private:
     }
 
     // === Message Sending ===
+    // Optimized 2024-12-31: Uses strand for lock-free serialization instead of mutex.
+    // All send_queue_ access is serialized through send_strand_, eliminating lock contention.
 
     void send_message(const std::string& msg) {
-        bool was_empty = false;
-        {
-            std::lock_guard<std::mutex> lock(send_mutex_);
-            was_empty = send_queue_.empty();
-            send_queue_.push_back(msg);
-        }
-
-        if (was_empty) {
-            do_send();
-        }
-
         stats_.messages_sent++;
+
+        // Post to strand - serializes all queue access without mutex
+        boost::asio::post(send_strand_, [this, self = shared_from_this(), msg]() {
+            bool was_empty = send_queue_.empty();
+            send_queue_.push_back(msg);
+            if (was_empty) {
+                do_send_impl();
+            }
+        });
     }
 
-    void do_send() {
-        std::string msg;
-        {
-            std::lock_guard<std::mutex> lock(send_mutex_);
-            if (send_queue_.empty()) return;
-            msg = send_queue_.front();
-        }
+    // Internal: called only from strand context
+    void do_send_impl() {
+        if (send_queue_.empty()) return;
 
         boost::asio::async_write(
             socket_,
-            boost::asio::buffer(msg),
-            [this, self = shared_from_this()](const boost::system::error_code& ec, size_t) {
-                if (ec) {
-                    log_error("fix", "send_failed", "Send failed: %s", ec.message().c_str());
-                    handle_disconnect(ec.message());
-                    return;
-                }
+            boost::asio::buffer(send_queue_.front()),
+            boost::asio::bind_executor(send_strand_,
+                [this, self = shared_from_this()](const boost::system::error_code& ec, size_t) {
+                    if (ec) {
+                        log_error("fix", "send_failed", "Send failed: %s", ec.message().c_str());
+                        handle_disconnect(ec.message());
+                        return;
+                    }
 
-                {
-                    std::lock_guard<std::mutex> lock(send_mutex_);
                     send_queue_.pop_front();
                     if (!send_queue_.empty()) {
-                        do_send();
+                        do_send_impl();
                     }
-                }
-            });
+                }));
     }
 
     // === Message Reading ===
@@ -432,7 +429,7 @@ private:
         // Check for pending order callback
         std::function<void(const FixMessage&)> callback;
         {
-            std::lock_guard<std::mutex> lock(pending_mutex_);
+            std::unique_lock lock(pending_mutex_);
             auto it = pending_orders_.find(std::string(msg.cl_ord_id));
             if (it != pending_orders_.end()) {
                 callback = std::move(it->second.callback);
@@ -515,6 +512,7 @@ private:
     boost::asio::ssl::context ssl_ctx_;
     boost::asio::ssl::stream<boost::asio::ip::tcp::socket> socket_;
     boost::asio::steady_timer heartbeat_timer_;
+    boost::asio::strand<boost::asio::io_context::executor_type> send_strand_;  // Lock-free send serialization
     boost::asio::streambuf read_buffer_;
 
     FixEndpoint endpoint_;
@@ -532,12 +530,11 @@ private:
     OnMessageCb on_message_;
     OnDisconnectCb on_disconnect_;
 
-    // Send queue
-    std::mutex send_mutex_;
+    // Send queue (accessed only through send_strand_)
     std::deque<std::string> send_queue_;
 
-    // Pending orders
-    std::mutex pending_mutex_;
+    // Pending orders (shared_mutex for read-heavy access pattern)
+    mutable std::shared_mutex pending_mutex_;
     std::unordered_map<std::string, PendingOrder> pending_orders_;
 
     // Parser

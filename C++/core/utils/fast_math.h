@@ -3,6 +3,48 @@
 // Fast reciprocal functions for HFT - eliminates fdiv (15-20 cycles -> 6-8 cycles)
 // Error: < 1 ULP (sufficient for price calculations)
 
+#include <cstdint>
+#include <cstring>
+
+// =============================================================================
+// FAST FINITE CHECKS - Work correctly even with -ffast-math!
+// =============================================================================
+// These use bit-level checks that bypass compiler's -ffinite-math-only assumption.
+// std::isfinite/isnan are BROKEN with -ffast-math (always return true/false).
+// Cost: ~2-3 cycles (same as working std::isfinite)
+
+[[gnu::hot, gnu::always_inline, gnu::const]]
+static inline bool fast_isfinite(double x) {
+    uint64_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));  // Optimizes to single mov
+    // Finite if exponent (bits 52-62) != 0x7FF (all ones)
+    return ((bits >> 52) & 0x7FF) != 0x7FF;
+}
+
+[[gnu::hot, gnu::always_inline, gnu::const]]
+static inline bool fast_isnan(double x) {
+    uint64_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    // NaN if exponent == 0x7FF AND mantissa != 0
+    uint64_t exp = (bits >> 52) & 0x7FF;
+    uint64_t mantissa = bits & 0xFFFFFFFFFFFFFULL;
+    return exp == 0x7FF && mantissa != 0;
+}
+
+[[gnu::hot, gnu::always_inline, gnu::const]]
+static inline bool fast_isinf(double x) {
+    uint64_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    // Inf if exponent == 0x7FF AND mantissa == 0
+    uint64_t exp = (bits >> 52) & 0x7FF;
+    uint64_t mantissa = bits & 0xFFFFFFFFFFFFFULL;
+    return exp == 0x7FF && mantissa == 0;
+}
+
+// =============================================================================
+// PLATFORM-SPECIFIC SIMD
+// =============================================================================
+
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
 
@@ -120,7 +162,7 @@ static inline void fast_recip_4x(const double *in, double *out) {
 static inline int simd_isfinite_4x(const double *vals) {
     int mask = 0;
     for (int i = 0; i < 4; ++i) {
-        if (std::isfinite(vals[i])) mask |= (1 << i);
+        if (fast_isfinite(vals[i])) mask |= (1 << i);
     }
     return mask;
 }
@@ -132,14 +174,12 @@ static inline int simd_isfinite_4x(const double *vals) {
 // Use this when input validity is uncertain (e.g., from external data)
 // =============================================================================
 
-#include <cmath>
-
 // Safe reciprocal: returns 0.0 if x is 0, NaN, Inf, or negative
 // Use in tick ingestion where external data may be invalid
 [[gnu::hot, gnu::always_inline]]
 static inline double safe_recip(double x) {
     // Fast path: valid positive number
-    if (x > 0.0 && std::isfinite(x)) [[likely]] {
+    if (x > 0.0 && fast_isfinite(x)) [[likely]] {
         return fast_recip(x);
     }
     return 0.0;  // Invalid input -> 0.0 (will fail p > 0.0 checks downstream)
@@ -148,7 +188,7 @@ static inline double safe_recip(double x) {
 // Check if price is valid for trading (positive, finite, reasonable)
 [[gnu::hot, gnu::always_inline]]
 static inline bool is_valid_price(double p) {
-    return p > 0.0 && std::isfinite(p) && p < 1e15;  // Reasonable upper bound
+    return p > 0.0 && fast_isfinite(p) && p < 1e15;  // Reasonable upper bound
 }
 
 // Check if all 4 prices are valid (used in SIMD path)

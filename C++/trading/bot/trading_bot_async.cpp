@@ -5,6 +5,7 @@
 
 #include "bot/trading_bot_internal.h"
 #include "execution/depth_simulator.h"
+#include "execution/burst_unwind_executor.h"
 
 // =============================================================================
 // Execution Context Management
@@ -751,19 +752,56 @@ tri_state_t trading_bot_tick_async(TradingBot *bot) {
             if (end_remaining < 0.0)
                 end_remaining = 0.0;
 
+            // Use burst_unwind_executor for more sophisticated unwinding
             if (end_remaining > 0.0) {
                 log_warn("trading", "async_unwind_end", "exit END %.6f -> START", end_remaining);
-                exit_execution_result_t exit_result = exit_find_and_execute_best(bot, exec->end_idx, end_remaining);
-                if (!exit_result.success) {
-                    log_warn("trading", "async_unwind_failed", "END exit failed (code=%d)", exit_result.error_code);
+
+                unwind_request_t unwind_req = {};
+                unwind_req.venue_id = bot->venue_id;
+                unwind_req.stuck_ccy_idx = static_cast<int16_t>(exec->end_idx);
+                unwind_req.target_ccy_idx = static_cast<int16_t>(bot->start_idx);
+                unwind_req.holding_qty = end_remaining;
+                unwind_req.preferred_mode = UNWIND_MODE_AGGRESSIVE_IOC;
+                unwind_req.urgency = UNWIND_URGENCY_HIGH;
+                unwind_req.max_slippage_bps = bot->cfg.max_exit_slip_bps > 0 ? bot->cfg.max_exit_slip_bps : 100.0;
+                unwind_req.imbalance_ts_ns = ticks_now_ns();
+
+                // Fill original path info for potential COMPLETE_CYCLE mode
+                unwind_req.original_path[0] = static_cast<int16_t>(exec->start_idx);
+                unwind_req.original_path[1] = static_cast<int16_t>(exec->mid_idx);
+                unwind_req.original_path[2] = static_cast<int16_t>(exec->end_idx);
+                unwind_req.original_path[3] = static_cast<int16_t>(exec->start_idx);
+
+                unwind_result_t unwind_result = {};
+                int rc = unwind_execute_sync(&unwind_req, &unwind_result);
+                if (!unwind_result.success) {
+                    log_warn("trading", "async_unwind_failed", "END exit failed (code=%d, rc=%d)", unwind_result.error_code, rc);
                 }
             }
 
             if (mid_remaining > 0.0) {
                 log_warn("trading", "async_unwind_mid", "exit MID %.6f -> START", mid_remaining);
-                exit_execution_result_t exit_result = exit_find_and_execute_best(bot, exec->mid_idx, mid_remaining);
-                if (!exit_result.success) {
-                    log_warn("trading", "async_unwind_failed", "MID exit failed (code=%d)", exit_result.error_code);
+
+                unwind_request_t unwind_req = {};
+                unwind_req.venue_id = bot->venue_id;
+                unwind_req.stuck_ccy_idx = static_cast<int16_t>(exec->mid_idx);
+                unwind_req.target_ccy_idx = static_cast<int16_t>(bot->start_idx);
+                unwind_req.holding_qty = mid_remaining;
+                unwind_req.preferred_mode = UNWIND_MODE_AGGRESSIVE_IOC;
+                unwind_req.urgency = UNWIND_URGENCY_HIGH;
+                unwind_req.max_slippage_bps = bot->cfg.max_exit_slip_bps > 0 ? bot->cfg.max_exit_slip_bps : 100.0;
+                unwind_req.imbalance_ts_ns = ticks_now_ns();
+
+                // Fill original path info
+                unwind_req.original_path[0] = static_cast<int16_t>(exec->start_idx);
+                unwind_req.original_path[1] = static_cast<int16_t>(exec->mid_idx);
+                unwind_req.original_path[2] = static_cast<int16_t>(exec->end_idx);
+                unwind_req.original_path[3] = static_cast<int16_t>(exec->start_idx);
+
+                unwind_result_t unwind_result = {};
+                int rc = unwind_execute_sync(&unwind_req, &unwind_result);
+                if (!unwind_result.success) {
+                    log_warn("trading", "async_unwind_failed", "MID exit failed (code=%d, rc=%d)", unwind_result.error_code, rc);
                 }
             }
 

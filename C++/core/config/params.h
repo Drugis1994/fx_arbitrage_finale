@@ -269,16 +269,23 @@ namespace health {
 // =============================================================================
 
 namespace tuning {
-    // Spinlock/polling
+    // Spinlock/polling - reduced from 10000 to avoid CPU burn (2024-12-31)
     constexpr int    PRODUCER_SPIN_LIMIT     = 256;
-    constexpr int    VERSION_SPIN_LIMIT      = 10000;   // Venue book consistency
-    constexpr int    SEQLOCK_MAX_SPINS       = 10000;   // ~20µs at 2ns per pause
+    constexpr int    VERSION_SPIN_LIMIT      = 1000;    // Venue book consistency (was 10000)
+    constexpr int    SEQLOCK_MAX_SPINS       = 1000;    // ~2µs at 2ns per pause (was 10000)
     constexpr int    ATOMIC_BACKOFF_SPINS    = 16;
     constexpr int    BALANCE_READ_SPINS      = 100;     // Max read spins for balance cache
 
     // Batch processing
     constexpr int    POLL_CHUNK_SIZE         = 512;
-    constexpr int    SIMD_BATCH_SIZE         = 4;       // SSE/NEON register width
+    // SIMD batch size: 8 for AVX2/AVX-512/NEON (2024-12-31)
+#if defined(__AVX512F__)
+    constexpr int    SIMD_BATCH_SIZE         = 8;       // AVX-512: 8 doubles
+#elif defined(__AVX2__) || defined(__ARM_NEON) || defined(__aarch64__)
+    constexpr int    SIMD_BATCH_SIZE         = 8;       // AVX2/NEON: 4 doubles x 2 regs
+#else
+    constexpr int    SIMD_BATCH_SIZE         = 4;       // SSE: 2 doubles x 2 regs
+#endif
     constexpr int    STATS_BATCH_SIZE        = 64;      // Stats update batch
     constexpr int    STATS_SAMPLE_RATE       = 64;      // Update detailed stats 1/N times
 
@@ -348,40 +355,127 @@ namespace apps {
 // =============================================================================
 
 namespace venues {
-    // Binance
+    // =========================================================================
+    // Binance - https://binance-docs.github.io/apidocs/spot/en/
+    // =========================================================================
     namespace binance {
+        // Rate limiting
         constexpr int RATE_LIMIT             = 20;
         constexpr int RATE_BURST             = 40;
+        // API timing (fra docs: recvWindow max 60000, anbefalt 5000)
+        constexpr int RECV_WINDOW_MS         = 5000;
+        constexpr int STALE_TIMEOUT_MS       = 5000;
+        // WebSocket (docs: ping every 3 min, connection drops after 24h)
+        constexpr int WS_PING_SEC            = 20;       // Conservative
+        constexpr int WS_KEEPALIVE_SEC       = 1500;     // 25 min user stream
+        constexpr int WS_MAX_CONN_SEC        = 82800;    // 23h rotation
+        // Depth
+        constexpr int DEPTH_LEVELS           = 20;       // 5, 10, 20
+        // Timestamp: milliseconds since epoch
     }
-    // Bybit
+
+    // =========================================================================
+    // Bybit - https://bybit-exchange.github.io/docs/v5/intro
+    // =========================================================================
     namespace bybit {
+        // Rate limiting
         constexpr int RATE_LIMIT             = 10;
         constexpr int RATE_BURST             = 20;
+        // API timing (docs: recv_window max 5000)
+        constexpr int RECV_WINDOW_MS         = 5000;
+        constexpr int STALE_TIMEOUT_MS       = 5000;
+        // WebSocket (docs: ping every 20s, connection drops after 24h)
+        constexpr int WS_PING_SEC            = 20;
+        constexpr int WS_KEEPALIVE_SEC       = 300;      // 5 min private channel
+        // Depth
+        constexpr int DEPTH_LEVELS           = 25;       // 1, 25, 50, 200
+        // Timestamp: milliseconds since epoch
     }
-    // OKX
+
+    // =========================================================================
+    // OKX - https://www.okx.com/docs-v5/en/
+    // =========================================================================
     namespace okx {
+        // Rate limiting
         constexpr int RATE_LIMIT             = 10;
         constexpr int RATE_BURST             = 20;
+        // API timing (no recvWindow, uses timestamp validation ±30s)
+        constexpr int STALE_TIMEOUT_MS       = 5000;
+        constexpr int TIMESTAMP_TOLERANCE_SEC = 30;      // Server rejects if >30s drift
+        // WebSocket (docs: ping every 30s max, connection drops after 24h)
+        constexpr int WS_PING_SEC            = 25;       // Conservative before 30s timeout
+        constexpr int WS_KEEPALIVE_SEC       = 25;
+        // Depth
+        constexpr int DEPTH_LEVELS           = 5;        // books5, books, books-l2-tbt
+        // Timestamp: ISO 8601 format (YYYY-MM-DDTHH:MM:SS.sssZ)
     }
-    // Coinbase
+
+    // =========================================================================
+    // Coinbase - https://docs.cdp.coinbase.com/advanced-trade/docs/
+    // =========================================================================
     namespace coinbase {
+        // Rate limiting
         constexpr int RATE_LIMIT             = 30;
         constexpr int RATE_BURST             = 50;
+        // API timing
+        constexpr int STALE_TIMEOUT_MS       = 5000;
+        constexpr int CONNECT_TIMEOUT_MS     = 5000;
+        constexpr int REQUEST_TIMEOUT_MS     = 10000;
+        // WebSocket
+        constexpr int WS_PING_SEC            = 30;
+        constexpr int WS_USER_REFRESH_SEC    = 110;      // JWT refresh before 2min expiry
+        // Depth
+        constexpr int DEPTH_LEVELS           = 10;
+        // Timestamp: Unix seconds with decimal (1234567890.123)
     }
-    // Kraken (konservativ pga. strenge rate limits)
+
+    // =========================================================================
+    // Kraken - https://docs.kraken.com/api/
+    // =========================================================================
     namespace kraken {
+        // Rate limiting (svært konservativ pga. strenge limits)
         constexpr int RATE_LIMIT             = 1;
         constexpr int RATE_BURST             = 2;
+        // API timing
+        constexpr int STALE_TIMEOUT_MS       = 5000;
+        constexpr int TOKEN_EXPIRE_SEC       = 900;      // 15 min WS token
+        // WebSocket
+        constexpr int WS_PING_SEC            = 30;
+        // Depth
+        constexpr int DEPTH_LEVELS           = 10;       // 10, 25, 100, 500, 1000
+        // Nonce: strictly increasing, typically ms*1000 for µs precision
     }
-    // Gate.io
+
+    // =========================================================================
+    // Gate.io - https://www.gate.io/docs/developers/apiv4/en/
+    // =========================================================================
     namespace gateio {
+        // Rate limiting
         constexpr int RATE_LIMIT             = 10;
         constexpr int RATE_BURST             = 20;
+        // API timing
+        constexpr int STALE_TIMEOUT_MS       = 5000;
+        // WebSocket (docs: MUST ping every 10s or disconnect)
+        constexpr int WS_PING_SEC            = 10;       // Obligatorisk!
+        // Depth
+        constexpr int DEPTH_LEVELS           = 20;
+        // Signature: HMAC-SHA512 of (method + path + query + hash(body) + timestamp)
     }
-    // KuCoin
+
+    // =========================================================================
+    // KuCoin - https://docs.kucoin.com/
+    // =========================================================================
     namespace kucoin {
+        // Rate limiting
         constexpr int RATE_LIMIT             = 10;
         constexpr int RATE_BURST             = 20;
+        // API timing
+        constexpr int STALE_TIMEOUT_MS       = 5000;
+        // WebSocket (ping interval fetched from /api/v1/bullet-public)
+        constexpr int WS_PING_SEC            = 30;       // Fallback if API fails
+        // Depth
+        constexpr int DEPTH_LEVELS           = 20;
+        // Signature: HMAC-SHA256 Base64 of (timestamp + method + endpoint + body)
     }
 }
 

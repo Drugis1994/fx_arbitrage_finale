@@ -22,12 +22,6 @@ static bool g_dotenv_loaded = false;
 // UTILITY FUNCTIONS
 // =============================================================================
 
-static const char *env_or(const char *name, const char *fallback)
-{
-    const char *v = getenv(name);
-    return (v && *v) ? v : fallback;
-}
-
 static std::string key_prefix(const std::string &key, size_t n)
 {
     if (key.empty())
@@ -414,80 +408,6 @@ static bool is_allowed_venue_type(const std::string& type)
     return false;
 }
 
-[[maybe_unused]] static void add_default_venues(AppConfig &out)
-{
-    VenueConfig b;
-    b.id = 1;
-    b.name = "binance";
-    b.type = "binance_native";
-    b.rest_url = "https://api.binance.com";
-    b.ws_url = "wss://stream.binance.com/stream";
-    b.api_key = env_or("BINANCE_API_KEY", "");
-    b.api_secret = env_or("BINANCE_API_SECRET", "");
-    b.ed25519_private_key = env_or("BINANCE_ED25519_PRIVATE_KEY", "");
-    b.snapshot_interval_ms = 0;
-    b.ws_ping_interval_sec = out.ws_ping_interval_sec;
-    b.http_verify_tls = out.http_verify_tls;
-    b.http_verify_tls_set = true;
-    b.http_verbose = out.http_verbose;
-    b.http_verbose_set = true;
-    b.time_sync_interval_ms = out.time_sync_interval_ms;
-    b.log_time_drift = out.log_time_drift;
-    b.stale_timeout_ms = out.stale_timeout_ms;
-    b.rest_rate_per_sec = out.rest_rate_per_sec;
-    b.rest_burst = out.rest_burst;
-    b.ingress_rate_per_sec = out.ingress_rate_per_sec;
-    b.ingress_burst = out.ingress_burst;
-    out.venues.push_back(b);
-
-    VenueConfig k;
-    k.id = 2;
-    k.name = "kraken";
-    k.type = "kraken_native";
-    k.rest_url = "https://api.kraken.com";
-    k.ws_url = "wss://ws.kraken.com";
-    k.api_key = env_or("KRAKEN_API_KEY", "");
-    k.api_secret = env_or("KRAKEN_API_SECRET", "");
-    k.snapshot_interval_ms = 0;
-    k.ws_ping_interval_sec = out.ws_ping_interval_sec;
-    k.http_verify_tls = out.http_verify_tls;
-    k.http_verify_tls_set = true;
-    k.http_verbose = out.http_verbose;
-    k.http_verbose_set = true;
-    k.time_sync_interval_ms = out.time_sync_interval_ms;
-    k.log_time_drift = out.log_time_drift;
-    k.stale_timeout_ms = out.stale_timeout_ms;
-    k.rest_rate_per_sec = out.rest_rate_per_sec;
-    k.rest_burst = out.rest_burst;
-    k.ingress_rate_per_sec = out.ingress_rate_per_sec;
-    k.ingress_burst = out.ingress_burst;
-    out.venues.push_back(k);
-
-    VenueConfig c;
-    c.id = 3;
-    c.name = "coinbase";
-    c.type = "coinbase_native";
-    c.rest_url = "https://api.coinbase.com";
-    c.ws_url = "wss://advanced-trade-ws.coinbase.com";
-    c.api_key = env_or("COINBASE_API_KEY", "");
-    c.api_secret = env_or("COINBASE_API_SECRET", "");
-    c.api_passphrase = env_or("COINBASE_API_PASSPHRASE", "");
-    c.snapshot_interval_ms = 0;
-    c.ws_ping_interval_sec = out.ws_ping_interval_sec;
-    c.http_verify_tls = out.http_verify_tls;
-    c.http_verify_tls_set = true;
-    c.http_verbose = out.http_verbose;
-    c.http_verbose_set = true;
-    c.time_sync_interval_ms = out.time_sync_interval_ms;
-    c.log_time_drift = out.log_time_drift;
-    c.stale_timeout_ms = out.stale_timeout_ms;
-    c.rest_rate_per_sec = out.rest_rate_per_sec;
-    c.rest_burst = out.rest_burst;
-    c.ingress_rate_per_sec = out.ingress_rate_per_sec;
-    c.ingress_burst = out.ingress_burst;
-    out.venues.push_back(c);
-}
-
 static bool parse_config_file(const char *path, AppConfig &cfg)
 {
     if (!path)
@@ -606,6 +526,79 @@ static bool parse_config_file(const char *path, AppConfig &cfg)
         cfg.staged_run_step_sec = j["staged_run_step_sec"].get<int>();
     if (j.contains("staged_run_max_venues"))
         cfg.staged_run_max_venues = j["staged_run_max_venues"].get<int>();
+
+    // Parse pair arb detection config
+    if (j.contains("pair_arb_detection") && j["pair_arb_detection"].is_object()) {
+        const auto& pa = j["pair_arb_detection"];
+        if (pa.contains("min_spread_bps"))
+            cfg.pair_arb_detection.min_spread_bps = pa["min_spread_bps"].get<double>();
+        if (pa.contains("max_age_ms"))
+            cfg.pair_arb_detection.max_age_ms = pa["max_age_ms"].get<double>();
+        if (pa.contains("max_skew_ms"))
+            cfg.pair_arb_detection.max_skew_ms = pa["max_skew_ms"].get<double>();
+        if (pa.contains("min_fill_ratio"))
+            cfg.pair_arb_detection.min_fill_ratio = pa["min_fill_ratio"].get<double>();
+        if (pa.contains("check_balance"))
+            cfg.pair_arb_detection.check_balance = pa["check_balance"].get<bool>();
+        if (pa.contains("balance_buffer"))
+            cfg.pair_arb_detection.balance_buffer = pa["balance_buffer"].get<double>();
+        if (pa.contains("use_expected_pnl"))
+            cfg.pair_arb_detection.use_expected_pnl = pa["use_expected_pnl"].get<bool>();
+    }
+
+    // Parse pair arb executor config
+    if (j.contains("pair_arb_executor") && j["pair_arb_executor"].is_object()) {
+        const auto& pe = j["pair_arb_executor"];
+        if (pe.contains("sender_core"))
+            cfg.pair_arb_executor.sender_core = pe["sender_core"].get<int>();
+        if (pe.contains("reconciler_core"))
+            cfg.pair_arb_executor.reconciler_core = pe["reconciler_core"].get<int>();
+        if (pe.contains("leg_timeout_ms"))
+            cfg.pair_arb_executor.leg_timeout_ns = static_cast<uint64_t>(pe["leg_timeout_ms"].get<double>() * 1e6);
+        if (pe.contains("total_timeout_ms"))
+            cfg.pair_arb_executor.total_timeout_ns = static_cast<uint64_t>(pe["total_timeout_ms"].get<double>() * 1e6);
+        if (pe.contains("max_imbalance_ratio"))
+            cfg.pair_arb_executor.max_imbalance_ratio = pe["max_imbalance_ratio"].get<double>();
+        if (pe.contains("use_market_exit"))
+            cfg.pair_arb_executor.use_market_exit = pe["use_market_exit"].get<bool>();
+        if (pe.contains("log_all_orders"))
+            cfg.pair_arb_executor.log_all_orders = pe["log_all_orders"].get<bool>();
+        if (pe.contains("queue_size"))
+            cfg.pair_arb_executor.queue_size = pe["queue_size"].get<int>();
+        if (pe.contains("max_active"))
+            cfg.pair_arb_executor.max_active = pe["max_active"].get<int>();
+    }
+
+    // Parse burst executor config
+    if (j.contains("burst_executor") && j["burst_executor"].is_object()) {
+        const auto& be = j["burst_executor"];
+        if (be.contains("sender_core"))
+            cfg.burst_executor.sender_core = be["sender_core"].get<int>();
+        if (be.contains("reconciler_core"))
+            cfg.burst_executor.reconciler_core = be["reconciler_core"].get<int>();
+        if (be.contains("leg_timeout_ms"))
+            cfg.burst_executor.leg_timeout_ns = static_cast<uint64_t>(be["leg_timeout_ms"].get<double>() * 1e6);
+        if (be.contains("burst_timeout_ms"))
+            cfg.burst_executor.burst_timeout_ns = static_cast<uint64_t>(be["burst_timeout_ms"].get<double>() * 1e6);
+        if (be.contains("unwind_timeout_ms"))
+            cfg.burst_executor.unwind_timeout_ns = static_cast<uint64_t>(be["unwind_timeout_ms"].get<double>() * 1e6);
+        if (be.contains("min_fill_ratio"))
+            cfg.burst_executor.min_fill_ratio = be["min_fill_ratio"].get<double>();
+        if (be.contains("max_imbalance_ratio"))
+            cfg.burst_executor.max_imbalance_ratio = be["max_imbalance_ratio"].get<double>();
+        if (be.contains("max_exit_slippage_bps"))
+            cfg.burst_executor.max_exit_slippage_bps = be["max_exit_slippage_bps"].get<double>();
+        if (be.contains("use_market_exit"))
+            cfg.burst_executor.use_market_exit = be["use_market_exit"].get<bool>();
+        if (be.contains("enable_partial_unwind"))
+            cfg.burst_executor.enable_partial_unwind = be["enable_partial_unwind"].get<bool>();
+        if (be.contains("log_all_bursts"))
+            cfg.burst_executor.log_all_bursts = be["log_all_bursts"].get<bool>();
+        if (be.contains("queue_size"))
+            cfg.burst_executor.queue_size = be["queue_size"].get<int>();
+        if (be.contains("max_active"))
+            cfg.burst_executor.max_active = be["max_active"].get<int>();
+    }
 
     if (j.contains("venues") && j["venues"].is_array())
     {

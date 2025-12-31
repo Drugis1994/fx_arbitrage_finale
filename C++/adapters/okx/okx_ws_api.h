@@ -28,6 +28,7 @@
 #include <memory>
 #include <thread>
 #include <vector>
+#include "config/params.h"
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
 
@@ -151,7 +152,7 @@ private:
     mutable std::mutex meta_mtx_;
 
     // Timeout configuration
-    uint64_t request_timeout_ms_{5000};  // 5s default
+    uint64_t request_timeout_ms_{params::timing::ORDER_TIMEOUT_NS / params::timing::NS_PER_MS};
 
     // Background timeout sweeper
     std::thread sweeper_thread_;
@@ -161,5 +162,5 @@ private:
 
     // Keep-alive timer
     std::unique_ptr<boost::asio::steady_timer> keepalive_timer_;
-    static constexpr int KEEPALIVE_INTERVAL_SEC = 25;  // OKX disconnects at 30-60s
+    static constexpr int KEEPALIVE_INTERVAL_SEC = params::venues::okx::WS_KEEPALIVE_SEC;
 };

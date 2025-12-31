@@ -3,6 +3,11 @@
 #include <cstring>
 #include <cstdio>
 
+// Helper: round up size to multiple of alignment
+static inline size_t align_up(size_t size, size_t align) {
+    return (size + align - 1) & ~(align - 1);
+}
+
 // ======================================================================
 //  FREE ROUTES STRUCT
 // ======================================================================
@@ -33,8 +38,10 @@ int routes_init_tri(routes_t *r, const int *input_mid_end, int n_routes, int one
     r->kind = ROUTES_KIND_TRI;
     r->n_routes = n_routes;
 
-    // Single interleaved allocation for better cache locality
-    r->pairs = static_cast<route_pair_t *>(std::malloc((size_t)n_routes * sizeof(route_pair_t)));
+    // Single interleaved allocation for better cache locality (64-byte aligned)
+    constexpr size_t ALIGN = 64;
+    size_t alloc_size = align_up((size_t)n_routes * sizeof(route_pair_t), ALIGN);
+    r->pairs = static_cast<route_pair_t *>(std::aligned_alloc(ALIGN, alloc_size));
 
     if (!r->pairs)
     {
@@ -155,7 +162,10 @@ int build_tri_routes(
         return 0;
     }
 
-    int *out = static_cast<int *>(std::malloc(sizeof(int) * count * 2));
+    // 64-byte aligned for cache efficiency
+    constexpr size_t ALIGN = 64;
+    size_t out_size = align_up(sizeof(int) * count * 2, ALIGN);
+    int *out = static_cast<int *>(std::aligned_alloc(ALIGN, out_size));
     if (!out)
     {
         free(has_edge);

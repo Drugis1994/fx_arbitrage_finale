@@ -2,7 +2,7 @@
 // Refactored to use common test harness (~110 lines, down from 250)
 // Note: Uses simdjson ondemand API (not DOM) for better performance
 
-#include "common/simdjson_test_harness.h"
+#include "simdjson_test_harness.h"
 
 using namespace simdjson;
 using namespace simdjson_harness;

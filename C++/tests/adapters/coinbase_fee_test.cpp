@@ -15,7 +15,7 @@
 #include <openssl/ec.h>
 #include <openssl/pem.h>
 #include <openssl/err.h>
-#include "../adapters/common/http_client.h"
+#include "../adapters/common/http/http_client.h"
 #include "config/config.h"
 
 static uint64_t now_sec() {

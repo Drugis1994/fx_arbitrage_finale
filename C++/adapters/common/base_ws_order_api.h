@@ -37,7 +37,8 @@
 #include <unordered_map>
 #include <cstdint>
 #include <cstdio>
-#include "ws_keepalive_manager.h"  // For WsPendingRequest type
+#include "config/params.h"
+#include "websocket/ws_keepalive_manager.h"  // For WsPendingRequest type
 
 template <typename Derived>
 class BaseWsOrderApi {
@@ -192,5 +193,5 @@ protected:
     std::atomic<uint64_t> total_latency_us_{0};
 
     // Timeout configuration
-    uint64_t request_timeout_ms_{5000};
+    uint64_t request_timeout_ms_{params::timing::ORDER_TIMEOUT_NS / params::timing::NS_PER_MS};
 };

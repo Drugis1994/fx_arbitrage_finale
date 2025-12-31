@@ -3,13 +3,16 @@
 // Handles: market, limit, IOC, FOK orders, balances, cancel, open orders
 
 #include "binance_adapter.h"
-#include "http_client.h"
-#include "fast_parser.h"
-#include "fast_format.h"
-#include "http_helpers.h"
-#include "rest_helpers.h"
-#include "lock_free_pool.h"
-#include "simdjson_helpers.h"
+#include "prebuilt_order.h"
+#include "utilities/fast_u64.h"
+#include "http/http_client.h"
+#include "parsing/fast_parser.h"
+#include "parsing/fast_format.h"
+#include "http/http_helpers.h"
+#include "http/rest_helpers.h"
+#include "utilities/lock_free_pool.h"
+#include "parsing/simdjson_helpers.h"
+#include "config/params.h"
 #include "utils/logger.h"
 #include "utils/order_payload_log.h"
 #include "utils/timer.h"
@@ -31,6 +34,7 @@ int BinanceAdapter::place_market_rest(const std::string& bn_sym, const char* sid
     int qlen = snprintf(query, sizeof(query),
         "symbol=%s&side=%s&type=MARKET&quantity=%.8f&recvWindow=5000&timestamp=%llu",
         bn_sym.c_str(), side_str, qty, (unsigned long long)ts);
+    if (qlen < 0 || qlen >= (int)sizeof(query)) return -1;  // Buffer overflow protection
 
     std::string sig = sign_query(std::string(query, qlen));
     qlen += snprintf(query + qlen, sizeof(query) - qlen, "&signature=%s", sig.c_str());
@@ -63,6 +67,75 @@ int BinanceAdapter::place_market_rest(const std::string& bn_sym, const char* sid
         snprintf(out->order_id, sizeof(out->order_id), "%lld", (long long)order_id);
     rest_helpers::safe_strcpy(out->symbol, bn_sym);
     rest_helpers::safe_strcpy(out->side, side);
+
+    std::string_view exec_qty_sv, cum_quote_sv;
+    if (!doc["executedQty"].get_string().get(exec_qty_sv))
+        fast_parse::parse_double(exec_qty_sv, out->size);
+    if (!doc["cummulativeQuoteQty"].get_string().get(cum_quote_sv)) {
+        double cum_quote = 0.0;
+        fast_parse::parse_double(cum_quote_sv, cum_quote);
+        out->price = (out->size > 0) ? cum_quote / out->size : 0.0;
+    }
+    out->ts_local = tsc_cycles();
+    return 0;
+}
+
+// =============================================================================
+// Prebuilt Order Execution (Ultra-low latency path)
+// =============================================================================
+// Eliminates snprintf and std::string allocation overhead (~380ns per order)
+// Uses pre-built query templates with fast timestamp/quantity injection
+int BinanceAdapter::place_market_prebuilt(PrebuiltOrder* order, double qty,
+                                           venue_fill_t* out) {
+    // 1. Get timestamp (~5ns via cached server time)
+    uint64_t ts = server_time_ms();
+
+    // 2. Assemble query with quantity and timestamp (~20ns)
+    order->assemble(qty, ts);
+
+    // 3. Get query as string_view for signing
+    std::string_view query = order->query_for_signing();
+
+    // 4. Sign query (~50ns HMAC, zero allocation)
+    std::string_view sig = sign_query_view(query);
+
+    // 5. Append signature to query buffer (~10ns)
+    order->append_signature(sig);
+
+    // 6. Build URL (still uses snprintf - could optimize later)
+    char url[768];
+    snprintf(url, sizeof(url), "%s/api/v3/order?%s",
+             state_.rest_url.c_str(), order->query_buf);
+
+    // 7. Optional: log payload (disabled in production)
+    if (order_payload_log::enabled()) {
+        std::string_view full_query = order->full_query();
+        std::string redacted = order_payload_log::redact_query_params(full_query, {"signature"});
+        std::string payload = std::string("/api/v3/order?") + redacted;
+        order_payload_log::log("binance", "rest_prebuilt", payload, "market");
+    }
+
+    // 8. Send HTTP request
+    std::vector<std::string> headers = {api_header_};
+    HttpResponse resp;
+    if (http_post(url, headers, "", resp, hft_order_options()) != 0 || resp.status != 200) {
+        if (resp.status == 429) backoff_on_429();
+        return -1;
+    }
+    decay_backoff();
+
+    // 9. Parse response
+    auto& parser = fast_json::get_dom_parser();
+    padded_string padded(resp.body);
+    dom::element doc;
+    if (parser.parse(padded).get(doc)) return -1;
+
+    out->venue_id = state_.venue_id;
+    int64_t order_id = 0;
+    if (!doc["orderId"].get_int64().get(order_id))
+        snprintf(out->order_id, sizeof(out->order_id), "%lld", (long long)order_id);
+    rest_helpers::safe_strcpy(out->symbol, std::string(order->symbol));
+    rest_helpers::safe_strcpy(out->side, order->side);
 
     std::string_view exec_qty_sv, cum_quote_sv;
     if (!doc["executedQty"].get_string().get(exec_qty_sv))
@@ -163,10 +236,15 @@ int BinanceAdapter::place_market_impl(const char* symbol, const char* side,
                 return 0;
             }
         }
-        state_.ws_orders_fallback.fetch_add(1, std::memory_order_relaxed);
+        state_.conn_stats.ws_orders_fallback.fetch_add(1, std::memory_order_relaxed);
     }
 
-    // REST fallback
+    // REST fallback - try prebuilt first for lower latency (~380ns faster)
+    PrebuiltOrder* prebuilt = get_prebuilt(bn_sym, side_str);
+    if (prebuilt) {
+        return place_market_prebuilt(prebuilt, adj_qty, out);
+    }
+    // Standard REST path (for symbols without prebuilt templates)
     return place_market_rest(bn_sym, side, adj_qty, out);
 }
 
@@ -189,6 +267,7 @@ int BinanceAdapter::place_limit_impl(const char* symbol, const char* side,
     int qlen = snprintf(query, sizeof(query),
         "symbol=%s&side=%s&type=LIMIT&timeInForce=GTC&quantity=%.8f&price=%.8f&recvWindow=5000&timestamp=%llu",
         bn_sym.c_str(), side_str, adj_qty, price, (unsigned long long)ts);
+    if (qlen < 0 || qlen >= (int)sizeof(query)) return -1;
 
     std::string sig = sign_query(std::string(query, qlen));
     qlen += snprintf(query + qlen, sizeof(query) - qlen, "&signature=%s", sig.c_str());
@@ -247,6 +326,7 @@ int BinanceAdapter::place_limit_tif_rest(const std::string& bn_sym, const char* 
     int qlen = snprintf(query, sizeof(query),
         "symbol=%s&side=%s&type=LIMIT&timeInForce=%s&quantity=%.8f&price=%.8f&recvWindow=5000&timestamp=%llu",
         bn_sym.c_str(), side_str, tif, qty, price, (unsigned long long)ts);
+    if (qlen < 0 || qlen >= (int)sizeof(query)) return -1;
 
     std::string sig = sign_query(std::string(query, qlen));
     qlen += snprintf(query + qlen, sizeof(query) - qlen, "&signature=%s", sig.c_str());
@@ -438,6 +518,7 @@ int BinanceAdapter::cancel_order_impl(const char* order_id) {
     int qlen = snprintf(query, sizeof(query),
         "symbol=%s&orderId=%s&recvWindow=5000&timestamp=%llu",
         symbol.c_str(), oid.c_str(), (unsigned long long)ts);
+    if (qlen < 0 || qlen >= (int)sizeof(query)) return -1;
     std::string sig = sign_query(std::string(query, qlen));
     qlen += snprintf(query + qlen, sizeof(query) - qlen, "&signature=%s", sig.c_str());
 
@@ -533,12 +614,12 @@ async_order_t* BinanceAdapter::place_market_async_impl(const char* symbol, const
         return nullptr;
     }
 
-    if (feed_stale(5000)) {
+    if (feed_stale(params::venues::binance::STALE_TIMEOUT_MS)) {
         emit_error("async order rejected: stale feed");
         return nullptr;
     }
 
-    if (!check_drift(5000)) {
+    if (!check_drift(params::venues::binance::RECV_WINDOW_MS)) {
         emit_error("async order rejected: clock drift");
         return nullptr;
     }

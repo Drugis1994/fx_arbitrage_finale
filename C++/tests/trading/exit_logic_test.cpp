@@ -40,7 +40,6 @@ int main()
     int end_ccy = 2;    // ETH
     double fee_bps = 10.0;
     double holding_btc = 0.1;  // We're holding 0.1 BTC
-    double fee_bps = 10.0;
 
     printf("Scenario: Stuck after Leg 1\n");
     printf("  Route:    USDT → BTC → ETH → USDT\n");

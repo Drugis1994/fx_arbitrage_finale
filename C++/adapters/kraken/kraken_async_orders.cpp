@@ -3,8 +3,9 @@
 
 #include "kraken_adapter.h"
 #include "./kraken_out_ws.h"
-#include "json_helpers.h"
-#include "rest_helpers.h"
+#include "parsing/json_helpers.h"
+#include "http/rest_helpers.h"
+#include "config/params.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 
@@ -98,7 +99,7 @@ async_order_t* KrakenAdapter::place_market_async_impl(const char* symbol, const 
         return nullptr;
     }
 
-    if (feed_stale(5000)) {
+    if (feed_stale(params::venues::kraken::STALE_TIMEOUT_MS)) {
         emit_error("async order rejected: stale feed");
         return nullptr;
     }
@@ -112,10 +113,10 @@ async_order_t* KrakenAdapter::place_market_async_impl(const char* symbol, const 
         auto it = state_.books.find(kr_sym);
         if (it != state_.books.end() && it->second && it->second->is_ready()) {
             const auto& book = it->second->front();
-            if (strcmp(side, "buy") == 0 && !book.asks.empty()) {
-                ref_price = book.asks.begin()->first;
-            } else if (strcmp(side, "sell") == 0 && !book.bids.empty()) {
-                ref_price = book.bids.begin()->first;
+            if (strcmp(side, "buy") == 0 && !book.asks_empty()) {
+                ref_price = book.best_ask();
+            } else if (strcmp(side, "sell") == 0 && !book.bids_empty()) {
+                ref_price = book.best_bid();
             }
         }
     }
@@ -216,7 +217,7 @@ async_order_t* KrakenAdapter::place_ioc_async_impl(const char* symbol, const cha
         return nullptr;
     }
 
-    if (feed_stale(5000)) {
+    if (feed_stale(params::venues::kraken::STALE_TIMEOUT_MS)) {
         emit_error("async ioc rejected: stale feed");
         return nullptr;
     }

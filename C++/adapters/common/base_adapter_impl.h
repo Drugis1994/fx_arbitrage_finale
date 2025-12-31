@@ -172,6 +172,10 @@ namespace adapter {
                                             venue_depth_level_t *asks, size_t *na, size_t max) { \
         return static_cast<AdapterClass*>(self->state)->get_depth_snapshot(sym, bids, nb, asks, na, max); \
     } \
+    /* T3 Fast Path: Get adapter state for pre-computed FlatOrderbook access */ \
+    static void* prefix##_get_adapter_state(venue_stream_t *self) { \
+        return &static_cast<AdapterClass*>(self->state)->get_state(); \
+    } \
     /* Destroy */ \
     static void prefix##_destroy(venue_stream_t *self) { \
         auto *a = static_cast<AdapterClass*>(self->state); \
@@ -227,6 +231,7 @@ namespace adapter {
         stream->get_open_orders = prefix##_get_open_orders; \
         stream->submit_depth_image = prefix##_submit_depth_image; \
         stream->get_depth_snapshot = prefix##_get_depth_snapshot; \
+        stream->get_adapter_state = prefix##_get_adapter_state; \
         stream->destroy = prefix##_destroy; \
     } while(0)
 

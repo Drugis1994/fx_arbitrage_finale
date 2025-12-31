@@ -1,7 +1,8 @@
 #include "bybit_ws_api.h"
-#include "../adapters/common/ws_client_async.h"
-#include "../adapters/common/http_client.h"
+#include "../adapters/common/websocket/ws_client_async.h"
+#include "../adapters/common/http/http_client.h"
 #include "../adapters/common/auth/hmac_sha256.h"
+#include "../adapters/common/parsing/fast_parser.h"
 #include <nlohmann/json.hpp>
 #include <simdjson.h>
 #include <chrono>
@@ -234,12 +235,13 @@ void BybitWsApi::send_request(const std::string& op,
 }
 
 void BybitWsApi::on_message(std::string_view msg) {
-    // Use simdjson for fast parsing
+    // Use simdjson for fast parsing (zero-allocation via thread-local buffer)
     auto& parser = get_simdjson_parser();
-    padded_string padded(msg.data(), msg.size());
+    auto& ws_buf = fast_json::get_ws_buffer();
+    const char* buf = ws_buf.prepare(msg);
 
     ondemand::document doc;
-    if (parser.iterate(padded).get(doc) != SUCCESS) {
+    if (parser.iterate(buf, msg.size(), msg.size() + SIMDJSON_PADDING).get(doc) != SUCCESS) {
         fprintf(stderr, "BybitWsApi: simdjson parse error\n");
         return;
     }

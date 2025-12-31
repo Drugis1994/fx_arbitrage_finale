@@ -22,7 +22,7 @@
 #include "execution/order_executor.h"
 #include "logging/trade_log.h"
 #include "utils/logger.h"
-#include "execution/exit_executor.h"
+// exit_executor.h removed - now using burst_unwind_executor for unwinding
 
 // Venue health check (implemented in Run.cpp)
 extern "C" bool venue_is_healthy(int venue_id);

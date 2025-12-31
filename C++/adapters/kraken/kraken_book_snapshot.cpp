@@ -2,7 +2,7 @@
 // Split from kraken_adapter.cpp for modularity
 
 #include "kraken_adapter.h"
-#include "fast_parser.h"
+#include "parsing/fast_parser.h"
 
 using namespace simdjson;
 

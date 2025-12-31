@@ -71,9 +71,8 @@ struct AdapterTraits<KrakenAdapter> {
     static constexpr const char* default_rest_url = "https://api.kraken.com";
     static constexpr const char* default_ws_url = "wss://ws.kraken.com";
     // Kraken rate limit: 15 units max, 0.33 units/sec decay (starter tier)
-    // To avoid rate limit errors, wait ~3 seconds between private API calls
-    static constexpr int default_rate_limit = 1;   // 1 request per second (conservative)
-    static constexpr int default_rate_burst = 2;   // Minimal burst to reduce initial load
+    static constexpr int default_rate_limit = params::venues::kraken::RATE_LIMIT;
+    static constexpr int default_rate_burst = params::venues::kraken::RATE_BURST;
 };
 
 } // namespace adapter

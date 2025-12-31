@@ -29,19 +29,29 @@ struct pair_arb_result
     int buy_venue_id;           // Venue to buy on (has cheaper ask)
     int sell_venue_id;          // Venue to sell on (has higher bid)
 
-    double buy_price;           // Ask price on buy venue
-    double sell_price;          // Bid price on sell venue
+    double buy_price;           // Ask price on buy venue (VWAP after depth walk)
+    double sell_price;          // Bid price on sell venue (VWAP after depth walk)
 
     uint64_t buy_ts_ns;         // Timestamp of buy quote
     uint64_t sell_ts_ns;        // Timestamp of sell quote
 
-    double quantity;            // Size to trade
+    double quantity;            // Size to trade (dynamically sized based on depth)
     double gross_spread_bps;    // Raw spread before fees
     double net_spread_bps;      // Spread after fees
-    double pnl;                 // Expected profit
+    double pnl;                 // Expected profit in quote currency
 
     double buy_fee_bps;         // Fee on buy side
     double sell_fee_bps;        // Fee on sell side
+
+    // =========================================================================
+    // DEPTH & SIZING METADATA (set by depth verifier)
+    // =========================================================================
+    double buy_depth_available;   // Total depth available on buy side (asks)
+    double sell_depth_available;  // Total depth available on sell side (bids)
+    double bottleneck_depth;      // min(buy_depth, sell_depth) - limiting factor
+    double expected_pnl_usd;      // bottleneck_depth * net_margin for priority scoring
+    double lot_size;              // Lot size used for rounding
+    int depth_verified;           // 1 = verified through L2 depth walk, 0 = L1 only
 };
 
 // Find cross-venue pair arbitrage opportunities

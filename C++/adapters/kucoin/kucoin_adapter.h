@@ -51,8 +51,8 @@ struct AdapterTraits<KucoinAdapter> {
     static constexpr const char* venue_key = VENUE_KUCOIN;
     static constexpr const char* default_rest_url = "https://api.kucoin.com";
     static constexpr const char* default_ws_url = "";  // Fetched via bullet endpoint
-    static constexpr int default_rate_limit = 10;
-    static constexpr int default_rate_burst = 20;
+    static constexpr int default_rate_limit = params::venues::kucoin::RATE_LIMIT;
+    static constexpr int default_rate_burst = params::venues::kucoin::RATE_BURST;
 };
 
 } // namespace adapter

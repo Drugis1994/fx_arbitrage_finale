@@ -16,14 +16,14 @@
 #include "utils/logger.h"
 #include "utils/timer.h"
 #include "utils/math_utils.h"
-#include "http_client.h"
+#include "http/http_client.h"
 #include "order_event_bus.h"
 #include "../order_event_bus/order_event_bus_core.h"
-#include "ws_client_async.h"
-#include "fast_parser.h"
+#include "websocket/ws_client_async.h"
+#include "parsing/fast_parser.h"
 #include "symbol_cache.h"
-#include "flat_orderbook.h"
-#include "hft_orderbook.h"
+#include "orderbook/flat_orderbook.h"
+#include "orderbook/hft_orderbook.h"
 #include "async_order_pool.h"
 
 // Modular components
@@ -81,7 +81,9 @@ protected:
     std::thread rest_async_thread_;
 
     // Object pool for async_order_t - eliminates heap allocation overhead
-    AsyncOrderPool<8> order_pool_;
+    // Size 16: Handles up to 16 concurrent async orders before heap fallback
+    // (Triangle arb = 3 orders × 5 venues = 15 max concurrent)
+    AsyncOrderPool<16> order_pool_;
 
     // CRTP helper
     Derived& derived() { return static_cast<Derived&>(*this); }
@@ -220,7 +222,7 @@ protected:
             return;
         }
         new_ev.venue_id = state_.order_bus_id;
-        new_ev.ts_local = ev.ts_ns_local;
+        new_ev.ts_local = tsc_cycles();  // Use current time in cycles
 
         // Convert event type (adapter -> order_bus)
         switch (ev.type) {
@@ -550,7 +552,7 @@ public:
             if (it == state_.books.end() || !it->second) {
                 return 0.0;  // No book data available
             }
-            book_ptr = it->second.get();
+            book_ptr = it->second;
         }
         // Read lock-free from HftOrderBook
         hft::TopLevels top;
@@ -603,8 +605,8 @@ public:
 
         if ((local_count & 0x3FF) == 0) [[unlikely]] {
             // Flush batched updates to atomics
-            state_.msg_count.fetch_add(local_count, std::memory_order_relaxed);
-            state_.last_activity_ns.store(local_ts, std::memory_order_relaxed);
+            state_.conn_stats.msg_count.fetch_add(local_count, std::memory_order_relaxed);
+            state_.conn_stats.last_activity_ns.store(local_ts, std::memory_order_relaxed);
             state_.health.on_success();  // Batch health update too
             local_count = 0;
 
@@ -737,7 +739,7 @@ public:
     }
 
     bool feed_stale(uint64_t stale_timeout_ms) {
-        uint64_t last = state_.last_activity_ns.load(std::memory_order_relaxed);
+        uint64_t last = state_.conn_stats.last_activity_ns.load(std::memory_order_relaxed);
         if (last == 0) return false;
         uint64_t age_ms = (mono_ns_fast() - last) / 1000000ULL;
         if (age_ms > stale_timeout_ms) {
@@ -812,9 +814,14 @@ public:
         }
 
         // Build symbol cache with pre-resolved indices for zero-string hot path
+        // PRE-ALLOCATE BOOKS: O(1) hot path access via books_vec[instrument_id]
         {
             std::lock_guard<std::mutex> lock(state_.sub_mtx);
             state_.subscribed_symbols.clear();
+
+            // Pre-allocate all books upfront for O(1) hot path access
+            state_.preallocate_books(n_symbols);
+
             for (size_t i = 0; i < n_symbols; ++i) {
                 std::string canonical = sym_to_canonical(symbols[i]);
                 std::string venue_sym = derived().symbol_to_venue(canonical);
@@ -838,6 +845,8 @@ public:
                     log_warn(Traits::name, "sym_cache_full", "capacity=%zu symbol=%s",
                              state_.sym_cache.capacity(), canonical.c_str());
                 } else {
+                    // Link pre-allocated book to symbol for backward-compat lookup
+                    state_.link_book_to_symbol(static_cast<int32_t>(i), venue_sym);
                     log_event(Traits::name, "cache_add", "%s -> %s (id=%d, i0=%d, j0=%d, resolved=%d)",
                               canonical.c_str(), venue_sym.c_str(), static_cast<int>(i),
                               i0, j0, resolved);
@@ -979,7 +988,7 @@ public:
     // =========================================================================
     int is_connected() const { return state_.running.load() ? 1 : 0; }
     venue_conn_status_t get_status() const { return state_.status.load(); }
-    uint64_t last_activity_ns() const { return state_.last_activity_ns.load(); }
+    uint64_t last_activity_ns() const { return state_.conn_stats.last_activity_ns.load(); }
 
     // Venue health status (for graceful degradation)
     int get_health_score() const { return state_.health.score.load(std::memory_order_relaxed); }
@@ -998,8 +1007,8 @@ public:
     }
 
     double messages_per_sec() const {
-        uint64_t count = state_.msg_count.load();
-        uint64_t start = state_.msg_count_start.load();
+        uint64_t count = state_.conn_stats.msg_count.load();
+        uint64_t start = state_.conn_stats.msg_count_start.load();
         uint64_t elapsed = mono_ns_fast() - start;
         if (elapsed == 0) return 0.0;
         return static_cast<double>(count) / (static_cast<double>(elapsed) / 1e9);

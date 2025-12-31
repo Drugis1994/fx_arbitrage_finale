@@ -2,6 +2,8 @@
 // AdapterTraits - CRTP trait template for exchange adapters
 // Extracted from base_adapter.h for better organization
 
+#include "config/params.h"
+
 namespace adapter {
 
 // =============================================================================

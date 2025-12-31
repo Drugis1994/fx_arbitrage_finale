@@ -41,14 +41,15 @@ static constexpr size_t CACHE_LINE = 64;   // x86_64, other ARM
 // Lock-Free Order Handle Pool (~50ns vs ~200-500ns for new/delete)
 // =============================================================================
 
-static constexpr size_t ORDER_HANDLE_POOL_SIZE = 32;  // Support up to 10 bots × 3 legs
+static constexpr size_t ORDER_HANDLE_POOL_SIZE = 64;  // Support up to 20 bots × 3 legs (doubled from 32)
 
 struct alignas(CACHE_LINE) PooledOrderHandle {
     order_handle_t handle;
 };
 
 static PooledOrderHandle g_handle_pool[ORDER_HANDLE_POOL_SIZE];
-alignas(CACHE_LINE) static std::atomic<uint64_t> g_handle_pool_free{(1ULL << ORDER_HANDLE_POOL_SIZE) - 1};
+// Note: (1ULL << 64) - 1 is UB, use ~0ULL for 64 bits (all bits set = all handles free)
+alignas(CACHE_LINE) static std::atomic<uint64_t> g_handle_pool_free{~0ULL};
 
 // Pool statistics
 alignas(CACHE_LINE) static std::atomic<uint64_t> g_pool_hits{0};
@@ -123,6 +124,44 @@ static void pool_release_handle(order_handle_t* handle) noexcept {
     fprintf(stderr, "order_executor: WARNING releasing handle with unknown origin\n");
     delete handle;
 }
+
+// =============================================================================
+// Lock-Free AsyncExecContext Pool (similar to order handle pool)
+// =============================================================================
+
+// Internal context for async order completion (defined here for pool usage)
+struct AsyncExecContext {
+    order_handle_t* handle;
+    order_async_cb callback;
+    void* user;
+    order_request_t request;  // Copy for slippage calc
+    bool from_heap = false;   // Track if heap-allocated (pool miss fallback)
+};
+
+static constexpr size_t ASYNC_CTX_POOL_SIZE = 32;
+
+struct alignas(CACHE_LINE) PooledAsyncContext {
+    AsyncExecContext ctx;
+};
+
+// Note: Can't static-init array of incomplete type, so we do lazy init
+static PooledAsyncContext* g_ctx_pool = nullptr;
+alignas(CACHE_LINE) static std::atomic<uint32_t> g_ctx_pool_free{0xFFFFFFFF};  // 32 bits = 32 slots
+
+// Pool statistics
+alignas(CACHE_LINE) static std::atomic<uint64_t> g_ctx_pool_hits{0};
+alignas(CACHE_LINE) static std::atomic<uint64_t> g_ctx_pool_misses{0};
+
+static void ctx_pool_init() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        g_ctx_pool = new PooledAsyncContext[ASYNC_CTX_POOL_SIZE]();
+    });
+}
+
+// Forward declare for pool functions (defined after AsyncExecContext)
+static AsyncExecContext* ctx_pool_acquire();
+static void ctx_pool_release(AsyncExecContext* ctx);
 
 // =============================================================================
 // Statistics (lock-free counters, cache-line aligned to prevent false sharing)
@@ -428,13 +467,60 @@ const char* order_get_last_error(void) {
     return g_last_error;
 }
 
-// Internal context for async order completion
-struct AsyncExecContext {
-    order_handle_t* handle;
-    order_async_cb callback;
-    void* user;
-    order_request_t request;  // Copy for slippage calc
-};
+// AsyncExecContext pool acquire/release (struct defined earlier for pool usage)
+static AsyncExecContext* ctx_pool_acquire() {
+    ctx_pool_init();
+
+    uint32_t mask = g_ctx_pool_free.load(std::memory_order_acquire);
+    while (mask != 0) {
+        int slot = __builtin_ctz(mask);
+        uint32_t bit = 1u << slot;
+        uint32_t new_mask = mask & ~bit;
+
+        if (g_ctx_pool_free.compare_exchange_weak(mask, new_mask,
+                                                   std::memory_order_acquire,
+                                                   std::memory_order_relaxed)) {
+            g_ctx_pool_hits.fetch_add(1, std::memory_order_relaxed);
+            auto* ctx = &g_ctx_pool[slot].ctx;
+            ctx->from_heap = false;
+            return ctx;
+        }
+    }
+
+    // Pool exhausted, fall back to heap
+    g_ctx_pool_misses.fetch_add(1, std::memory_order_relaxed);
+    auto* ctx = new AsyncExecContext{};
+    ctx->from_heap = true;
+    return ctx;
+}
+
+static void ctx_pool_release(AsyncExecContext* ctx) {
+    if (!ctx) return;
+
+    if (ctx->from_heap) {
+        delete ctx;
+        return;
+    }
+
+    // Check if from pool
+    if (g_ctx_pool) {
+        intptr_t base = reinterpret_cast<intptr_t>(g_ctx_pool);
+        intptr_t addr = reinterpret_cast<intptr_t>(ctx);
+        intptr_t offset = addr - base;
+
+        if (offset >= 0 && offset < static_cast<intptr_t>(sizeof(PooledAsyncContext) * ASYNC_CTX_POOL_SIZE)) {
+            size_t slot = offset / sizeof(PooledAsyncContext);
+            if (slot < ASYNC_CTX_POOL_SIZE) {
+                uint32_t bit = 1u << slot;
+                g_ctx_pool_free.fetch_or(bit, std::memory_order_release);
+                return;
+            }
+        }
+    }
+
+    // Unknown origin fallback
+    delete ctx;
+}
 
 // Internal callback invoked when venue order completes
 static void on_venue_order_complete(async_order_t* venue_order, void* ctx_ptr) {
@@ -459,7 +545,7 @@ static void on_venue_order_complete(async_order_t* venue_order, void* ctx_ptr) {
             if (ctx->callback) {
                 ctx->callback(&result, ctx->handle, ctx->user);
             }
-            delete ctx;
+            ctx_pool_release(ctx);
             return;
         }
 
@@ -503,7 +589,7 @@ static void on_venue_order_complete(async_order_t* venue_order, void* ctx_ptr) {
         ctx->callback(&result, ctx->handle, ctx->user);
     }
 
-    delete ctx;
+    ctx_pool_release(ctx);
 }
 
 order_handle_t* order_execute_async(
@@ -571,8 +657,12 @@ order_handle_t* order_execute_async(
     handle->valid_qty = valid_qty;
     handle->submit_ns = ticks_now_ns();
 
-    // Create async context
-    auto* ctx = new AsyncExecContext{handle, cb, user, *req};
+    // Create async context (from pool to avoid heap allocation)
+    auto* ctx = ctx_pool_acquire();
+    ctx->handle = handle;
+    ctx->callback = cb;
+    ctx->user = user;
+    ctx->request = *req;
 
     // Submit to venue
     g_orders_sent.fetch_add(1, std::memory_order_relaxed);
@@ -593,7 +683,7 @@ order_handle_t* order_execute_async(
 
         default:
             g_last_error = "Order type not supported for async";
-            delete ctx;
+            ctx_pool_release(ctx);
             pool_release_handle(handle);
             return nullptr;
     }
@@ -601,7 +691,7 @@ order_handle_t* order_execute_async(
     if (!venue_order) {
         g_last_error = "Venue rejected async order";
         g_orders_failed.fetch_add(1, std::memory_order_relaxed);
-        delete ctx;
+        ctx_pool_release(ctx);
         pool_release_handle(handle);
         return nullptr;
     }

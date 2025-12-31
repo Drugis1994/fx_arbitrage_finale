@@ -4,6 +4,7 @@
 
 #include <string_view>
 #include <cstdint>
+#include "config/params.h"
 
 namespace adapter {
 
@@ -43,10 +44,6 @@ struct VenueConfig {
     const char* ws_ping_payload;
     int ws_ping_interval_sec;
 
-    // Default fees (bps) - used when API fails
-    double default_maker_fee_bps;
-    double default_taker_fee_bps;
-
     // Rate limiting
     int rest_rate_per_sec;
     int ws_rate_per_sec;
@@ -76,10 +73,8 @@ constexpr VenueConfig VENUE_CONFIGS[] = {
         .ws_public_url = "wss://stream.binance.com:9443/ws",
         .ws_private_url = "wss://stream.binance.com:9443/ws",
         .ws_ping_payload = "",
-        .ws_ping_interval_sec = 180,
-        .default_maker_fee_bps = 10.0,
-        .default_taker_fee_bps = 10.0,
-        .rest_rate_per_sec = 20,
+        .ws_ping_interval_sec = params::venues::binance::WS_PING_SEC,
+        .rest_rate_per_sec = params::venues::binance::RATE_LIMIT,
         .ws_rate_per_sec = 5,
         .auth_type = VenueConfig::AuthType::HmacSha256,
         .fee_maker_path = "makerCommission",
@@ -97,10 +92,8 @@ constexpr VenueConfig VENUE_CONFIGS[] = {
         .ws_public_url = "wss://ws.okx.com:8443/ws/v5/public",
         .ws_private_url = "wss://ws.okx.com:8443/ws/v5/private",
         .ws_ping_payload = "ping",
-        .ws_ping_interval_sec = 25,
-        .default_maker_fee_bps = 8.0,
-        .default_taker_fee_bps = 10.0,
-        .rest_rate_per_sec = 20,
+        .ws_ping_interval_sec = params::venues::okx::WS_PING_SEC,
+        .rest_rate_per_sec = params::venues::okx::RATE_LIMIT,
         .ws_rate_per_sec = 20,
         .auth_type = VenueConfig::AuthType::HmacSha256Base64,
         .fee_maker_path = "data[0].maker",
@@ -118,10 +111,8 @@ constexpr VenueConfig VENUE_CONFIGS[] = {
         .ws_public_url = "wss://ws.kraken.com/v2",
         .ws_private_url = "wss://ws-auth.kraken.com/v2",
         .ws_ping_payload = R"({"method":"ping"})",
-        .ws_ping_interval_sec = 30,
-        .default_maker_fee_bps = 16.0,
-        .default_taker_fee_bps = 26.0,
-        .rest_rate_per_sec = 15,
+        .ws_ping_interval_sec = params::venues::kraken::WS_PING_SEC,
+        .rest_rate_per_sec = params::venues::kraken::RATE_LIMIT,
         .ws_rate_per_sec = 10,
         .auth_type = VenueConfig::AuthType::HmacSha256Base64,
         .fee_maker_path = "result.fees.*.fee",
@@ -139,10 +130,8 @@ constexpr VenueConfig VENUE_CONFIGS[] = {
         .ws_public_url = "wss://stream.bybit.com/v5/public/spot",
         .ws_private_url = "wss://stream.bybit.com/v5/private",
         .ws_ping_payload = R"({"op":"ping"})",
-        .ws_ping_interval_sec = 20,
-        .default_maker_fee_bps = 10.0,
-        .default_taker_fee_bps = 10.0,
-        .rest_rate_per_sec = 20,
+        .ws_ping_interval_sec = params::venues::bybit::WS_PING_SEC,
+        .rest_rate_per_sec = params::venues::bybit::RATE_LIMIT,
         .ws_rate_per_sec = 20,
         .auth_type = VenueConfig::AuthType::HmacSha256,
         .fee_maker_path = "result.list[0].makerFeeRate",
@@ -160,10 +149,8 @@ constexpr VenueConfig VENUE_CONFIGS[] = {
         .ws_public_url = "wss://advanced-trade-ws.coinbase.com",
         .ws_private_url = "wss://advanced-trade-ws.coinbase.com",
         .ws_ping_payload = "",
-        .ws_ping_interval_sec = 30,
-        .default_maker_fee_bps = 40.0,
-        .default_taker_fee_bps = 60.0,
-        .rest_rate_per_sec = 10,
+        .ws_ping_interval_sec = params::venues::coinbase::WS_PING_SEC,
+        .rest_rate_per_sec = params::venues::coinbase::RATE_LIMIT,
         .ws_rate_per_sec = 8,
         .auth_type = VenueConfig::AuthType::Ed25519,
         .fee_maker_path = "fee_tier.maker_fee_rate",
@@ -181,10 +168,8 @@ constexpr VenueConfig VENUE_CONFIGS[] = {
         .ws_public_url = "wss://api.gateio.ws/ws/v4/",
         .ws_private_url = "wss://api.gateio.ws/ws/v4/",
         .ws_ping_payload = "",
-        .ws_ping_interval_sec = 30,
-        .default_maker_fee_bps = 10.0,
-        .default_taker_fee_bps = 10.0,
-        .rest_rate_per_sec = 10,
+        .ws_ping_interval_sec = params::venues::gateio::WS_PING_SEC,
+        .rest_rate_per_sec = params::venues::gateio::RATE_LIMIT,
         .ws_rate_per_sec = 10,
         .auth_type = VenueConfig::AuthType::HmacSha256,
         .fee_maker_path = "maker_fee",
@@ -202,10 +187,8 @@ constexpr VenueConfig VENUE_CONFIGS[] = {
         .ws_public_url = "",  // Dynamic - requires bullet endpoint
         .ws_private_url = "",
         .ws_ping_payload = R"({"type":"ping"})",
-        .ws_ping_interval_sec = 30,
-        .default_maker_fee_bps = 10.0,
-        .default_taker_fee_bps = 10.0,
-        .rest_rate_per_sec = 10,
+        .ws_ping_interval_sec = params::venues::kucoin::WS_PING_SEC,
+        .rest_rate_per_sec = params::venues::kucoin::RATE_LIMIT,
         .ws_rate_per_sec = 10,
         .auth_type = VenueConfig::AuthType::HmacSha256Base64,
         .fee_maker_path = "data.makerFeeRate",
@@ -239,14 +222,6 @@ inline VenueId venue_id_from_name(std::string_view name) {
 
 inline const char* venue_name(int venue_id) {
     return get_venue_config(venue_id).name;
-}
-
-inline double venue_default_maker_fee(int venue_id) {
-    return get_venue_config(venue_id).default_maker_fee_bps;
-}
-
-inline double venue_default_taker_fee(int venue_id) {
-    return get_venue_config(venue_id).default_taker_fee_bps;
 }
 
 } // namespace adapter

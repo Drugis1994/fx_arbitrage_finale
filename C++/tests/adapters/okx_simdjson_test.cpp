@@ -1,7 +1,7 @@
 // okx_simdjson_test.cpp - Test simdjson parsing for OKX adapter
 // Refactored to use common test harness (~100 lines, down from 281)
 
-#include "common/simdjson_test_harness.h"
+#include "simdjson_test_harness.h"
 
 using namespace simdjson;
 using namespace simdjson_harness;

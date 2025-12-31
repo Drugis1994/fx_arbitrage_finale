@@ -1,6 +1,6 @@
 #include "okx_in_ws.h"
 #include "okx_adapter.h"
-#include "fast_parser.h"
+#include "parsing/fast_parser.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 
@@ -22,9 +22,10 @@ void OkxWsIn::handle_message(OkxAdapter& adapter, std::string_view msg) {
     }
 
     auto& parser = fast_json::get_dom_parser();
-    padded_string padded(msg.data(), msg.size());
+    auto& ws_buf = fast_json::get_ws_buffer();
+    const char* buf = ws_buf.prepare(msg);
     dom::element doc;
-    if (parser.parse(padded).get(doc)) [[unlikely]] return;
+    if (parser.parse(buf, msg.size()).get(doc)) [[unlikely]] return;
 
     // Check for event/op (subscription response)
     std::string_view event;
@@ -170,15 +171,15 @@ void OkxWsIn::handle_message(OkxAdapter& adapter, std::string_view msg) {
         }
         bool is_snapshot = (action == "snapshot" || channel == "books5");
 
-        // HOT PATH FIX: Minimize mutex scope to only map lookup (~10ns vs ~200ns)
-        // HftOrderBook is lock-free (double-buffer + seqlock), mutex only protects map access
-        // Uses transparent hash - string_view lookup without allocation
-        hft::HftOrderBook* book_ptr;
-        {
+        // HOT PATH: O(1) book access via instrument_id - NO LOCK, NO HASH
+        hft::HftOrderBook* book_ptr = nullptr;
+        if (entry) [[likely]] {
+            book_ptr = adapter.state_.get_book_fast(entry->instrument_id);
+        }
+        if (!book_ptr) [[unlikely]] {
             std::lock_guard<std::mutex> lock(adapter.state_.books_mtx);
             book_ptr = &adapter.state_.get_or_create_book(inst_id);
         }
-        // Mutex released - rest is lock-free via HftOrderBook's double-buffer
         auto& book = *book_ptr;
 
         {
@@ -206,8 +207,7 @@ void OkxWsIn::handle_message(OkxAdapter& adapter, std::string_view msg) {
 
                 // Clear book on snapshot
                 if (is_snapshot) [[unlikely]] {
-                    back.bids.clear();
-                    back.asks.clear();
+                    back.clear();
                 }
 
                 uint64_t last_seq_id = back.update_id;
@@ -227,8 +227,7 @@ void OkxWsIn::handle_message(OkxAdapter& adapter, std::string_view msg) {
                             std::string_view sv;
                             if (!(*it).get_string().get(sv)) fast_parse::parse_double(sv, px); ++it;
                             if (!(*it).get_string().get(sv)) fast_parse::parse_double(sv, qty);
-                            if (qty == 0.0) back.bids.erase(px);
-                            else back.bids[px] = qty;
+                            back.set_bid(px, qty);  // SoA: handles qty=0 as erase
                         }
                     }
                     auto asks = item["asks"].get_array();
@@ -240,8 +239,7 @@ void OkxWsIn::handle_message(OkxAdapter& adapter, std::string_view msg) {
                             std::string_view sv;
                             if (!(*it).get_string().get(sv)) fast_parse::parse_double(sv, px); ++it;
                             if (!(*it).get_string().get(sv)) fast_parse::parse_double(sv, qty);
-                            if (qty == 0.0) back.asks.erase(px);
-                            else back.asks[px] = qty;
+                            back.set_ask(px, qty);  // SoA: handles qty=0 as erase
                         }
                     }
 
@@ -258,12 +256,12 @@ void OkxWsIn::handle_message(OkxAdapter& adapter, std::string_view msg) {
                 // Read updated book for quote emission
                 const auto& updated = book.front();
                 if (adapter.state_.cb_quote && updated.ready &&
-                    !updated.bids.empty() && !updated.asks.empty()) [[likely]] {
+                    !updated.bids_empty() && !updated.asks_empty()) [[likely]] {
                     adapter.init_quote(quote, inst_id, entry);
-                    quote.bid = updated.bids.begin()->first;
-                    quote.bid_size = updated.bids.begin()->second;
-                    quote.ask = updated.asks.begin()->first;
-                    quote.ask_size = updated.asks.begin()->second;
+                    quote.bid = updated.best_bid();
+                    quote.bid_size = updated.best_bid_size();
+                    quote.ask = updated.best_ask();
+                    quote.ask_size = updated.best_ask_size();
                     quote.ts_local = tsc_cycles();
                     emit_quote = true;
                 }

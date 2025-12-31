@@ -3,13 +3,13 @@
 
 #include "bybit_adapter.h"
 #include "base_adapter_impl.h"
-#include "http_client.h"
-#include "http_helpers.h"
-#include "simdjson_helpers.h"
-#include "fast_parser.h"
+#include "http/http_client.h"
+#include "http/http_helpers.h"
+#include "parsing/simdjson_helpers.h"
+#include "parsing/fast_parser.h"
 #include "fee_loader.h"
-#include "time_sync.h"
-#include "fast_format.h"
+#include "utilities/time_sync.h"
+#include "parsing/fast_format.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 #include "./bybit_in_ws.h"
@@ -139,8 +139,21 @@ void BybitAdapter::load_exchange_info(const std::vector<std::string>& symbols) {
             m.price_tick = fast_json::dom_get_double_str(price_filter, "tickSize");
         }
         state_.meta[sym] = m;
+
+        // Initialize prebuilt orders for this symbol (both Buy and Sell)
+        int qty_prec = 0;
+        if (m.lot_step > 0.0) {
+            double step = m.lot_step;
+            while (step < 1.0 && qty_prec < 8) {
+                step *= 10.0;
+                qty_prec++;
+            }
+        }
+        symbol_prebuilts_.init_symbol(sym.c_str(), "Buy", qty_prec, m.lot_step, 0.0);
+        symbol_prebuilts_.init_symbol(sym.c_str(), "Sell", qty_prec, m.lot_step, 0.0);
     }
-    log_event("bybit", "metadata_loaded", "n=%zu", state_.meta.size());
+    log_event("bybit", "metadata_loaded", "n=%zu prebuilts=%zu",
+              state_.meta.size(), symbol_prebuilts_.size());
 }
 
 void BybitAdapter::load_trading_fees() {

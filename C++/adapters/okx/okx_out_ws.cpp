@@ -1,7 +1,11 @@
 #include "okx_out_ws.h"
 #include "utils/logger.h"
+#include "infra/cpu_affinity.h"
 
 namespace adapter {
+
+// IO thread role counter - starts at 3 (0=ingestion, 1=engine, 2=execution, 3+=IO)
+static std::atomic<int> s_io_thread_role{3};
 
 OkxWsOut::OkxWsOut(const std::string& api_key,
                    const std::string& api_secret,
@@ -20,6 +24,10 @@ void OkxWsOut::ensure_ioc() {
     work_ = std::make_unique<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>>(
         ioc_->get_executor());
     io_thread_ = std::thread([this]() {
+        // Best-effort CPU pinning: IO threads use roles 3+ (E-cores on Apple Silicon)
+        int role = s_io_thread_role.fetch_add(1, std::memory_order_relaxed);
+        cpu_pin_latency_critical(role);
+
         running_.store(true, std::memory_order_relaxed);
         try {
             ioc_->run();

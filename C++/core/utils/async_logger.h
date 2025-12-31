@@ -100,7 +100,7 @@ inline void copy_str(char* dst, size_t dst_sz, const char* src) noexcept {
 inline void emit(const char* level, const char* venue, const char* event,
                  const char* fmt, va_list args) noexcept {
     log_entry_t entry{};
-    entry.ts_ms = timer::wall_ms_fast();  // ~3ns vs ~50-200ns for system_clock
+    entry.ts_ms = timer::mono_ns_fast() / timer::NS_PER_MS;  // ~5ns TSC-based
 
     copy_str(entry.level, sizeof(entry.level), level);
     copy_str(entry.venue, sizeof(entry.venue), venue ? venue : "?");

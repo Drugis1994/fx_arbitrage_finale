@@ -1,6 +1,6 @@
 #include "kucoin_in_ws.h"
 #include "kucoin_adapter.h"
-#include "fast_parser.h"
+#include "parsing/fast_parser.h"
 #include "utils/timer.h"
 
 #include <simdjson.h>
@@ -18,9 +18,10 @@ void KucoinWsIn::handle_message(KucoinAdapter& adapter, std::string_view msg) {
     }
 
     auto& parser = fast_json::get_dom_parser();
-    padded_string padded(msg.data(), msg.size());
+    auto& ws_buf = fast_json::get_ws_buffer();
+    const char* buf = ws_buf.prepare(msg);
     dom::element doc;
-    auto parse_result = parser.parse(padded);
+    auto parse_result = parser.parse(buf, msg.size());
     if (parse_result.error()) [[unlikely]] return;
     doc = parse_result.value();
 
@@ -154,11 +155,11 @@ void KucoinWsIn::handle_message(KucoinAdapter& adapter, std::string_view msg) {
                 book.clear();
             } else {
                 auto& back = book.begin_write();
-                back.bids.clear();
-                back.asks.clear();
+                back.clear();
 
-                auto process_side = [](dom::array& arr, auto& book_side) {
-                    for (dom::element lvl : arr) {
+                auto bids_result = data["bids"];
+                if (!bids_result.error() && bids_result.is_array()) [[likely]] {
+                    for (dom::element lvl : bids_result.get_array().value()) {
                         if (!lvl.is_array()) continue;
                         dom::array level_arr = lvl.get_array().value();
                         if (level_arr.size() < 2) continue;
@@ -167,31 +168,34 @@ void KucoinWsIn::handle_message(KucoinAdapter& adapter, std::string_view msg) {
                         auto qty_elem = level_arr.at(1);
                         if (px_elem.is_string()) fast_parse::parse_double(px_elem.get_string().value(), px);
                         if (qty_elem.is_string()) fast_parse::parse_double(qty_elem.get_string().value(), qty);
-                        if (qty > 0.0) book_side[px] = qty;
+                        if (qty > 0.0) back.set_bid(px, qty);
                     }
-                };
-
-                auto bids_result = data["bids"];
-                if (!bids_result.error() && bids_result.is_array()) [[likely]] {
-                    dom::array bids_arr = bids_result.get_array().value();
-                    process_side(bids_arr, back.bids);
                 }
                 auto asks_result = data["asks"];
                 if (!asks_result.error() && asks_result.is_array()) [[likely]] {
-                    dom::array asks_arr = asks_result.get_array().value();
-                    process_side(asks_arr, back.asks);
+                    for (dom::element lvl : asks_result.get_array().value()) {
+                        if (!lvl.is_array()) continue;
+                        dom::array level_arr = lvl.get_array().value();
+                        if (level_arr.size() < 2) continue;
+                        double px = 0.0, qty = 0.0;
+                        auto px_elem = level_arr.at(0);
+                        auto qty_elem = level_arr.at(1);
+                        if (px_elem.is_string()) fast_parse::parse_double(px_elem.get_string().value(), px);
+                        if (qty_elem.is_string()) fast_parse::parse_double(qty_elem.get_string().value(), qty);
+                        if (qty > 0.0) back.set_ask(px, qty);
+                    }
                 }
                 back.ready = true;
                 if (have_seq_end) back.update_id = seq_end;
                 book.end_write();
 
                 const auto& updated = book.front();
-                if (adapter.state_.cb_quote && !updated.bids.empty() && !updated.asks.empty()) [[likely]] {
+                if (adapter.state_.cb_quote && !updated.bids_empty() && !updated.asks_empty()) [[likely]] {
                     adapter.init_quote(quote, sym_sv, entry);
-                    quote.bid = updated.bids.begin()->first;
-                    quote.bid_size = updated.bids.begin()->second;
-                    quote.ask = updated.asks.begin()->first;
-                    quote.ask_size = updated.asks.begin()->second;
+                    quote.bid = updated.best_bid();
+                    quote.bid_size = updated.best_bid_size();
+                    quote.ask = updated.best_ask();
+                    quote.ask_size = updated.best_ask_size();
                     quote.ts_local = tsc_cycles();
                     emit_quote = true;
                 }

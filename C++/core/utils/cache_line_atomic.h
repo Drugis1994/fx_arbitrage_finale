@@ -34,19 +34,22 @@ public:
     CacheLineAtomic() : value{} {}
     explicit CacheLineAtomic(T v) : value{v} {}
 
-    T load(std::memory_order order = std::memory_order_seq_cst) const noexcept {
+    // OPTIMIZED DEFAULTS: Most uses are statistics counters that don't need
+    // sequential consistency. Callers requiring stronger ordering should
+    // explicitly specify it. Changed from seq_cst (2024-12-31).
+    T load(std::memory_order order = std::memory_order_acquire) const noexcept {
         return value.load(order);
     }
-    void store(T v, std::memory_order order = std::memory_order_seq_cst) noexcept {
+    void store(T v, std::memory_order order = std::memory_order_release) noexcept {
         value.store(v, order);
     }
-    T fetch_add(T arg, std::memory_order order = std::memory_order_seq_cst) noexcept {
+    T fetch_add(T arg, std::memory_order order = std::memory_order_relaxed) noexcept {
         return value.fetch_add(arg, order);
     }
-    T fetch_sub(T arg, std::memory_order order = std::memory_order_seq_cst) noexcept {
+    T fetch_sub(T arg, std::memory_order order = std::memory_order_relaxed) noexcept {
         return value.fetch_sub(arg, order);
     }
-    T exchange(T desired, std::memory_order order = std::memory_order_seq_cst) noexcept {
+    T exchange(T desired, std::memory_order order = std::memory_order_acq_rel) noexcept {
         return value.exchange(desired, order);
     }
     bool compare_exchange_weak(T& expected, T desired,

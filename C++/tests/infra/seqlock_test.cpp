@@ -1,5 +1,5 @@
 #include "seqlock.h"
-#include "common/test_framework.h"
+#include "test_framework.h"
 #include <assert.h>
 #include <thread>
 #include <vector>

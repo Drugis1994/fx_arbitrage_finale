@@ -141,15 +141,18 @@ static bool test_simd_overflow_integration() {
         alignas(32) double p2[4] = {1e154, 1.0, 1.0, 1.0};
         alignas(32) double p3[4] = {1e154, 1.0, 1.0, 1.0};
         alignas(32) double fees[4] = {1.0, 1.0, 1.0, 1.0};
-        alignas(32) double fin[4], edge[4], pnl[4];
+        alignas(32) double edge[4], pnl[4];
 
         double start_qty = 1e10;
-        double start_qty_recip = 1.0 / start_qty;
 
-        int mask = simd_tri_simulate_4x(start_qty, start_qty_recip, fees, p1, p2, p3, fin, edge, pnl);
+        int mask = simd_tri_simulate_4x(start_qty, fees, p1, p2, p3, edge, pnl);
 
         // Index 0: 1e10 * 1e154 * 1e154 * 1e154 = 1e472 >> DBL_MAX, so Inf
         // Index 1,2,3: 1e10 * 1 * 1 * 1 = 1e10, finite
+        // Note: fin = pnl + start_qty
+        double fin[4];
+        for (int i = 0; i < 4; i++) fin[i] = pnl[i] + start_qty;
+
         bool idx0_is_inf = !std::isfinite(fin[0]);
         bool idx123_finite = std::isfinite(fin[1]) && std::isfinite(fin[2]) && std::isfinite(fin[3]);
 
@@ -165,12 +168,11 @@ static bool test_simd_overflow_integration() {
         alignas(32) double p2[4] = {1e154, 1e154, 1e154, 1e154};
         alignas(32) double p3[4] = {1e154, 1e154, 1e154, 1e154};
         alignas(32) double fees[4] = {1.0, 1.0, 1.0, 1.0};
-        alignas(32) double fin[4], edge[4], pnl[4];
+        alignas(32) double edge[4], pnl[4];
 
         double start_qty = 1e10;
-        double start_qty_recip = 1.0 / start_qty;
 
-        int mask = simd_tri_simulate_4x(start_qty, start_qty_recip, fees, p1, p2, p3, fin, edge, pnl);
+        int mask = simd_tri_simulate_4x(start_qty, fees, p1, p2, p3, edge, pnl);
 
         bool pass = (mask == 0);
         printf("  All overflow: mask=%d (expect 0) %s\n", mask, pass ? "PASS" : "FAIL");
@@ -183,12 +185,11 @@ static bool test_simd_overflow_integration() {
         alignas(32) double p2[4] = {0.999, 0.998, 0.997, 0.996};
         alignas(32) double p3[4] = {1.000, 1.001, 1.002, 1.003};
         alignas(32) double fees[4] = {FEE_MULT_3LEG, FEE_MULT_3LEG, FEE_MULT_3LEG, FEE_MULT_3LEG};
-        alignas(32) double fin[4], edge[4], pnl[4];
+        alignas(32) double edge[4], pnl[4];
 
         double start_qty = 1000.0;
-        double start_qty_recip = 1.0 / start_qty;
 
-        int mask = simd_tri_simulate_4x(start_qty, start_qty_recip, fees, p1, p2, p3, fin, edge, pnl);
+        int mask = simd_tri_simulate_4x(start_qty, fees, p1, p2, p3, edge, pnl);
 
         bool pass = (mask == 0b1111);
         printf("  Normal values: mask=%d (expect 15) %s\n", mask, pass ? "PASS" : "FAIL");
@@ -240,10 +241,12 @@ int main() {
         }
 
         // SIMD results - expects RECIPROCALS for leg1 and leg2
-        alignas(32) double simd_fin[4], simd_edge[4], simd_pnl[4];
+        alignas(32) double simd_edge[4], simd_pnl[4];
         alignas(32) double fees[4] = {FEE_MULT_3LEG, FEE_MULT_3LEG, FEE_MULT_3LEG, FEE_MULT_3LEG};
-        double start_qty_recip = 1.0 / start_qty;
-        int simd_valid = simd_tri_simulate_4x(start_qty, start_qty_recip, fees, recip1, recip2, bid3, simd_fin, simd_edge, simd_pnl);
+        int simd_valid = simd_tri_simulate_4x(start_qty, fees, recip1, recip2, bid3, simd_edge, simd_pnl);
+        // Compute fin from pnl (fin = pnl + start_qty)
+        double simd_fin[4];
+        for (int i = 0; i < 4; i++) simd_fin[i] = simd_pnl[i] + start_qty;
 
         // Scalar results - using correct tri-arb formula with fees:
         // qty_mid = start / leg1_ask

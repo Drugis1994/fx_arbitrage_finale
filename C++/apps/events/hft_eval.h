@@ -8,6 +8,7 @@
 // Forward declarations
 namespace health { class HealthChecker; }
 namespace health { class MetricsExporter; }
+namespace strategies::pair_arb { struct PairArbCache; }
 
 namespace hft_eval {
 
@@ -39,6 +40,19 @@ void set_runtime_ctx(runtime_ctx* ctx);
 
 // Get the runtime context
 runtime_ctx* get_runtime_ctx();
+
+// =============================================================================
+// Pair Arb T3 Fast Path (set by Run.cpp before connecting venues)
+// =============================================================================
+
+// Enable/disable pair arb in hot path
+extern bool g_pair_arb_enabled;
+
+// Set the pair arb cache for T3 fast path
+void set_pair_arb_cache(strategies::pair_arb::PairArbCache* cache);
+
+// Get the pair arb cache
+strategies::pair_arb::PairArbCache* get_pair_arb_cache();
 
 // =============================================================================
 // Event Callbacks (attached to venue streams)

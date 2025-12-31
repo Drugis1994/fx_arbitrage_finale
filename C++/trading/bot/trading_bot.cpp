@@ -214,7 +214,7 @@ int trading_bot_try_execute(TradingBot *bot, const result_t *r, uint64_t now_ns)
     }
 
     if (trading_bot_start_triangle_async(bot, mid_idx, end_idx,
-                                         r->leg1_inverted, r->leg2_inverted, r->leg3_inverted,
+                                         result_leg1_inverted(r), result_leg2_inverted(r), result_leg3_inverted(r),
                                          r->route_id, edge_bps))
         return 1;
 

@@ -8,9 +8,10 @@
  */
 
 #include "../ws_base.h"
-#include "auth/hmac_sha256.h"
+#include "auth/hmac_ultra.h"
 #include "order_event_bus_okx.h"
 #include "utils/logger.h"
+#include "config/params.h"
 
 #include <simdjson.h>
 
@@ -23,7 +24,7 @@ struct OkxOutputConfig : adapter::WsOutputConfig {
     OkxOutputConfig() {
         venue_id = 2;
         ws_url = "wss://ws.okx.com:8443/ws/v5/private";
-        ping_interval_sec = 25;
+        ping_interval_sec = params::venues::okx::WS_PING_SEC;
     }
 };
 

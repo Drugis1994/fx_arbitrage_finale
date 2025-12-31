@@ -3,11 +3,12 @@
 // NOT for external use - include engine.h for public API
 
 #include "engine/engine.h"
-#include "engine/matrix.h"
+// NOTE: matrix.h removed - engine uses dedicated ask_recip/bid_direct arrays
+// matrix.h is still used by runtime's venue_book for external price queries
 #include "utils/ringbuffer.h"
 #include "engine/routes.h"
 #include "seqlock.h"
-#include "utils/cache_line_atomic.h"
+#include "utils/cache_line_atomic.h"  // For g_producer_spin_limit
 #include "utils/ticks.h"
 #include "utils/fast_math.h"
 #include "utils/math_utils.h"
@@ -137,9 +138,13 @@ struct engine_t {
     // === HOT PATH: Tight venue_id array ===
     int *venue_ids;
 
-    matrix_t mat;
+    // NOTE: matrix_t mat removed - was redundant storage
+    // Hot path uses ask_recip/bid_direct via ask_rows/bid_rows
+    // Saved: 2 × N² × 8 bytes (14KB for 30 currencies)
     routes_t routes;
-    seqlock_t matrix_lock;
+    // OPTIMIZATION: Cache-line align seqlock to prevent false sharing with adjacent fields
+    // Multiple readers poll this lock - alignment reduces cache coherency traffic
+    alignas(64) seqlock_t matrix_lock;
 
     // === COLD PATH: Metadata for result building ===
     // Optimization: Reduced from 32-byte to 16-byte alignment (saves 50% memory)
@@ -152,12 +157,15 @@ struct engine_t {
 
     price_cell_t *cells;
 
-    // Allocation sizes for proper huge_free cleanup
+    // Allocation sizes for proper huge_free/numa_free cleanup
     size_t price_arr_size;
     size_t venue_arr_size;
     size_t cells_arr_size;
+    bool use_numa_alloc;  // Track if NUMA allocation was used for cleanup
 
-    std::atomic<bool> running;
+    // OPTIMIZATION: Cache-line align control flags to prevent false sharing
+    // Engine thread polls running flag in tight loop - separate from other fields
+    alignas(64) std::atomic<bool> running;
     std::thread thread;
 
     std::atomic<uint64_t> tick_seq;
@@ -170,15 +178,18 @@ struct engine_t {
     tick_rb_t tick_rb;
     result_rb_t result_rb;
 
-    // Stats: cache-line padded atomics
-    CacheLineAtomic<uint64_t> ticks_received{0};
-    CacheLineAtomic<uint64_t> ticks_dropped{0};
-    CacheLineAtomic<uint64_t> results_emitted{0};
-    CacheLineAtomic<uint64_t> results_dropped{0};
-    CacheLineAtomic<uint64_t> tick_rb_highwater{0};
-    CacheLineAtomic<uint64_t> result_rb_highwater{0};
-    CacheLineAtomic<uint64_t> venue_rejections{0};
-    CacheLineAtomic<uint64_t> stale_ticks_seen{0};
+    // Stats: Single-writer counters (no atomics needed)
+    // Producer-side stats (engine_push_tick caller):
+    alignas(64) uint64_t ticks_received{0};
+    uint64_t ticks_dropped{0};
+    uint64_t tick_rb_highwater{0};
+    // Engine-thread stats (eval/emit):
+    alignas(64) uint64_t results_emitted{0};
+    uint64_t results_dropped{0};
+    uint64_t result_rb_highwater{0};
+    uint64_t venue_rejections{0};
+    uint64_t stale_ticks_seen{0};
+    // NOTE: Sync/async modes are mutually exclusive - no concurrent writes
 
     // Fee configuration
     double fee_mult;
@@ -248,10 +259,10 @@ void get_leg_meta(const engine_t *e, int a0, int b0, leg_view *out);
 bool update_matrix_cell(engine_t *e, int i0, int j0, int venue_id,
                         double bid, double ask, uint64_t ts_ns);
 
-// Build result_t from leg data
+// Build result_t from leg data (fin removed - can be computed as start_qty * (1 + edge))
 void build_result(result_t *r, engine_t *e, int route_id, int mid0, int end0,
                   const leg_view &l1, const leg_view &l2, const leg_view &l3,
-                  double fin, double edge, double pnl, uint64_t ts);
+                  double edge, double pnl, uint64_t ts);
 
 // Emit result to ring buffer
 bool emit_result(engine_t *e, const result_t &r);

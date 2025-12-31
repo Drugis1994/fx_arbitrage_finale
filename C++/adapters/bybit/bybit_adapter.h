@@ -7,6 +7,8 @@
 #include "auth/hmac_fast.h"
 #include "venue/venue_symbol_normalizer.h"
 #include "bybit_ws_output.h"
+#include "bybit_prebuilt.h"
+#include "config/params.h"
 #include <simdjson.h>
 #include <mutex>
 #include <memory>
@@ -57,7 +59,7 @@ private:
     // REST Safety Contract: mutex for all REST methods (see venue_types.h)
     mutable std::mutex rest_mutex_;
 
-    int recv_window_{5000};
+    int recv_window_{params::venues::bybit::RECV_WINDOW_MS};
 
     // Pre-keyed HMAC signer (~130ns vs ~1.7μs)
     mutable auth::HmacSha256Signer hmac_signer_;
@@ -74,6 +76,17 @@ private:
     // REST fallback implementations
     int place_market_rest(const std::string& bb_sym, const char* side, double qty, venue_fill_t* out);
     bool parse_ws_fill(const std::string& response, const std::string& bb_sym, const char* side, venue_fill_t* out);
+
+    // Symbol-indexed prebuilt order cache for production use
+    BybitPrebuiltCache symbol_prebuilts_;
+
+    // Get prebuilt order for a symbol/side (nullptr if not initialized)
+    BybitPrebuiltOrder* get_prebuilt(const std::string& bb_symbol, const char* side) {
+        return symbol_prebuilts_.get(bb_symbol, side);
+    }
+
+    // REST order execution with prebuilt template (~200ns faster per order)
+    int place_market_prebuilt(BybitPrebuiltOrder* order, double qty, venue_fill_t* out);
 };
 
 template<>
@@ -82,8 +95,8 @@ struct AdapterTraits<BybitAdapter> {
     static constexpr const char* venue_key = VENUE_BYBIT;
     static constexpr const char* default_rest_url = "https://api.bybit.com";
     static constexpr const char* default_ws_url = "wss://stream.bybit.com/v5/public/spot";
-    static constexpr int default_rate_limit = 10;
-    static constexpr int default_rate_burst = 20;
+    static constexpr int default_rate_limit = params::venues::bybit::RATE_LIMIT;
+    static constexpr int default_rate_burst = params::venues::bybit::RATE_BURST;
 };
 
 } // namespace adapter

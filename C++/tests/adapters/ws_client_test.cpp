@@ -5,7 +5,7 @@
 #include <atomic>
 #include <vector>
 #include <algorithm>
-#include "../adapters/common/ws_client.h"
+#include "../adapters/common/websocket/ws_client.h"
 
 using Clock = std::chrono::high_resolution_clock;
 

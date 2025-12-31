@@ -13,7 +13,7 @@
 #include <vector>
 #include <algorithm>
 #include <numeric>
-#include "../adapters/common/http_client.h"
+#include "../adapters/common/http/http_client.h"
 #include "../infra/http_pool.h"
 
 using Clock = std::chrono::high_resolution_clock;

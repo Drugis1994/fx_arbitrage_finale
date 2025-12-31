@@ -51,7 +51,12 @@ static struct {
     double cycles_per_ns;      // Conversion factor
     double ns_per_cycle;       // Inverse conversion
     uint64_t overhead_cycles;  // tsc_now() call overhead
+    uint64_t ns_per_cycle_q32; // Fixed-point Q32.32 for fast inline conversion
 } g_tsc = {};
+
+// Exported for inline access from hot path (set during tsc_init)
+// Usage: ns = (cycles * g_tsc_ns_per_cycle_q32) >> 32
+uint64_t g_tsc_ns_per_cycle_q32 = 0;
 
 // Get wall clock time in nanoseconds
 static uint64_t wallclock_ns(void) {
@@ -99,6 +104,11 @@ static int calibrate_tsc_frequency(void) {
     g_tsc.frequency_hz = (tsc_delta * 1000000000ULL) / wall_delta;
     g_tsc.cycles_per_ns = (double)tsc_delta / (double)wall_delta;
     g_tsc.ns_per_cycle = (double)wall_delta / (double)tsc_delta;
+
+    // Fixed-point Q32.32: multiply by 2^32 for integer-only conversion
+    // Hot path: ns = (cycles * ns_per_cycle_q32) >> 32
+    g_tsc.ns_per_cycle_q32 = (uint64_t)(g_tsc.ns_per_cycle * 4294967296.0);  // 2^32
+    g_tsc_ns_per_cycle_q32 = g_tsc.ns_per_cycle_q32;  // Export for inline access
 
     return 0;
 }
@@ -175,4 +185,12 @@ bool tsc_available(void) {
 
 uint64_t tsc_overhead_cycles(void) {
     return g_tsc.overhead_cycles;
+}
+
+double tsc_ns_per_cycle(void) {
+    return g_tsc.ns_per_cycle;
+}
+
+uint64_t tsc_ns_per_cycle_q32_get(void) {
+    return g_tsc.ns_per_cycle_q32;
 }

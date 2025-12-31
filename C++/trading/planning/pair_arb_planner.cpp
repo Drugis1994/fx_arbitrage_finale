@@ -55,12 +55,20 @@ size_t plan_pair_arbitrage(const runtime_ctx *rt,
         if (slash_pos == std::string::npos)
             continue;
 
-        std::string from_ccy = pair_str.substr(0, slash_pos);
-        std::string to_ccy = pair_str.substr(slash_pos + 1);
+        // Stack buffers - avoids heap allocation from substr()
+        // Currency symbols are typically 3-6 chars (BTC, USDT, etc.)
+        char from_buf[16], to_buf[16];
+        size_t from_len = (slash_pos < sizeof(from_buf) - 1) ? slash_pos : sizeof(from_buf) - 1;
+        size_t to_len = pair_str.size() - slash_pos - 1;
+        to_len = (to_len < sizeof(to_buf) - 1) ? to_len : sizeof(to_buf) - 1;
+        std::memcpy(from_buf, pair_str.data(), from_len);
+        from_buf[from_len] = '\0';
+        std::memcpy(to_buf, pair_str.data() + slash_pos + 1, to_len);
+        to_buf[to_len] = '\0';
 
         // Find currency indices - O(1) hash lookup instead of O(n) linear search
-        int from_idx = runtime_get_ccy_index(rt, from_ccy.c_str());
-        int to_idx = runtime_get_ccy_index(rt, to_ccy.c_str());
+        int from_idx = runtime_get_ccy_index(rt, from_buf);
+        int to_idx = runtime_get_ccy_index(rt, to_buf);
 
         if (from_idx < 0 || to_idx < 0)
             continue;
@@ -107,7 +115,7 @@ size_t plan_pair_arbitrage(const runtime_ctx *rt,
             if (cfg.max_age_ms > 0 && age_ms > cfg.max_age_ms) [[unlikely]]
                 continue;
 
-            if (!(bid > 0.0 && exchange_ask > 0.0) || !std::isfinite(bid) || !std::isfinite(exchange_ask)) [[unlikely]]
+            if (!(bid > 0.0 && exchange_ask > 0.0) || !fast_isfinite(bid) || !fast_isfinite(exchange_ask)) [[unlikely]]
                 continue;
 
             // Pre-compute fee multiplier (avoids redundant lookup in O(n²) comparison loop)

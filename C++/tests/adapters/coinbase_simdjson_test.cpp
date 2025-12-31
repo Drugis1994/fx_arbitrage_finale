@@ -1,7 +1,7 @@
 // coinbase_simdjson_test.cpp - Test simdjson parsing for Coinbase adapter
 // Refactored to use common test harness (~160 lines, down from 365)
 
-#include "common/simdjson_test_harness.h"
+#include "simdjson_test_harness.h"
 
 using namespace simdjson;
 using namespace simdjson_harness;

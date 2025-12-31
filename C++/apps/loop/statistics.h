@@ -25,6 +25,7 @@ extern std::atomic<uint64_t> g_opportunities_dropped;
 // Latency tracking
 extern std::atomic<uint64_t> g_latency_sum_ns;
 extern std::atomic<uint64_t> g_latency_count;
+// Separate cache lines for min/max to avoid false sharing (alignas on definition in .cpp)
 extern std::atomic<uint64_t> g_latency_max_ns;
 extern std::atomic<uint64_t> g_latency_min_ns;
 extern std::atomic<uint64_t> g_latency_buckets[8];
@@ -57,6 +58,16 @@ extern std::atomic<uint64_t> g_ioc_last_heartbeat_ns;
 
 // Pair arb counter
 extern std::atomic<uint64_t> g_pair_arb_found;
+
+// T3 Fast Path metrics
+extern std::atomic<uint64_t> g_t3_signals_verified;      // Signals that passed SIMD verification
+extern std::atomic<uint64_t> g_t3_signals_rejected;      // Signals rejected by SIMD verification
+extern std::atomic<uint64_t> g_t3_queue_latency_sum_ns;  // Sum of queue-to-verify latencies
+extern std::atomic<uint64_t> g_t3_queue_latency_count;   // Count for averaging
+extern std::atomic<uint64_t> g_t3_queue_latency_max_ns;  // Max queue latency observed
+extern std::atomic<uint64_t> g_t3_verify_latency_sum_ns; // Sum of SIMD verify latencies
+extern std::atomic<uint64_t> g_t3_verify_latency_count;  // Count for averaging
+extern std::atomic<uint64_t> g_t3_queue_depth_max;       // Max queue depth observed
 
 // Route stats
 extern int g_venue_index_by_id[MAX_VENUE_STATS];

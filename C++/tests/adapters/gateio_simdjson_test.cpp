@@ -1,7 +1,7 @@
 // gateio_simdjson_test.cpp - Test simdjson parsing for Gate.io adapter
 // Refactored to use common test harness (~95 lines, down from 294)
 
-#include "common/simdjson_test_harness.h"
+#include "simdjson_test_harness.h"
 
 using namespace simdjson;
 using namespace simdjson_harness;

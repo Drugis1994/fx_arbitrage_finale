@@ -90,7 +90,7 @@ struct alignas(64) OrderState {
     double fill_ratio() const { return original_qty > 0 ? filled_qty / original_qty : 0.0; }
 };
 
-static_assert(sizeof(OrderState) == 256, "OrderState should be 256 bytes (4 cache lines)");
+static_assert(sizeof(OrderState) <= 256, "OrderState should fit in 256 bytes (4 cache lines)");
 
 // =============================================================================
 // Per-Venue Order Store

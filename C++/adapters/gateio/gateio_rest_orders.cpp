@@ -2,11 +2,11 @@
 // Split from gateio_adapter.cpp for modularity
 
 #include "gateio_adapter.h"
-#include "http_client.h"
-#include "http_helpers.h"
-#include "json_helpers.h"
-#include "rest_helpers.h"
-#include "fast_format.h"
+#include "http/http_client.h"
+#include "http/http_helpers.h"
+#include "parsing/json_helpers.h"
+#include "http/rest_helpers.h"
+#include "parsing/fast_format.h"
 #include "utils/logger.h"
 #include "tsc_timer.h"
 #include <nlohmann/json.hpp>

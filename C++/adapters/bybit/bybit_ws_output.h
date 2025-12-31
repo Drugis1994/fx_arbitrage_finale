@@ -6,9 +6,10 @@
  */
 
 #include "../ws_base.h"
-#include "auth/hmac_sha256.h"
+#include "auth/hmac_ultra.h"
 #include "order_event_bus_bybit.h"
 #include "utils/logger.h"
+#include "config/params.h"
 
 #include <simdjson.h>
 
@@ -18,7 +19,7 @@ struct BybitOutputConfig : adapter::WsOutputConfig {
     BybitOutputConfig() {
         venue_id = 3;
         ws_url = "wss://stream.bybit.com/v5/private";
-        ping_interval_sec = 20;
+        ping_interval_sec = params::venues::bybit::WS_PING_SEC;
     }
 };
 

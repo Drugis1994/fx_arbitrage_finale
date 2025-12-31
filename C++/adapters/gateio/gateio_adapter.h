@@ -44,8 +44,8 @@ struct AdapterTraits<GateioAdapter> {
     static constexpr const char* venue_key = VENUE_GATEIO;
     static constexpr const char* default_rest_url = "https://api.gateio.ws";
     static constexpr const char* default_ws_url = "wss://api.gateio.ws/ws/v4/";
-    static constexpr int default_rate_limit = 10;
-    static constexpr int default_rate_burst = 20;
+    static constexpr int default_rate_limit = params::venues::gateio::RATE_LIMIT;
+    static constexpr int default_rate_burst = params::venues::gateio::RATE_BURST;
 };
 
 } // namespace adapter

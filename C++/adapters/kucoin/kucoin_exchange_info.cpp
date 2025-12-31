@@ -2,10 +2,10 @@
 // Split from kucoin_adapter.cpp for modularity
 
 #include "kucoin_adapter.h"
-#include "http_client.h"
-#include "http_helpers.h"
-#include "json_helpers.h"
-#include "fast_format.h"
+#include "http/http_client.h"
+#include "http/http_helpers.h"
+#include "parsing/json_helpers.h"
+#include "parsing/fast_format.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 #include "utils/units.h"

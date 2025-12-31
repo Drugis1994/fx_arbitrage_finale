@@ -4,7 +4,7 @@
 // ============================================================================
 // Provides unified huge page allocation with transparent fallback:
 // - Linux: Explicit 2MB huge pages (MAP_HUGETLB), fallback to THP (MADV_HUGEPAGE)
-// - macOS: Standard aligned allocation (Apple Silicon has 16KB pages, good enough)
+// - macOS: mlock'd aligned allocation (prevents page faults in hot path)
 //
 // Benefits: Reduces TLB misses by ~10x for large matrices (n > 100 currencies)
 // Risk: Medium - requires CAP_IPC_LOCK or vm.nr_hugepages on Linux
@@ -18,6 +18,9 @@
 #ifdef __linux__
 #include <sys/mman.h>
 #include <unistd.h>
+#elif defined(__APPLE__)
+#include <sys/mman.h>
+#include <mach/mach.h>
 #endif
 
 // Allocation statistics for monitoring
@@ -25,9 +28,11 @@ struct HugePageStats {
     size_t total_allocated;     // Total bytes allocated
     size_t huge_page_bytes;     // Bytes in explicit huge pages
     size_t thp_advised_bytes;   // Bytes with THP advice (may not be honored)
+    size_t mlock_bytes;         // Bytes locked in RAM (macOS)
     size_t regular_bytes;       // Bytes in regular pages
     int huge_page_count;        // Number of explicit huge page allocations
     int thp_advised_count;      // Number of THP-advised allocations
+    int mlock_count;            // Number of mlock'd allocations (macOS)
     int regular_count;          // Number of regular allocations
 };
 
@@ -35,9 +40,11 @@ struct HugePageStats {
 namespace huge_pages_detail {
     inline std::atomic<size_t> g_huge_bytes{0};
     inline std::atomic<size_t> g_thp_bytes{0};
+    inline std::atomic<size_t> g_mlock_bytes{0};
     inline std::atomic<size_t> g_regular_bytes{0};
     inline std::atomic<int> g_huge_count{0};
     inline std::atomic<int> g_thp_count{0};
+    inline std::atomic<int> g_mlock_count{0};
     inline std::atomic<int> g_regular_count{0};
 }
 
@@ -45,6 +52,7 @@ namespace huge_pages_detail {
 constexpr size_t HUGE_PAGE_SIZE = 2 * 1024 * 1024;  // 2MB
 constexpr size_t HUGE_PAGE_THRESHOLD = 2 * 1024 * 1024;  // Use huge pages for >= 2MB
 constexpr size_t THP_THRESHOLD = 512 * 1024;  // Use THP advice for >= 512KB
+constexpr size_t MLOCK_THRESHOLD = 128 * 1024;  // Use mlock for >= 128KB on macOS (covers price matrices)
 
 // Allocate with huge pages if available, fallback to THP, then aligned
 // alignment: Must be power of 2, typically 64 for cache-line alignment
@@ -92,6 +100,28 @@ inline void* huge_alloc(size_t size, size_t alignment = 64) {
         }
         // Fall through to standard allocation
     }
+
+#elif defined(__APPLE__)
+    // macOS Strategy: mlock for large allocations to prevent page faults in hot path
+    // Apple Silicon uses 16KB pages - no huge page support, but mlock keeps pages in RAM
+    if (size >= MLOCK_THRESHOLD) {
+        size_t aligned_size = (size + alignment - 1) & ~(alignment - 1);
+        void* ptr = std::aligned_alloc(alignment, aligned_size);
+        if (ptr) {
+            // Touch all pages first to ensure they're allocated
+            memset(ptr, 0, aligned_size);
+            // Lock in RAM - prevents page faults during hot path
+            if (mlock(ptr, aligned_size) == 0) {
+                g_mlock_bytes.fetch_add(aligned_size, std::memory_order_relaxed);
+                g_mlock_count.fetch_add(1, std::memory_order_relaxed);
+                return ptr;
+            }
+            // mlock failed (maybe hit limit), but allocation is still valid
+            g_regular_bytes.fetch_add(aligned_size, std::memory_order_relaxed);
+            g_regular_count.fetch_add(1, std::memory_order_relaxed);
+            return ptr;
+        }
+    }
 #endif
 
     // Strategy 3: Standard aligned allocation for small sizes
@@ -120,10 +150,16 @@ inline void huge_free(void* ptr, size_t size) {
         munmap(ptr, aligned_size);
         return;
     }
+#elif defined(__APPLE__)
+    // Large allocations may be mlock'd - unlock first
+    if (size >= MLOCK_THRESHOLD) {
+        size_t aligned_size = (size + 63) & ~63;
+        munlock(ptr, aligned_size);  // Ignore errors - may not have been locked
+    }
 #endif
     (void)size;
 
-    // Small allocations were aligned_alloc'd
+    // aligned_alloc'd memory
     std::free(ptr);
 }
 
@@ -142,12 +178,14 @@ inline bool huge_advise_thp(void* ptr, size_t size) {
 inline HugePageStats huge_get_stats() {
     using namespace huge_pages_detail;
     return {
-        g_huge_bytes.load() + g_thp_bytes.load() + g_regular_bytes.load(),
+        g_huge_bytes.load() + g_thp_bytes.load() + g_mlock_bytes.load() + g_regular_bytes.load(),
         g_huge_bytes.load(),
         g_thp_bytes.load(),
+        g_mlock_bytes.load(),
         g_regular_bytes.load(),
         g_huge_count.load(),
         g_thp_count.load(),
+        g_mlock_count.load(),
         g_regular_count.load()
     };
 }
@@ -157,8 +195,10 @@ inline void huge_reset_stats() {
     using namespace huge_pages_detail;
     g_huge_bytes.store(0);
     g_thp_bytes.store(0);
+    g_mlock_bytes.store(0);
     g_regular_bytes.store(0);
     g_huge_count.store(0);
     g_thp_count.store(0);
+    g_mlock_count.store(0);
     g_regular_count.store(0);
 }

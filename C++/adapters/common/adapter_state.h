@@ -15,11 +15,12 @@
 
 #include "venue/venue_stream.h"
 #include "venue/venue_types.h"
+#include "config/params.h"
 #include "utils/timer.h"
 #include "adapter_utils.h"
-#include "ws_client_async.h"
+#include "websocket/ws_client_async.h"
 #include "symbol_cache.h"
-#include "hft_orderbook.h"
+#include "orderbook/hft_orderbook.h"
 
 // Forward declarations
 struct runtime_ctx;
@@ -58,7 +59,7 @@ struct CommonState {
     std::string api_passphrase;  // Coinbase/KuCoin
     std::string ed25519_private_key;  // Binance Ed25519 signing
     bool use_fix{false};              // Use FIX API for order execution (Binance only)
-    int ws_ping_sec{30};
+    int ws_ping_sec{params::network::DEFAULT_PING_SEC};
     int depth_levels{5};
     double taker_fee_bps{0.0};
     double maker_fee_bps{0.0};
@@ -97,36 +98,110 @@ struct CommonState {
     // Order books (HFT-optimized: double-buffer + lock-free top levels)
     // - Readers never block (seqlock for top levels, atomic swap for full depth)
     // - Single writer (WS thread) updates back buffer, then swaps
-    // - Uses transparent hash for string_view lookup without allocation
-    std::unordered_map<std::string, std::unique_ptr<hft::HftOrderBook>, BookStringHash, std::equal_to<>> books;
+    //
+    // TWO ACCESS PATTERNS:
+    // 1. HOT PATH: get_book_fast(instrument_id) - O(1) direct array access, NO LOCK
+    // 2. COLD PATH: get_or_create_book(symbol) - hash lookup, requires books_mtx
+    //
+    // Memory ownership:
+    // - books_storage owns all HftOrderBook instances (vector of unique_ptr)
+    // - books_vec provides O(1) hot path access (raw pointers)
+    // - books map provides backward-compatible symbol lookup (raw pointers)
+
+    // Ownership: vector of unique_ptr owns all book instances
+    std::vector<std::unique_ptr<hft::HftOrderBook>> books_storage;
+
+    // HOT PATH: O(1) lookup by instrument_id (raw pointers into books_storage)
+    std::vector<hft::HftOrderBook*> books_vec;
+
+    // COLD PATH: symbol -> book lookup for backward compatibility
+    std::unordered_map<std::string, hft::HftOrderBook*, BookStringHash, std::equal_to<>> books;
     std::mutex books_mtx;  // Only for map access (add/find), not for book reads
 
-    // Get or create book for symbol (call under books_mtx lock)
-    // Accepts string_view for zero-allocation lookup on hot path
+    // Pre-allocate books for all subscribed symbols (call during subscription)
+    // This eliminates mutex lock and hash lookup on hot path
+    void preallocate_books(size_t n_symbols) {
+        std::lock_guard<std::mutex> lock(books_mtx);
+        books_storage.reserve(n_symbols);
+        books_vec.resize(n_symbols, nullptr);
+        for (size_t i = 0; i < n_symbols; ++i) {
+            books_storage.push_back(std::make_unique<hft::HftOrderBook>());
+            books_vec[i] = books_storage.back().get();
+        }
+    }
+
+    // Link book to symbol in map (call after preallocate_books, during subscription)
+    void link_book_to_symbol(int32_t instrument_id, std::string_view symbol) {
+        if (instrument_id >= 0 && static_cast<size_t>(instrument_id) < books_vec.size()) {
+            std::lock_guard<std::mutex> lock(books_mtx);
+            auto book_ptr = books_vec[instrument_id];
+            if (book_ptr) {
+                books[std::string(symbol)] = book_ptr;
+            }
+        }
+    }
+
+    // HOT PATH: O(1) book access by instrument_id - NO LOCK, NO HASH
+    // Returns nullptr if instrument_id is out of range or not allocated
+    [[gnu::hot, gnu::always_inline]]
+    hft::HftOrderBook* get_book_fast(int32_t instrument_id) noexcept {
+        if (__builtin_expect(instrument_id >= 0 &&
+                             static_cast<size_t>(instrument_id) < books_vec.size(), 1)) {
+            return books_vec[instrument_id];
+        }
+        return nullptr;
+    }
+
+    // =========================================================================
+    // T3 FAST PATH: Pre-computed FlatOrderbook access for SIMD verification
+    // =========================================================================
+    // O(1) access to pre-computed asks/bids for T3 pair arb verification.
+    // Eliminates: virtual dispatch, hash lookup, data copying, per-signal compute.
+    // Returns false if book not found or not ready.
+    [[gnu::hot, gnu::always_inline]]
+    bool get_flat_book_fast(int32_t instrument_id,
+                            flat_ob::FlatOrderbook& asks_out,
+                            flat_ob::FlatOrderbook& bids_out) noexcept {
+        hft::HftOrderBook* book = get_book_fast(instrument_id);
+        if (__builtin_expect(book != nullptr, 1)) {
+            return book->read_flat_book(asks_out, bids_out);
+        }
+        return false;
+    }
+
+    // COLD PATH: Get or create book for symbol (call under books_mtx lock)
+    // Accepts string_view for zero-allocation lookup
     hft::HftOrderBook& get_or_create_book(std::string_view symbol) {
         auto it = books.find(symbol);
         if (it == books.end()) [[unlikely]] {
-            it = books.emplace(std::string(symbol), std::make_unique<hft::HftOrderBook>()).first;
+            // Create new book in storage and add to both containers
+            books_storage.push_back(std::make_unique<hft::HftOrderBook>());
+            auto* book_ptr = books_storage.back().get();
+            it = books.emplace(std::string(symbol), book_ptr).first;
         }
         return *it->second;
     }
 
     // Pre-allocate and warm cache for all subscribed symbols
     // Call AFTER subscription is sent to ensure books are hot for first tick
-    // Safe: purely additive, no logic changes, worst case = slight memory overhead
+    // Now uses books_vec for O(1) access
     void warm_book_cache() {
-        std::lock_guard<std::mutex> lock(books_mtx);
-        for (const auto& sym : subscribed_symbols) {
-            // Create book if not exists
-            auto it = books.find(sym);
-            if (it == books.end()) {
-                it = books.emplace(sym, std::make_unique<hft::HftOrderBook>()).first;
+        // Warm books_vec (hot path)
+        for (auto* book : books_vec) {
+            if (book) {
+                volatile double touch = book->front().best_bid();
+                touch += book->front().best_ask();
+                (void)touch;
             }
-            // Touch memory pages to bring into cache
-            auto& book = *it->second;
-            volatile double touch = book.front().best_bid();
-            touch += book.front().best_ask();
-            (void)touch;
+        }
+        // Warm any books created via cold path (backward compat)
+        std::lock_guard<std::mutex> lock(books_mtx);
+        for (const auto& [sym, book_ptr] : books) {
+            if (book_ptr) {
+                volatile double touch = book_ptr->front().best_bid();
+                touch += book_ptr->front().best_ask();
+                (void)touch;
+            }
         }
     }
 
@@ -148,11 +223,17 @@ struct CommonState {
     // Market-data resync throttle
     std::atomic<uint64_t> last_md_resync_ns{0};
 
-    // Statistics
-    std::atomic<uint64_t> last_activity_ns{0};
-    std::atomic<uint64_t> msg_count{0};
-    std::atomic<uint64_t> msg_count_start{0};
-    std::atomic<uint64_t> ws_orders_fallback{0};  // Count of WS->REST fallbacks
+    // Statistics - CACHE OPTIMIZED
+    // Grouped into single cache-line aligned struct to prevent false sharing
+    // between msg_count updates (hot) and ws_orders_fallback (cold)
+    struct alignas(128) ConnectionStats {
+        std::atomic<uint64_t> last_activity_ns{0};
+        std::atomic<uint64_t> msg_count{0};
+        std::atomic<uint64_t> msg_count_start{0};
+        std::atomic<uint64_t> ws_orders_fallback{0};  // Count of WS->REST fallbacks
+        uint64_t _pad[4]{};  // Pad to full 128 bytes (Apple Silicon cache line)
+    };
+    ConnectionStats conn_stats;
 
     // Venue health scoring for graceful degradation
     // Cache-line aligned to prevent false sharing with other CommonState fields

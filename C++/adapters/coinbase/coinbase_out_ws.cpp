@@ -1,6 +1,6 @@
 #include "coinbase_out_ws.h"
 #include "coinbase_adapter.h"
-#include "fast_parser.h"
+#include "parsing/fast_parser.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 
@@ -147,9 +147,10 @@ void CoinbaseWsOut::stop(CoinbaseAdapter& adapter) {
 
 void CoinbaseWsOut::handle_message(CoinbaseAdapter& adapter, std::string_view msg) {
     auto& parser = fast_json::get_dom_parser();
-    padded_string padded(msg.data(), msg.size());
+    auto& ws_buf = fast_json::get_ws_buffer();
+    const char* buf = ws_buf.prepare(msg);
     dom::element doc;
-    auto parse_result = parser.parse(padded);
+    auto parse_result = parser.parse(buf, msg.size());
     if (parse_result.error()) return;
     doc = parse_result.value();
 

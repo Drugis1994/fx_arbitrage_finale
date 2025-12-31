@@ -1,11 +1,15 @@
 // binance_fix_order_executor.cpp - FIX order execution implementation
 #include "binance_fix_order_executor.h"
 #include "utils/logger.h"
+#include "infra/cpu_affinity.h"
 #include <chrono>
 #include <cstring>
 #include <future>
 
 namespace binance_fix {
+
+// IO thread role counter - starts at 3 (0=ingestion, 1=engine, 2=execution, 3+=IO)
+static std::atomic<int> s_io_thread_role{3};
 
 BinanceFixOrderExecutor::~BinanceFixOrderExecutor() {
     disconnect();
@@ -46,8 +50,12 @@ bool BinanceFixOrderExecutor::connect() {
     fix_client_ = std::make_shared<BinanceFixClient>(
         *io_ctx_, api_key_, ed25519_key_, sender_comp_id_, endpoint);
 
-    // Start IO thread
+    // Start IO thread with CPU pinning
     io_thread_ = std::thread([this]() {
+        // Best-effort CPU pinning: IO threads use roles 3+ (E-cores on Apple Silicon)
+        int role = s_io_thread_role.fetch_add(1, std::memory_order_relaxed);
+        cpu_pin_latency_critical(role);
+
         io_ctx_->run();
     });
 

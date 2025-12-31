@@ -1,6 +1,6 @@
 #include "kraken_in_ws.h"
 #include "kraken_adapter.h"
-#include "fast_parser.h"
+#include "parsing/fast_parser.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 
@@ -86,9 +86,10 @@ void KrakenWsIn::handle_message(KrakenAdapter& adapter, std::string_view msg) {
     }
 
     auto& parser = fast_json::get_dom_parser();
-    padded_string padded(msg.data(), msg.size());
+    auto& ws_buf = fast_json::get_ws_buffer();
+    const char* buf = ws_buf.prepare(msg);
     dom::element doc;
-    auto parse_result = parser.parse(padded);
+    auto parse_result = parser.parse(buf, msg.size());
     if (parse_result.error()) [[unlikely]] return;
     doc = parse_result.value();
 
@@ -210,10 +211,12 @@ void KrakenWsIn::handle_message(KrakenAdapter& adapter, std::string_view msg) {
         bool emit_depth = false;
         bool need_resync = false;
 
-        // HOT PATH FIX: Minimize mutex scope to only map lookup
-        // Uses transparent hash - string_view lookup without allocation
-        hft::HftOrderBook* book_ptr;
-        {
+        // HOT PATH: O(1) book access via instrument_id - NO LOCK, NO HASH
+        hft::HftOrderBook* book_ptr = nullptr;
+        if (entry) [[likely]] {
+            book_ptr = adapter.state_.get_book_fast(entry->instrument_id);
+        }
+        if (!book_ptr) [[unlikely]] {
             std::lock_guard<std::mutex> lock(adapter.state_.books_mtx);
             book_ptr = &adapter.state_.get_or_create_book(pair_sv);
         }
@@ -228,8 +231,36 @@ void KrakenWsIn::handle_message(KrakenAdapter& adapter, std::string_view msg) {
             bool was_ready = front.ready;
 
             auto& back = book.begin_write();
-            auto& bid_book = back.bids;
-            auto& ask_book = back.asks;
+
+            // Lambda to apply book updates using SoA interface
+            auto apply_bids = [&back](dom::array arr) {
+                for (dom::element lvl : arr) {
+                    dom::array level_arr = lvl.get_array().value();
+                    if (level_arr.size() < 2) continue;
+                    double px = 0.0, qty = 0.0;
+                    auto px_elem = level_arr.at(0);
+                    auto qty_elem = level_arr.at(1);
+                    if (px_elem.is_string()) fast_parse::parse_double(px_elem.get_string().value(), px);
+                    else if (px_elem.is_double()) px = px_elem.get_double().value();
+                    if (qty_elem.is_string()) fast_parse::parse_double(qty_elem.get_string().value(), qty);
+                    else if (qty_elem.is_double()) qty = qty_elem.get_double().value();
+                    back.set_bid(px, qty);  // SoA: handles qty=0 as erase
+                }
+            };
+            auto apply_asks = [&back](dom::array arr) {
+                for (dom::element lvl : arr) {
+                    dom::array level_arr = lvl.get_array().value();
+                    if (level_arr.size() < 2) continue;
+                    double px = 0.0, qty = 0.0;
+                    auto px_elem = level_arr.at(0);
+                    auto qty_elem = level_arr.at(1);
+                    if (px_elem.is_string()) fast_parse::parse_double(px_elem.get_string().value(), px);
+                    else if (px_elem.is_double()) px = px_elem.get_double().value();
+                    if (qty_elem.is_string()) fast_parse::parse_double(qty_elem.get_string().value(), qty);
+                    else if (qty_elem.is_double()) qty = qty_elem.get_double().value();
+                    back.set_ask(px, qty);  // SoA: handles qty=0 as erase
+                }
+            };
 
             for (size_t i = 1; i < arr_size - 2; ++i) {
                 dom::element data_elem = arr.at(i);
@@ -239,13 +270,12 @@ void KrakenWsIn::handle_message(KrakenAdapter& adapter, std::string_view msg) {
                 auto as_result = data["as"];
                 auto bs_result = data["bs"];
                 if (!as_result.error() || !bs_result.error()) [[unlikely]] {
-                    bid_book.clear();
-                    ask_book.clear();
+                    back.clear();
                     if (!as_result.error() && as_result.is_array()) {
-                        adapter.apply_book_side_ask(ask_book, as_result.get_array().value());
+                        apply_asks(as_result.get_array().value());
                     }
                     if (!bs_result.error() && bs_result.is_array()) {
-                        adapter.apply_book_side_bid(bid_book, bs_result.get_array().value());
+                        apply_bids(bs_result.get_array().value());
                     }
                     back.ready = true;
                     saw_snapshot = true;
@@ -253,12 +283,12 @@ void KrakenWsIn::handle_message(KrakenAdapter& adapter, std::string_view msg) {
 
                 auto a_result = data["a"];
                 if (!a_result.error() && a_result.is_array()) [[likely]] {
-                    adapter.apply_book_side_ask(ask_book, a_result.get_array().value());
+                    apply_asks(a_result.get_array().value());
                     saw_update = true;
                 }
                 auto b_result = data["b"];
                 if (!b_result.error() && b_result.is_array()) [[likely]] {
-                    adapter.apply_book_side_bid(bid_book, b_result.get_array().value());
+                    apply_bids(b_result.get_array().value());
                     saw_update = true;
                 }
             }
@@ -270,20 +300,19 @@ void KrakenWsIn::handle_message(KrakenAdapter& adapter, std::string_view msg) {
                 need_resync = true;
             }
             if (need_resync) {
-                bid_book.clear();
-                ask_book.clear();
+                back.clear();
                 back.ready = false;
                 back.update_id = 0;
             }
             book.end_write();
 
             const auto& updated = book.front();
-            if (!need_resync && adapter.state_.cb_quote && !updated.bids.empty() && !updated.asks.empty()) [[likely]] {
+            if (!need_resync && adapter.state_.cb_quote && !updated.bids_empty() && !updated.asks_empty()) [[likely]] {
                 adapter.init_quote(quote, pair_sv, entry);
-                quote.bid = updated.bids.begin()->first;
-                quote.bid_size = updated.bids.begin()->second;
-                quote.ask = updated.asks.begin()->first;
-                quote.ask_size = updated.asks.begin()->second;
+                quote.bid = updated.best_bid();
+                quote.bid_size = updated.best_bid_size();
+                quote.ask = updated.best_ask();
+                quote.ask_size = updated.best_ask_size();
                 quote.ts_local = tsc_cycles();
                 emit_quote = true;
             }
@@ -291,8 +320,8 @@ void KrakenWsIn::handle_message(KrakenAdapter& adapter, std::string_view msg) {
             if (!need_resync && adapter.state_.cb_depth) [[likely]] {
                 adapter.init_depth(depth, pair_sv, entry);
                 depth.is_snapshot = 0;
-                depth.n_bids = updated.bids.size();
-                depth.n_asks = updated.asks.size();
+                depth.n_bids = updated.bid_count;
+                depth.n_asks = updated.ask_count;
                 depth.ts_local = tsc_cycles();
                 emit_depth = true;
             }

@@ -1,6 +1,6 @@
 #include "bybit_in_ws.h"
 #include "bybit_adapter.h"
-#include "fast_parser.h"
+#include "parsing/fast_parser.h"
 #include "utils/timer.h"
 
 #include <simdjson.h>
@@ -18,8 +18,9 @@ void BybitWsIn::handle_message(BybitAdapter& adapter, std::string_view msg) {
     }
 
     auto& parser = fast_json::get_parser();
-    padded_string padded(msg.data(), msg.size());
-    auto doc_result = parser.iterate(padded);
+    auto& ws_buf = fast_json::get_ws_buffer();
+    const char* buf = ws_buf.prepare(msg);
+    auto doc_result = parser.iterate(buf, msg.size(), msg.size() + SIMDJSON_PADDING);
     if (doc_result.error()) [[unlikely]] return;
     auto doc = std::move(doc_result).value_unsafe();
 
@@ -77,10 +78,12 @@ void BybitWsIn::handle_message(BybitAdapter& adapter, std::string_view msg) {
             return false;
         };
 
-        // HOT PATH FIX: Minimize mutex scope to only map lookup
-        // Uses transparent hash - string_view lookup without allocation
-        hft::HftOrderBook* book_ptr;
-        {
+        // HOT PATH: O(1) book access via instrument_id - NO LOCK, NO HASH
+        hft::HftOrderBook* book_ptr = nullptr;
+        if (entry) [[likely]] {
+            book_ptr = adapter.state_.get_book_fast(entry->instrument_id);
+        }
+        if (!book_ptr) [[unlikely]] {
             std::lock_guard<std::mutex> lock(adapter.state_.books_mtx);
             book_ptr = &adapter.state_.get_or_create_book(sym_sv);
         }
@@ -106,7 +109,7 @@ void BybitWsIn::handle_message(BybitAdapter& adapter, std::string_view msg) {
                 book.clear();
             } else {
                 auto& back = book.begin_write();
-                if (is_snapshot) [[unlikely]] { back.bids.clear(); back.asks.clear(); }
+                if (is_snapshot) [[unlikely]] { back.clear(); }
 
                 auto b_arr = data_obj["b"].get_array();
                 if (!b_arr.error()) [[likely]] {
@@ -116,8 +119,9 @@ void BybitWsIn::handle_message(BybitAdapter& adapter, std::string_view msg) {
                         double px = 0.0, qty = 0.0;
                         fast_parse::parse_double((*it).value_unsafe().get_string().value_unsafe(), px); ++it;
                         fast_parse::parse_double((*it).value_unsafe().get_string().value_unsafe(), qty);
-                        if (is_snapshot) [[unlikely]] { if (qty > 0.0) back.bids[px] = qty; }
-                        else { if (qty == 0.0) back.bids.erase(px); else back.bids[px] = qty; }
+                        // SoA: set_bid handles both insert (qty>0) and erase (qty=0)
+                        if (is_snapshot) [[unlikely]] { if (qty > 0.0) back.set_bid(px, qty); }
+                        else { back.set_bid(px, qty); }
                     }
                 }
 
@@ -129,8 +133,9 @@ void BybitWsIn::handle_message(BybitAdapter& adapter, std::string_view msg) {
                         double px = 0.0, qty = 0.0;
                         fast_parse::parse_double((*it).value_unsafe().get_string().value_unsafe(), px); ++it;
                         fast_parse::parse_double((*it).value_unsafe().get_string().value_unsafe(), qty);
-                        if (is_snapshot) [[unlikely]] { if (qty > 0.0) back.asks[px] = qty; }
-                        else { if (qty == 0.0) back.asks.erase(px); else back.asks[px] = qty; }
+                        // SoA: set_ask handles both insert (qty>0) and erase (qty=0)
+                        if (is_snapshot) [[unlikely]] { if (qty > 0.0) back.set_ask(px, qty); }
+                        else { back.set_ask(px, qty); }
                     }
                 }
 
@@ -140,12 +145,12 @@ void BybitWsIn::handle_message(BybitAdapter& adapter, std::string_view msg) {
 
                 const auto& updated = book.front();
                 if (adapter.state_.cb_quote && updated.ready &&
-                    !updated.bids.empty() && !updated.asks.empty()) [[likely]] {
+                    !updated.bids_empty() && !updated.asks_empty()) [[likely]] {
                     adapter.init_quote(quote, sym_sv, entry);
-                    quote.bid = updated.bids.begin()->first;
-                    quote.bid_size = updated.bids.begin()->second;
-                    quote.ask = updated.asks.begin()->first;
-                    quote.ask_size = updated.asks.begin()->second;
+                    quote.bid = updated.best_bid();
+                    quote.bid_size = updated.best_bid_size();
+                    quote.ask = updated.best_ask();
+                    quote.ask_size = updated.best_ask_size();
                     quote.ts_local = tsc_cycles();
                     emit_quote = true;
                 }

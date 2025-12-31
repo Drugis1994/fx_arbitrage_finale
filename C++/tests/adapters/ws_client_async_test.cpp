@@ -6,7 +6,7 @@
 #include <vector>
 #include <algorithm>
 #include <memory>
-#include "../adapters/common/ws_client_async.h"
+#include "../adapters/common/websocket/ws_client_async.h"
 
 using Clock = std::chrono::high_resolution_clock;
 

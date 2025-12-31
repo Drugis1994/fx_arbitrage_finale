@@ -7,6 +7,7 @@
 #include "auth/hmac_fast.h"
 #include "venue/venue_symbol_normalizer.h"
 #include "okx_ws_output.h"
+#include "okx_prebuilt.h"
 #include <simdjson.h>
 #include <mutex>
 #include <memory>
@@ -73,6 +74,17 @@ private:
                                venue_fill_t* out, std::string* state_out);
     bool fetch_order_fill_with_retry(const std::string& okx_sym, const std::string& order_id,
                                      venue_fill_t* out);
+
+    // Symbol-indexed prebuilt order cache for production use
+    OkxPrebuiltCache symbol_prebuilts_;
+
+    // Get prebuilt order for a symbol/side (nullptr if not initialized)
+    OkxPrebuiltOrder* get_prebuilt(const std::string& okx_symbol, const char* side) {
+        return symbol_prebuilts_.get(okx_symbol, side);
+    }
+
+    // REST order execution with prebuilt template (~200ns faster per order)
+    int place_market_prebuilt(OkxPrebuiltOrder* order, double qty, venue_fill_t* out);
 };
 
 template<>
@@ -81,8 +93,8 @@ struct AdapterTraits<OkxAdapter> {
     static constexpr const char* venue_key = VENUE_OKX;
     static constexpr const char* default_rest_url = "https://eea.okx.com";
     static constexpr const char* default_ws_url = "wss://wseea.okx.com:8443/ws/v5/public";
-    static constexpr int default_rate_limit = 10;
-    static constexpr int default_rate_burst = 20;
+    static constexpr int default_rate_limit = params::venues::okx::RATE_LIMIT;
+    static constexpr int default_rate_burst = params::venues::okx::RATE_BURST;
 };
 
 } // namespace adapter

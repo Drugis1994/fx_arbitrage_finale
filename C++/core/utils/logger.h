@@ -2,6 +2,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <chrono>
+#include "async_logger.h"
 
 // =============================================================================
 // LOG LEVELS
@@ -20,11 +21,25 @@
 #endif
 
 // =============================================================================
+// ASYNC LOGGING MODE
+// =============================================================================
+// When USE_ASYNC_LOG is defined, logging uses lock-free ringbuffer (~20ns)
+// instead of blocking fprintf (~10µs). Enable for HFT hot paths.
+#ifndef USE_ASYNC_LOG
+#define USE_ASYNC_LOG 1  // Default: async logging enabled
+#endif
+
+// =============================================================================
 // CORE LOGGING FUNCTION
 // =============================================================================
 
-[[gnu::cold]] inline void log_event_impl(const char *level, const char *venue, const char *event, const char *fmt, va_list args)
+[[gnu::always_inline]] inline void log_event_impl(const char *level, const char *venue, const char *event, const char *fmt, va_list args)
 {
+#if USE_ASYNC_LOG
+    // Lock-free async logging (~20ns) - messages written by background thread
+    async_log::emit(level, venue, event, fmt, args);
+#else
+    // Blocking sync logging (~10µs) - for debugging only
     uint64_t ts_ms = (uint64_t)(std::chrono::duration_cast<std::chrono::milliseconds>(
                                     std::chrono::system_clock::now().time_since_epoch())
                                     .count());
@@ -39,6 +54,7 @@
         vfprintf(stderr, fmt, args);
     }
     fprintf(stderr, "\n");
+#endif
 }
 
 // =============================================================================

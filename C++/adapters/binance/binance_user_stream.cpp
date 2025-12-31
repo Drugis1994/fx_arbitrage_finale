@@ -3,13 +3,13 @@
 // Handles: listen key, user WebSocket, order/balance events
 
 #include "binance_adapter.h"
-#include "http_client.h"
-#include "fast_parser.h"
-#include "fast_format.h"
-#include "http_helpers.h"
-#include "rest_helpers.h"
-#include "simdjson_helpers.h"
-#include "ws_constants.h"
+#include "http/http_client.h"
+#include "parsing/fast_parser.h"
+#include "parsing/fast_format.h"
+#include "http/http_helpers.h"
+#include "http/rest_helpers.h"
+#include "parsing/simdjson_helpers.h"
+#include "websocket/ws_constants.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 #include <chrono>

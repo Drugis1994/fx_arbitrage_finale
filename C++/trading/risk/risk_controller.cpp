@@ -4,6 +4,7 @@
 #include "utils/ticks.h"
 #include "utils/units.h"
 #include "utils/math_utils.h"   // Shared math utilities
+#include "utils/fast_math.h"    // fast_isnan (works with -ffast-math)
 #include "utils/error_codes.h"
 
 #include <math.h>
@@ -21,45 +22,7 @@ static double risk_slip_bps(double plan_px, double fill_px);
 // ============================================================================
 // CACHE LINE ALIGNMENT FOR FALSE SHARING PREVENTION
 // ============================================================================
-#ifndef CACHE_LINE_SIZE
-  // Apple M1/M2/M3 (ARM64) uses 128-byte cache lines
-  #if defined(__aarch64__) && defined(__APPLE__)
-    #define CACHE_LINE_SIZE 128
-  #else
-    #define CACHE_LINE_SIZE 64
-  #endif
-#endif
-
-// Wrapper to put each atomic on its own cache line
-// Forwards all std::atomic methods for transparent usage
-template<typename T>
-struct alignas(CACHE_LINE_SIZE) CacheLineAtomic {
-    std::atomic<T> value;
-    CacheLineAtomic() : value{} {}
-    explicit CacheLineAtomic(T v) : value{v} {}
-
-    // Forwarding methods for std::atomic API
-    T load(std::memory_order order = std::memory_order_seq_cst) const noexcept {
-        return value.load(order);
-    }
-    void store(T v, std::memory_order order = std::memory_order_seq_cst) noexcept {
-        value.store(v, order);
-    }
-    T fetch_add(T arg, std::memory_order order = std::memory_order_seq_cst) noexcept {
-        return value.fetch_add(arg, order);
-    }
-    T fetch_sub(T arg, std::memory_order order = std::memory_order_seq_cst) noexcept {
-        return value.fetch_sub(arg, order);
-    }
-    bool compare_exchange_weak(T& expected, T desired,
-                                std::memory_order success,
-                                std::memory_order failure) noexcept {
-        return value.compare_exchange_weak(expected, desired, success, failure);
-    }
-    T exchange(T desired, std::memory_order order = std::memory_order_seq_cst) noexcept {
-        return value.exchange(desired, order);
-    }
-};
+#include "utils/cache_line_atomic.h"
 
 // ============================================================================
 // DEFAULT CONFIG (used when caller passes NULL)
@@ -389,8 +352,9 @@ void risk_ctx_order_cancel(risk_ctx *ctx)
 void risk_ctx_record_fail(risk_ctx *ctx)
 {
     if (!ctx) return;
-    ctx->consecutive_fails.fetch_add(1, std::memory_order_acq_rel);
-    ctx->consecutive_slow.store(0, std::memory_order_release);
+    // Relaxed: statistics counter, no synchronization needed
+    ctx->consecutive_fails.fetch_add(1, std::memory_order_relaxed);
+    ctx->consecutive_slow.store(0, std::memory_order_relaxed);
 
     uint64_t now_ns = ticks_now_ns();
     uint64_t idx = ctx->fail_write_idx.fetch_add(1, std::memory_order_relaxed) % CTX_MAX_FAIL_HISTORY;
@@ -400,17 +364,19 @@ void risk_ctx_record_fail(risk_ctx *ctx)
 void risk_ctx_record_slow(risk_ctx *ctx, double rtt_ms)
 {
     if (!ctx) return;
+    // Relaxed: statistics counter, no synchronization needed
     if (ctx->config.max_order_latency_ms > 0.0 && rtt_ms > ctx->config.max_order_latency_ms) [[unlikely]]
-        ctx->consecutive_slow.fetch_add(1, std::memory_order_acq_rel);
+        ctx->consecutive_slow.fetch_add(1, std::memory_order_relaxed);
     else
-        ctx->consecutive_slow.store(0, std::memory_order_release);
+        ctx->consecutive_slow.store(0, std::memory_order_relaxed);
 }
 
 void risk_ctx_record_success(risk_ctx *ctx)
 {
     if (!ctx) return;
-    ctx->consecutive_fails.store(0, std::memory_order_release);
-    ctx->consecutive_slow.store(0, std::memory_order_release);
+    // Relaxed: statistics counter reset, no synchronization needed
+    ctx->consecutive_fails.store(0, std::memory_order_relaxed);
+    ctx->consecutive_slow.store(0, std::memory_order_relaxed);
 }
 
 static int ctx_count_recent_fails(risk_ctx *ctx, uint64_t now_ns, uint64_t window_ns)
@@ -659,7 +625,7 @@ triangle_exits_t risk_ctx_plan_exits(risk_ctx *ctx, int mid_ccy, int end_ccy)
     double cost_mid = out.from_mid.use_via ? out.from_mid.via_cost_bps : out.from_mid.direct_cost_bps;
     double cost_end = out.from_end.use_via ? out.from_end.via_cost_bps : out.from_end.direct_cost_bps;
     out.max_exit_cost_bps = (cost_mid > cost_end) ? cost_mid : cost_end;
-    out.valid = (!isnan(cost_mid) && !isnan(cost_end)) ? 1 : 0;
+    out.valid = (IS_VALID_COST(cost_mid) && IS_VALID_COST(cost_end)) ? 1 : 0;
 
     return out;
 }

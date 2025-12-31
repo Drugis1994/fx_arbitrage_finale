@@ -4,7 +4,10 @@
 
 #include "base_adapter.h"
 #include "auth/hmac_sha256.h"
+#include "auth/hmac_fast.h"
+#include "auth/hmac_ultra.h"
 #include "auth/ed25519_sign.h"
+#include "prebuilt_order.h"
 #include "venue/venue_symbol_normalizer.h"
 #include "binance_ws_api.h"
 #if USE_BINANCE_FIX
@@ -85,6 +88,9 @@ private:
     // Ed25519 signing (faster than HMAC-SHA256)
     std::unique_ptr<auth::Ed25519Signer> ed25519_signer_;
 
+    // True IPAD/OPAD pre-computation (~95ns, fastest HMAC)
+    auth::TrueIpadOpadHmac hmac_signer_;
+
     // FIX order execution (lowest latency, requires Ed25519 + whitelist)
 #if USE_BINANCE_FIX
     std::unique_ptr<binance_fix::BinanceFixOrderExecutor> fix_executor_;
@@ -102,6 +108,24 @@ private:
 
     // Signing (uses Ed25519 if available, falls back to HMAC)
     std::string sign_query(const std::string& query);
+
+    // Zero-allocation signing for prebuilt orders (returns view into thread-local buffer)
+    std::string_view sign_query_view(std::string_view query);
+
+    // Symbol-indexed prebuilt order cache for production use
+    // Initialized during load_exchange_info() for all trading symbols
+    BinancePrebuiltCache symbol_prebuilts_;
+
+    // Route-based prebuilt orders (for triangle arbitrage)
+    PrebuiltOrderCache prebuilt_orders_;
+
+    // Get prebuilt order for a symbol/side (nullptr if not initialized)
+    PrebuiltOrder* get_prebuilt(const std::string& bn_symbol, const char* side) {
+        return symbol_prebuilts_.get(bn_symbol, side);
+    }
+
+    // REST order execution with prebuilt template (~380ns faster per order)
+    int place_market_prebuilt(PrebuiltOrder* order, double qty, venue_fill_t* out);
 
     // REST order execution (fallback)
     int place_market_rest(const std::string& bn_sym, const char* side, double qty, venue_fill_t* out);
@@ -138,7 +162,7 @@ private:
     std::string user_listen_key_;
     std::thread user_ws_keepalive_thread_;
     alignas(128) std::atomic<bool> user_ws_keepalive_running_{false};
-    int user_ws_keepalive_sec_{1500};  // 25 min keepalive (Binance requires <30 min)
+    int user_ws_keepalive_sec_{params::venues::binance::WS_KEEPALIVE_SEC};
 };
 
 // Traits specialization
@@ -148,8 +172,8 @@ struct AdapterTraits<BinanceAdapter> {
     static constexpr const char* venue_key = VENUE_BINANCE;
     static constexpr const char* default_rest_url = "https://api.binance.com";
     static constexpr const char* default_ws_url = "wss://stream.binance.com:9443";
-    static constexpr int default_rate_limit = 20;
-    static constexpr int default_rate_burst = 40;
+    static constexpr int default_rate_limit = params::venues::binance::RATE_LIMIT;
+    static constexpr int default_rate_burst = params::venues::binance::RATE_BURST;
 };
 
 } // namespace adapter

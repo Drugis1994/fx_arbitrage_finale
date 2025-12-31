@@ -10,7 +10,7 @@
 #include <functional>
 #include <simdjson.h>
 #include <nlohmann/json.hpp>
-#include "fast_parser.h"
+#include "parsing/fast_parser.h"
 #include "test_framework.h"
 
 namespace simdjson_harness {

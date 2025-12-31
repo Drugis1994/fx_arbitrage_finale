@@ -27,52 +27,51 @@ void get_leg_meta(const engine_t *e, int a0, int b0, leg_view *out) {
 
 void build_result(result_t *r, engine_t *e, int route_id, int mid0, int end0,
                   const leg_view &l1, const leg_view &l2, const leg_view &l3,
-                  double fin, double edge, double pnl, uint64_t ts) {
-    r->route_id = route_id;
-    r->mid_i = mid0 + 1;
-    r->end_i = end0 + 1;
-    r->leg1_venue_id = l1.venue_id;
-    r->leg2_venue_id = l2.venue_id;
-    r->leg3_venue_id = l3.venue_id;
-    r->leg1_inverted = l1.inverted;
-    r->leg2_inverted = l2.inverted;
-    r->leg3_inverted = l3.inverted;
-    r->final_base = fin;
-    r->edge = edge;
+                  double edge, double pnl, uint64_t ts) {
+    // Hot data
     r->pnl = pnl;
-    r->pct = edge * 100.0;
-    r->leg1_ts_ns = l1.ts_ns;
-    r->leg2_ts_ns = l2.ts_ns;
-    r->leg3_ts_ns = l3.ts_ns;
+    r->edge = edge;
     r->ts_ns = ts;
-    r->snap_tick_ts_ns = e->snapshot_tick_ts_ns;
-    r->ingest_to_decision_ns = sat_sub_u64(ts, r->snap_tick_ts_ns);
 
+    // Latency tracking - compute before storing (source timestamps not stored)
+    r->ingest_to_decision_ns = sat_sub_u64(ts, e->snapshot_tick_ts_ns);
     uint64_t oldest_ts = min3_u64(l1.ts_ns, l2.ts_ns, l3.ts_ns);
     r->oldest_leg_age_ns = sat_sub_u64(ts, oldest_ts);
 
-    if (r->oldest_leg_age_ns > e->stale_threshold_ns) {
-        e->stale_ticks_seen.fetch_add(1, std::memory_order_relaxed);
-    }
+    // Route identification (use smaller types)
+    r->route_id = static_cast<uint16_t>(route_id);
+    r->mid_i = static_cast<uint8_t>(mid0 + 1);
+    r->end_i = static_cast<uint8_t>(end0 + 1);
+    r->leg1_venue_id = static_cast<uint8_t>(l1.venue_id);
+    r->leg2_venue_id = static_cast<uint8_t>(l2.venue_id);
+    r->leg3_venue_id = static_cast<uint8_t>(l3.venue_id);
 
-    r->executable = 1;
+    // Pack flags into single byte
+    r->flags = (l1.inverted ? RESULT_FLAG_LEG1_INV : 0)
+             | (l2.inverted ? RESULT_FLAG_LEG2_INV : 0)
+             | (l3.inverted ? RESULT_FLAG_LEG3_INV : 0)
+             | RESULT_FLAG_EXECUTABLE;
+
+    // Track stale ticks (non-atomic - single writer)
+    if (r->oldest_leg_age_ns > e->stale_threshold_ns) {
+        ++e->stale_ticks_seen;
+    }
+    // Note: fin (final_base) can be computed as start_qty * (1 + edge) if needed
 }
 
 bool emit_result(engine_t *e, const result_t &r) {
     if (e->result_rb.push(r)) {
-        // Optimization: Batch atomic updates - only sample highwater every 32 results
-        uint64_t count = e->results_emitted.fetch_add(1, std::memory_order_relaxed);
+        // Optimization: Only sample highwater every 32 results
+        uint64_t count = ++e->results_emitted;
         if ((count & 31) == 0) [[unlikely]] {
             size_t occ = rb_occupancy(e->result_rb);
-            uint64_t prev = e->result_rb_highwater.load(std::memory_order_relaxed);
-            if (occ > prev) {
-                e->result_rb_highwater.compare_exchange_weak(prev, occ,
-                        std::memory_order_relaxed, std::memory_order_relaxed);
+            if (occ > e->result_rb_highwater) {
+                e->result_rb_highwater = occ;
             }
         }
         return true;
     }
-    e->results_dropped.fetch_add(1, std::memory_order_relaxed);
+    ++e->results_dropped;
     return false;
 }
 
@@ -87,42 +86,42 @@ bool update_matrix_cell(engine_t *e, int i0, int j0, int venue_id,
     size_t idx_inv = (size_t)j0 * n + i0;
 
     bool changed = false;
+
+    // === HOT PATH: Update prices in tight arrays ===
+    // NOTE: mat.BID/mat.ASK removed - was redundant storage (14KB saved for N=30)
     if (bid > 0.0) {
         if (price_changed(e->prev_bid_direct[idx], bid)) {
             changed = true;
             e->prev_bid_direct[idx] = bid;
         }
+        e->ask_recip[idx] = bid;
+        e->bid_direct[idx] = bid;
     }
     if (ask > 0.0) {
         if (price_changed(e->prev_ask_recip[idx_inv], ask)) {
             changed = true;
             e->prev_ask_recip[idx_inv] = ask;
         }
+        e->ask_recip[idx_inv] = ask;
+        e->bid_direct[idx_inv] = ask;
     }
 
-    e->mat.BID[idx] = bid;
-    e->mat.ASK[idx] = ask;
-
+    // === HOT PATH: Venue IDs for intra-venue checks ===
     e->venue_ids[idx] = venue_id;
     e->venue_ids[idx_inv] = venue_id;
 
-    auto& cell = e->cells[idx];
-    cell.venue_id = venue_id;
-    cell.ts_ns = ts_ns;
-    cell.inverted = 0;
+    // === LAZY METADATA: Only update cells when price changed ===
+    // Saves 32 bytes/tick write when prices unchanged (epsilon filter)
+    if (changed) {
+        auto& cell = e->cells[idx];
+        cell.venue_id = venue_id;
+        cell.ts_ns = ts_ns;
+        cell.inverted = 0;
 
-    auto& cell_inv = e->cells[idx_inv];
-    cell_inv.venue_id = venue_id;
-    cell_inv.ts_ns = ts_ns;
-    cell_inv.inverted = 1;
-
-    if (bid > 0.0) {
-        e->ask_recip[idx] = bid;
-        e->bid_direct[idx] = bid;
-    }
-    if (ask > 0.0) {
-        e->ask_recip[idx_inv] = ask;
-        e->bid_direct[idx_inv] = ask;
+        auto& cell_inv = e->cells[idx_inv];
+        cell_inv.venue_id = venue_id;
+        cell_inv.ts_ns = ts_ns;
+        cell_inv.inverted = 1;
     }
 
     return changed;
@@ -141,7 +140,6 @@ void eval_all_routes(engine_t *e) {
     const int n = e->n_ccy;
     const int start0 = e->start0;
     const double start_qty = e->start_qty;
-    const double start_qty_recip = e->start_qty_recip;
     const uint64_t ts = ticks_now_ns();
 
     constexpr int PREFETCH_L1_THRESHOLD = 50;
@@ -155,27 +153,120 @@ void eval_all_routes(engine_t *e) {
 
     int k = 0;
 
-    alignas(32) double prices1[4], prices2[4], prices3[4];
-    alignas(32) double fees[4];
-    alignas(32) double fin[4], edge[4], pnl[4];
-    int batch_venues[4];
+    // 64-byte alignment for Apple Silicon L1 cache line (128-byte L2)
+    // Use [8] arrays for 8x SIMD batching
+    alignas(64) double prices1[8], prices2[8], prices3[8];
+    alignas(64) double fees[8];
+    alignas(64) double edge[8], pnl[8];  // fin removed - not needed with optimized math
+    int batch_venues[8];
+    int batch_mid0[8], batch_end0[8];
 
     const int *venue_ids = e->venue_ids;
 
+    // =========================================================================
+    // 8x SIMD Loop: Process 8 triangles per iteration for better ILP
+    // Apple Silicon has 3-4 cycle fmul latency; 8x interleaving hides it
+    // =========================================================================
+    for (; k + 7 < R; k += 8) {
+        // Prefetch for next batch (k+16 ahead for 8x batches)
+        if (prefetch_mode > 0 && k + 23 < R) {
+            __builtin_prefetch(&e->routes.pairs[k + 16], 0, 3);
+            int next_mid0 = e->routes.pairs[k + 16].mid0;
+            int next_end0 = e->routes.pairs[k + 16].end0;
+            __builtin_prefetch(&ask_rows[next_mid0][next_end0], 0, 2);
+            __builtin_prefetch(&bid_rows[next_end0][start0], 0, 2);
+        }
+
+        int valid_mask = 0;
+
+        // Phase 1: Gather all 8 prices
+        for (int u = 0; u < 8; ++u) {
+            int kk = k + u;
+            int mid0 = e->routes.pairs[kk].mid0;
+            int end0 = e->routes.pairs[kk].end0;
+            batch_mid0[u] = mid0;
+            batch_end0[u] = end0;
+            prices1[u] = ask_row_start[mid0];
+            prices2[u] = ask_rows[mid0][end0];
+            prices3[u] = bid_rows[end0][start0];
+        }
+
+        // Phase 2: Branchless price validation
+        for (int u = 0; u < 8; ++u) {
+            bool price_ok = (prices1[u] > 0.0) & (prices2[u] > 0.0) & (prices3[u] > 0.0);
+            valid_mask |= (price_ok << u);
+        }
+
+        if (valid_mask == 0) [[unlikely]] continue;
+
+        // Phase 3: Venue validation and fee computation
+        for (int u = 0; u < 8; ++u) {
+            if (!(valid_mask & (1 << u))) {
+                fees[u] = 1.0;
+                continue;
+            }
+            int mid0 = batch_mid0[u];
+            int end0 = batch_end0[u];
+            int v1 = fast_get_venue(e, start0, mid0);
+            int v2 = fast_get_venue(e, mid0, end0);
+            int v3 = fast_get_venue(e, end0, start0);
+
+            bool venue_ok = (v1 == v2) & (v2 == v3);
+            if (venue_ok) [[likely]] {
+                fees[u] = compute_tri_fee_mult(e, v1, v2, v3);
+                batch_venues[u] = v1;
+            } else {
+                valid_mask &= ~(1 << u);
+                prices1[u] = prices2[u] = prices3[u] = 1.0;
+                fees[u] = 1.0;
+            }
+        }
+
+        if (valid_mask == 0) continue;
+
+        // Use 8x SIMD for better ILP (hides multiply latency)
+        // Optimized math: product = p1*p2*p3*fee; edge = product-1; pnl = start*edge
+        int simd_valid = simd_tri_simulate_8x(start_qty, fees,
+                                               prices1, prices2, prices3, edge, pnl);
+
+        for (int u = 0; u < 8; ++u) {
+            if ((valid_mask & (1 << u)) && (simd_valid & (1 << u)) && edge[u] > MIN_EDGE_THRESHOLD) {
+                int mid0 = batch_mid0[u];
+                int end0 = batch_end0[u];
+
+                leg_view l1{}, l2{}, l3{};
+                l1.price = prices1[u];
+                l2.price = prices2[u];
+                l3.price = prices3[u];
+                get_leg_meta(e, start0, mid0, &l1);
+                get_leg_meta(e, mid0, end0, &l2);
+                get_leg_meta(e, end0, start0, &l3);
+
+                result_t r;
+                build_result(&r, e, k + u + 1, mid0, end0, l1, l2, l3, edge[u], pnl[u], ts);
+                emit_result(e, r);
+            }
+        }
+    }
+
+    // =========================================================================
+    // 4x SIMD Loop: Handle remainder when 4-7 routes left
+    // =========================================================================
     for (; k + 3 < R; k += 4) {
-        if (prefetch_mode > 0 && k + 7 < R) {
-            __builtin_prefetch(&e->routes.pairs[k + 4], 0, 3);
-            int next_mid0 = e->routes.pairs[k + 4].mid0;
-            int next_end0 = e->routes.pairs[k + 4].end0;
+        // Increased prefetch depth for Apple Silicon (4-6 cycle load latency)
+        if (prefetch_mode > 0 && k + 11 < R) {
+            __builtin_prefetch(&e->routes.pairs[k + 8], 0, 3);
+            int next_mid0 = e->routes.pairs[k + 8].mid0;
+            int next_end0 = e->routes.pairs[k + 8].end0;
             __builtin_prefetch(&ask_rows[next_mid0][next_end0], 0, 2);
             __builtin_prefetch(&bid_rows[next_end0][start0], 0, 2);
             __builtin_prefetch(&venue_ids[(size_t)start0 * n + next_mid0], 0, 2);
             __builtin_prefetch(&venue_ids[(size_t)next_mid0 * n + next_end0], 0, 2);
 
-            if (prefetch_mode == 2 && k + 11 < R) {
-                __builtin_prefetch(&e->routes.pairs[k + 8], 0, 1);
-                int deep_mid0 = e->routes.pairs[k + 8].mid0;
-                int deep_end0 = e->routes.pairs[k + 8].end0;
+            if (prefetch_mode == 2 && k + 15 < R) {
+                __builtin_prefetch(&e->routes.pairs[k + 12], 0, 1);
+                int deep_mid0 = e->routes.pairs[k + 12].mid0;
+                int deep_end0 = e->routes.pairs[k + 12].end0;
                 __builtin_prefetch(&ask_rows[deep_mid0][deep_end0], 0, 0);
                 __builtin_prefetch(&bid_rows[deep_end0][start0], 0, 0);
             }
@@ -184,35 +275,47 @@ void eval_all_routes(engine_t *e) {
         int valid_mask = 0;
         int batch_mid0[4], batch_end0[4];
 
+        // Phase 1: Gather all prices unconditionally (cache-friendly sequential access)
         for (int u = 0; u < 4; ++u) {
             int kk = k + u;
             int mid0 = e->routes.pairs[kk].mid0;
             int end0 = e->routes.pairs[kk].end0;
             batch_mid0[u] = mid0;
             batch_end0[u] = end0;
+            prices1[u] = ask_row_start[mid0];
+            prices2[u] = ask_rows[mid0][end0];
+            prices3[u] = bid_rows[end0][start0];
+        }
 
-            double p1 = ask_row_start[mid0];
-            double p2 = ask_rows[mid0][end0];
-            double p3 = bid_rows[end0][start0];
+        // Phase 2: Branchless price validation (bitwise AND - no short-circuit)
+        for (int u = 0; u < 4; ++u) {
+            // Branchless: evaluate all conditions, combine with bitwise AND
+            bool price_ok = (prices1[u] > 0.0) & (prices2[u] > 0.0) & (prices3[u] > 0.0);
+            valid_mask |= (price_ok << u);
+        }
 
-            if (p1 > 0.0 && p2 > 0.0 && p3 > 0.0) [[likely]] {
-                int v1 = fast_get_venue(e, start0, mid0);
-                int v2 = fast_get_venue(e, mid0, end0);
-                int v3 = fast_get_venue(e, end0, start0);
+        // Early exit only if ALL prices invalid
+        if (valid_mask == 0) [[unlikely]] continue;
 
-                if (v1 != v2 || v2 != v3) [[unlikely]] {
-                    prices1[u] = prices2[u] = prices3[u] = 1.0;
-                    fees[u] = 1.0;
-                    continue;
-                }
+        // Phase 3: Venue validation and fee computation (only for price-valid triangles)
+        for (int u = 0; u < 4; ++u) {
+            if (!(valid_mask & (1 << u))) {
+                fees[u] = 1.0;
+                continue;
+            }
+            int mid0 = batch_mid0[u];
+            int end0 = batch_end0[u];
+            int v1 = fast_get_venue(e, start0, mid0);
+            int v2 = fast_get_venue(e, mid0, end0);
+            int v3 = fast_get_venue(e, end0, start0);
 
-                prices1[u] = p1;
-                prices2[u] = p2;
-                prices3[u] = p3;
+            // Branchless venue check: use bitwise AND
+            bool venue_ok = (v1 == v2) & (v2 == v3);
+            if (venue_ok) [[likely]] {
                 fees[u] = compute_tri_fee_mult(e, v1, v2, v3);
                 batch_venues[u] = v1;
-                valid_mask |= (1 << u);
             } else {
+                valid_mask &= ~(1 << u);
                 prices1[u] = prices2[u] = prices3[u] = 1.0;
                 fees[u] = 1.0;
             }
@@ -220,8 +323,8 @@ void eval_all_routes(engine_t *e) {
 
         if (valid_mask == 0) continue;
 
-        int simd_valid = simd_tri_simulate_4x(start_qty, start_qty_recip, fees,
-                                               prices1, prices2, prices3, fin, edge, pnl);
+        int simd_valid = simd_tri_simulate_4x(start_qty, fees,
+                                               prices1, prices2, prices3, edge, pnl);
 
         for (int u = 0; u < 4; ++u) {
             if ((valid_mask & (1 << u)) && (simd_valid & (1 << u)) && edge[u] > MIN_EDGE_THRESHOLD) {
@@ -237,13 +340,13 @@ void eval_all_routes(engine_t *e) {
                 get_leg_meta(e, end0, start0, &l3);
 
                 result_t r;
-                build_result(&r, e, k + u + 1, mid0, end0, l1, l2, l3, fin[u], edge[u], pnl[u], ts);
+                build_result(&r, e, k + u + 1, mid0, end0, l1, l2, l3, edge[u], pnl[u], ts);
                 emit_result(e, r);
             }
         }
     }
 
-    // Scalar remainder
+    // Scalar remainder - optimized math: product = p1*p2*p3*fee; edge = product-1
     for (; k < R; ++k) {
         int mid0 = e->routes.pairs[k].mid0;
         int end0 = e->routes.pairs[k].end0;
@@ -261,9 +364,9 @@ void eval_all_routes(engine_t *e) {
         if (v1 != v2 || v2 != v3) [[unlikely]] continue;
 
         double tri_fee = compute_tri_fee_mult(e, v1, v2, v3);
-        double fin_val = start_qty * p1 * p2 * p3 * tri_fee;
-        double pnl_val = fin_val - start_qty;
-        double edge_val = pnl_val * start_qty_recip;
+        double product = p1 * p2 * p3 * tri_fee;
+        double edge_val = product - 1.0;
+        double pnl_val = start_qty * edge_val;
 
         if (!route_valid(pnl_val, edge_val)) [[unlikely]] continue;
 
@@ -274,7 +377,7 @@ void eval_all_routes(engine_t *e) {
         get_leg_meta(e, end0, start0, &l3);
 
         result_t r;
-        build_result(&r, e, k + 1, mid0, end0, l1, l2, l3, fin_val, edge_val, pnl_val, ts);
+        build_result(&r, e, k + 1, mid0, end0, l1, l2, l3, edge_val, pnl_val, ts);
         emit_result(e, r);
     }
 }
@@ -315,7 +418,6 @@ void eval_affected_routes(engine_t *e, const std::vector<int>& affected_pairs) {
     const int n = e->n_ccy;
     const int start0 = e->start0;
     const double start_qty = e->start_qty;
-    const double start_qty_recip = e->start_qty_recip;
     const uint64_t ts = ticks_now_ns();
     const int n_routes = static_cast<int>(route_ids.size());
     int k_idx = 0;
@@ -325,25 +427,27 @@ void eval_affected_routes(engine_t *e, const std::vector<int>& affected_pairs) {
     const int prefetch_mode = (n < PREFETCH_L1_THRESHOLD) ? 0 :
                               (n < PREFETCH_L2_THRESHOLD) ? 1 : 2;
 
-    alignas(32) double prices1[4], prices2[4], prices3[4];
-    alignas(32) double fees[4];
-    alignas(32) double out_fin[4], out_edge[4], out_pnl[4];
+    // 64-byte alignment for Apple Silicon L1 cache line (128-byte L2)
+    alignas(64) double prices1[4], prices2[4], prices3[4];
+    alignas(64) double fees[4];
+    alignas(64) double out_edge[4], out_pnl[4];  // out_fin removed - not needed
     int batch_k[4], batch_mid0[4], batch_end0[4];
 
     double **ask_rows = e->ask_rows;
     double **bid_rows = e->bid_rows;
 
     for (; k_idx + 3 < n_routes; k_idx += 4) {
-        if (prefetch_mode > 0 && k_idx + 7 < n_routes) {
-            int next_k = route_ids[k_idx + 4];
+        // Increased prefetch depth for Apple Silicon (4-6 cycle load latency)
+        if (prefetch_mode > 0 && k_idx + 11 < n_routes) {
+            int next_k = route_ids[k_idx + 8];
             if (next_k >= 0 && next_k < e->routes.n_routes) {
                 int next_mid0 = e->routes.pairs[next_k].mid0;
                 int next_end0 = e->routes.pairs[next_k].end0;
                 __builtin_prefetch(&ask_rows[next_mid0][next_end0], 0, 2);
                 __builtin_prefetch(&bid_rows[next_end0][start0], 0, 2);
 
-                if (prefetch_mode == 2 && k_idx + 11 < n_routes) {
-                    int deep_k = route_ids[k_idx + 8];
+                if (prefetch_mode == 2 && k_idx + 15 < n_routes) {
+                    int deep_k = route_ids[k_idx + 12];
                     if (deep_k >= 0 && deep_k < e->routes.n_routes) {
                         int deep_mid0 = e->routes.pairs[deep_k].mid0;
                         int deep_end0 = e->routes.pairs[deep_k].end0;
@@ -356,13 +460,14 @@ void eval_affected_routes(engine_t *e, const std::vector<int>& affected_pairs) {
 
         int valid_mask = 0;
 
+        // Phase 1: Gather all route info and prices
         for (int u = 0; u < 4; u++) {
             int k = route_ids[k_idx + u];
             batch_k[u] = k;
 
             if (k < 0 || k >= e->routes.n_routes) {
                 prices1[u] = prices2[u] = prices3[u] = 1.0;
-                fees[u] = 1.0;
+                batch_mid0[u] = batch_end0[u] = 0;
                 continue;
             }
 
@@ -370,28 +475,38 @@ void eval_affected_routes(engine_t *e, const std::vector<int>& affected_pairs) {
             int end0 = e->routes.pairs[k].end0;
             batch_mid0[u] = mid0;
             batch_end0[u] = end0;
+            prices1[u] = fast_ask(e, start0, mid0);
+            prices2[u] = fast_ask(e, mid0, end0);
+            prices3[u] = fast_bid(e, end0, start0);
+        }
 
-            double p1 = fast_ask(e, start0, mid0);
-            double p2 = fast_ask(e, mid0, end0);
-            double p3 = fast_bid(e, end0, start0);
+        // Phase 2: Branchless price validation
+        for (int u = 0; u < 4; u++) {
+            int k = batch_k[u];
+            if (k < 0 || k >= e->routes.n_routes) continue;
+            bool price_ok = (prices1[u] > 0.0) & (prices2[u] > 0.0) & (prices3[u] > 0.0);
+            valid_mask |= (price_ok << u);
+        }
 
-            if (p1 > 0.0 && p2 > 0.0 && p3 > 0.0) [[likely]] {
-                int v1 = fast_get_venue(e, start0, mid0);
-                int v2 = fast_get_venue(e, mid0, end0);
-                int v3 = fast_get_venue(e, end0, start0);
+        if (valid_mask == 0) [[unlikely]] continue;
 
-                if (v1 != v2 || v2 != v3) [[unlikely]] {
-                    prices1[u] = prices2[u] = prices3[u] = 1.0;
-                    fees[u] = 1.0;
-                    continue;
-                }
+        // Phase 3: Venue validation and fee computation
+        for (int u = 0; u < 4; u++) {
+            if (!(valid_mask & (1 << u))) {
+                fees[u] = 1.0;
+                continue;
+            }
+            int mid0 = batch_mid0[u];
+            int end0 = batch_end0[u];
+            int v1 = fast_get_venue(e, start0, mid0);
+            int v2 = fast_get_venue(e, mid0, end0);
+            int v3 = fast_get_venue(e, end0, start0);
 
-                prices1[u] = p1;
-                prices2[u] = p2;
-                prices3[u] = p3;
+            bool venue_ok = (v1 == v2) & (v2 == v3);
+            if (venue_ok) [[likely]] {
                 fees[u] = compute_tri_fee_mult(e, v1, v2, v3);
-                valid_mask |= (1 << u);
             } else {
+                valid_mask &= ~(1 << u);
                 prices1[u] = prices2[u] = prices3[u] = 1.0;
                 fees[u] = 1.0;
             }
@@ -399,8 +514,8 @@ void eval_affected_routes(engine_t *e, const std::vector<int>& affected_pairs) {
 
         if (valid_mask == 0) continue;
 
-        int simd_valid = simd_tri_simulate_4x(start_qty, start_qty_recip, fees,
-                                               prices1, prices2, prices3, out_fin, out_edge, out_pnl);
+        int simd_valid = simd_tri_simulate_4x(start_qty, fees,
+                                               prices1, prices2, prices3, out_edge, out_pnl);
 
         for (int u = 0; u < 4; u++) {
             if ((valid_mask & (1 << u)) && (simd_valid & (1 << u)) && out_edge[u] > MIN_EDGE_THRESHOLD) {
@@ -416,13 +531,13 @@ void eval_affected_routes(engine_t *e, const std::vector<int>& affected_pairs) {
                 get_leg_meta(e, end0, start0, &l3);
 
                 result_t r;
-                build_result(&r, e, batch_k[u] + 1, mid0, end0, l1, l2, l3, out_fin[u], out_edge[u], out_pnl[u], ts);
+                build_result(&r, e, batch_k[u] + 1, mid0, end0, l1, l2, l3, out_edge[u], out_pnl[u], ts);
                 emit_result(e, r);
             }
         }
     }
 
-    // Scalar remainder
+    // Scalar remainder - optimized math
     for (; k_idx < n_routes; k_idx++) {
         int k = route_ids[k_idx];
         if (k < 0 || k >= e->routes.n_routes) [[unlikely]] continue;
@@ -443,9 +558,9 @@ void eval_affected_routes(engine_t *e, const std::vector<int>& affected_pairs) {
         if (v1 != v2 || v2 != v3) [[unlikely]] continue;
 
         double tri_fee = compute_tri_fee_mult(e, v1, v2, v3);
-        double fin = start_qty * p1 * p2 * p3 * tri_fee;
-        double pnl_val = fin - start_qty;
-        double edge_val = pnl_val * start_qty_recip;
+        double product = p1 * p2 * p3 * tri_fee;
+        double edge_val = product - 1.0;
+        double pnl_val = start_qty * edge_val;
 
         if (!route_valid(pnl_val, edge_val)) [[unlikely]] continue;
 
@@ -456,7 +571,7 @@ void eval_affected_routes(engine_t *e, const std::vector<int>& affected_pairs) {
         get_leg_meta(e, end0, start0, &l3);
 
         result_t r;
-        build_result(&r, e, k + 1, mid0, end0, l1, l2, l3, fin, edge_val, pnl_val, ts);
+        build_result(&r, e, k + 1, mid0, end0, l1, l2, l3, edge_val, pnl_val, ts);
         emit_result(e, r);
     }
 }

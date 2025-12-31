@@ -28,6 +28,7 @@
 #include <vector>
 #include <boost/asio/io_context.hpp>
 #include "../adapters/common/auth/ed25519_sign.h"
+#include "../adapters/common/auth/hmac_ultra.h"
 
 class WsClientAsync;
 
@@ -103,6 +104,7 @@ private:
     std::string api_secret_;
     std::string ws_url_;
     std::unique_ptr<auth::Ed25519Signer> ed25519_signer_;  // For Ed25519 signing (faster)
+    auth::TrueIpadOpadHmac hmac_signer_;  // True IPAD/OPAD pre-computation (~95ns)
 
     std::shared_ptr<WsClientAsync> ws_client_;
     std::atomic<bool> connected_{false};

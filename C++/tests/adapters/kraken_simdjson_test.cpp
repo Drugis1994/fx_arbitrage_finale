@@ -1,7 +1,7 @@
 // kraken_simdjson_test.cpp - Test simdjson parsing for Kraken adapter
 // Refactored to use common test harness (~100 lines, down from 300)
 
-#include "common/simdjson_test_harness.h"
+#include "simdjson_test_harness.h"
 
 using namespace simdjson;
 using namespace simdjson_harness;

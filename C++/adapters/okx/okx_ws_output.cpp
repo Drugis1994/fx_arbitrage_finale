@@ -6,7 +6,7 @@
  */
 
 #include "okx_ws_output.h"
-#include "fast_parser.h"
+#include "parsing/fast_parser.h"
 
 #include <ctime>
 #include <cstdio>
@@ -183,9 +183,10 @@ void OkxWsOutput::handle_message(std::string_view msg) {
     if (msg == "pong") return;
 
     auto& parser = fast_json::get_dom_parser();
-    padded_string padded(msg.data(), msg.size());
+    auto& ws_buf = fast_json::get_ws_buffer();
+    const char* buf = ws_buf.prepare(msg);
     dom::element doc;
-    if (parser.parse(padded).get(doc)) return;
+    if (parser.parse(buf, msg.size()).get(doc)) return;
 
     // Check for login response
     std::string_view event;
@@ -196,8 +197,8 @@ void OkxWsOutput::handle_message(std::string_view msg) {
         }
         if (event == "error") {
             std::string_view code, error_msg;
-            doc["code"].get_string().get(code);
-            doc["msg"].get_string().get(error_msg);
+            (void)doc["code"].get_string().get(code);
+            (void)doc["msg"].get_string().get(error_msg);
             log_event("okx_out", "error", "code=%.*s msg=%.*s",
                       static_cast<int>(code.size()), code.data(),
                       static_cast<int>(error_msg.size()), error_msg.data());
@@ -233,16 +234,16 @@ std::string OkxWsOutput::build_login_payload() {
     auto now = std::time(nullptr);
     char ts_buf[24];
     int ts_len = snprintf(ts_buf, sizeof(ts_buf), "%lld", (long long)now);
-    std::string timestamp(ts_buf, ts_len);
 
     char sign_str[64];
-    snprintf(sign_str, sizeof(sign_str), "%sGET/users/self/verify", ts_buf);
-    std::string signature = auth::hmac_sha256_base64(config().api_secret, sign_str);
+    int sign_len = snprintf(sign_str, sizeof(sign_str), "%sGET/users/self/verify", ts_buf);
+    // Use ultra-fast HMAC base64 with IPAD/OPAD pre-computation
+    std::string_view signature = auth::hmac_sha256_b64_ultra(config().api_secret, {sign_str, static_cast<size_t>(sign_len)});
 
     char buf[512];
     int len = snprintf(buf, sizeof(buf),
-        R"({"op":"login","args":[{"apiKey":"%s","passphrase":"%s","timestamp":"%s","sign":"%s"}]})",
-        config().api_key.c_str(), config().passphrase.c_str(), ts_buf, signature.c_str());
+        R"({"op":"login","args":[{"apiKey":"%s","passphrase":"%s","timestamp":"%s","sign":"%.*s"}]})",
+        config().api_key.c_str(), config().passphrase.c_str(), ts_buf, (int)signature.size(), signature.data());
 
     return std::string(buf, len);
 }
@@ -263,7 +264,7 @@ void OkxWsOutput::on_login_response(dom::element& doc) {
         emit_connect(true);  // WsOutputBase method
     } else {
         std::string_view error_msg;
-        doc["msg"].get_string().get(error_msg);
+        (void)doc["msg"].get_string().get(error_msg);
         log_event("okx_out", "login_failed", "code=%.*s msg=%.*s",
                   static_cast<int>(code.size()), code.data(),
                   static_cast<int>(error_msg.size()), error_msg.data());
@@ -319,7 +320,7 @@ void OkxWsOutput::parse_order_response(dom::element& doc) {
         on_reject();  // WsOutputBase stats
 
         std::string_view error_msg;
-        doc["msg"].get_string().get(error_msg);
+        (void)doc["msg"].get_string().get(error_msg);
 
         int16_t err_code = 0;
         if (!code.empty()) {
@@ -350,11 +351,11 @@ void OkxWsOutput::parse_orders_push(dom::element& doc) {
         std::string_view state, inst_id, ord_id, cl_ord_id, side_sv;
         double fill_px = 0.0, fill_sz = 0.0, acc_fill_sz = 0.0, fee = 0.0;
 
-        order["state"].get_string().get(state);
-        order["instId"].get_string().get(inst_id);
-        order["ordId"].get_string().get(ord_id);
-        order["clOrdId"].get_string().get(cl_ord_id);
-        order["side"].get_string().get(side_sv);
+        (void)order["state"].get_string().get(state);
+        (void)order["instId"].get_string().get(inst_id);
+        (void)order["ordId"].get_string().get(ord_id);
+        (void)order["clOrdId"].get_string().get(cl_ord_id);
+        (void)order["side"].get_string().get(side_sv);
 
         // Parse numeric fields (come as strings)
         std::string_view sv;

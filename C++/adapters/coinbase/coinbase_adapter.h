@@ -140,8 +140,8 @@ struct AdapterTraits<CoinbaseAdapter> {
     static constexpr const char* venue_key = VENUE_COINBASE;
     static constexpr const char* default_rest_url = "https://api.coinbase.com";
     static constexpr const char* default_ws_url = "wss://advanced-trade-ws.coinbase.com";
-    static constexpr int default_rate_limit = 30;
-    static constexpr int default_rate_burst = 50;
+    static constexpr int default_rate_limit = params::venues::coinbase::RATE_LIMIT;
+    static constexpr int default_rate_burst = params::venues::coinbase::RATE_BURST;
 };
 
 } // namespace adapter

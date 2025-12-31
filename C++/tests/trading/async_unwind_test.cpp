@@ -1,12 +1,12 @@
-#include "common/test_framework.h"
+#include "test_framework.h"
 
 #include "core/runtime/runtime.h"
 #include "core/utils/timer.h"
 #include "core/venue/venue_stream.h"
 #include "core/venue/venue_types.h"
-#include "trading/balance_cache.h"
-#include "trading/instrument_registry.h"
-#include "trading/trading_bot.h"
+#include "risk/balance_cache.h"
+#include "instrument_registry.h"
+#include "trading_bot.h"
 
 #include <atomic>
 #include <cstring>

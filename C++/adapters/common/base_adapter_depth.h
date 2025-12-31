@@ -53,7 +53,7 @@ public:
                 *n_asks = 0;
                 return -1;
             }
-            book_ptr = it->second.get();
+            book_ptr = it->second;
         }
         // Lock released - now we can read lock-free
 
@@ -92,21 +92,19 @@ public:
         // Full depth path: read from front buffer (still lock-free due to double-buffer)
         const hft::FullBook& book = book_ptr->front();
 
-        size_t bi = 0;
-        for (const auto& [px, qty] : book.bids) {
-            if (bi >= max_levels) break;
-            bids[bi].price = px;
-            bids[bi].size = qty;
-            bi++;
+        // SoA format: bid_prices[], bid_qtys[] arrays
+        size_t bi = std::min(static_cast<size_t>(book.bid_count), max_levels);
+        for (size_t i = 0; i < bi; ++i) {
+            bids[i].price = book.bid_prices[i];
+            bids[i].size = book.bid_qtys[i];
         }
         *n_bids = bi;
 
-        size_t ai = 0;
-        for (const auto& [px, qty] : book.asks) {
-            if (ai >= max_levels) break;
-            asks[ai].price = px;
-            asks[ai].size = qty;
-            ai++;
+        // SoA format: ask_prices[], ask_qtys[] arrays
+        size_t ai = std::min(static_cast<size_t>(book.ask_count), max_levels);
+        for (size_t i = 0; i < ai; ++i) {
+            asks[i].price = book.ask_prices[i];
+            asks[i].size = book.ask_qtys[i];
         }
         *n_asks = ai;
 

@@ -2,16 +2,17 @@
 
 void seqlock_write_begin(seqlock_t *lock) {
     // Increment sequence to odd number (write in progress)
-    // Use seq_cst for full barrier - ensures all prior stores are visible
-    uint64_t current = lock->sequence.load(std::memory_order_relaxed);
-    lock->sequence.store(current + 1, std::memory_order_seq_cst);
+    // Use release barrier - ensures all prior stores complete before sequence update
+    // OPTIMIZATION: Single atomic RMW (fetch_add) instead of load+store (2 ops)
+    // Reduces false sharing window and cache coherency traffic
+    lock->sequence.fetch_add(1, std::memory_order_release);
 }
 
 void seqlock_write_end(seqlock_t *lock) {
     // Increment sequence to even number (write complete)
     // Use release barrier - makes all writes visible to readers
-    uint64_t current = lock->sequence.load(std::memory_order_relaxed);
-    lock->sequence.store(current + 1, std::memory_order_release);
+    // OPTIMIZATION: Single atomic RMW instead of load+store
+    lock->sequence.fetch_add(1, std::memory_order_release);
 }
 
 uint64_t seqlock_read_begin(const seqlock_t *lock) {

@@ -1,7 +1,7 @@
 #include "coinbase_in_ws.h"
 #include "coinbase_out_ws.h"
 #include "coinbase_adapter.h"
-#include "fast_parser.h"
+#include "parsing/fast_parser.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 
@@ -173,15 +173,16 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
                     product_id_sv = pid_result.get_string().value();
                 }
                 const auto* entry = adapter.state_.sym_cache.lookup(product_id_sv);
-                // HOT PATH: Use string_view directly (transparent hash lookup, no allocation)
 
                 venue_quote_t quote{};
                 bool emit_quote = false;
 
-                // HOT PATH FIX: Minimize mutex scope to only map lookup
-                // Uses transparent hash - string_view lookup without allocation
-                hft::HftOrderBook* book_ptr;
-                {
+                // HOT PATH: O(1) book access via instrument_id - NO LOCK, NO HASH
+                hft::HftOrderBook* book_ptr = nullptr;
+                if (entry) [[likely]] {
+                    book_ptr = adapter.state_.get_book_fast(entry->instrument_id);
+                }
+                if (!book_ptr) [[unlikely]] {
                     std::lock_guard<std::mutex> lock(adapter.state_.books_mtx);
                     book_ptr = &adapter.state_.get_or_create_book(product_id_sv);
                 }
@@ -190,8 +191,7 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
                 {
                     auto& back = book.begin_write();
                     if (is_snapshot) [[unlikely]] {
-                        back.bids.clear();
-                        back.asks.clear();
+                        back.clear();
                     }
 
                     std::string_view side_sv;
@@ -206,11 +206,9 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
                     if (!update["new_quantity"].get_string().get(sv)) fast_parse::parse_double(sv, qty);
 
                     if (side_sv == "bid") {
-                        if (qty == 0.0) back.bids.erase(px);
-                        else back.bids[px] = qty;
+                        back.set_bid(px, qty);  // SoA: handles qty=0 as erase
                     } else if (side_sv == "offer" || side_sv == "ask") {
-                        if (qty == 0.0) back.asks.erase(px);
-                        else back.asks[px] = qty;
+                        back.set_ask(px, qty);  // SoA: handles qty=0 as erase
                     }
 
                     if (is_snapshot) {
@@ -220,12 +218,12 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
 
                     const auto& updated = book.front();
                     if (adapter.state_.cb_quote && updated.ready &&
-                        !updated.bids.empty() && !updated.asks.empty()) [[likely]] {
+                        !updated.bids_empty() && !updated.asks_empty()) [[likely]] {
                         adapter.init_quote(quote, product_id_sv, entry);
-                        quote.bid = updated.bids.begin()->first;
-                        quote.bid_size = updated.bids.begin()->second;
-                        quote.ask = updated.asks.begin()->first;
-                        quote.ask_size = updated.asks.begin()->second;
+                        quote.bid = updated.best_bid();
+                        quote.bid_size = updated.best_bid_size();
+                        quote.ask = updated.best_ask();
+                        quote.ask_size = updated.best_ask_size();
                         quote.ts_local = tsc_cycles();
                         emit_quote = true;
                     }
@@ -251,9 +249,10 @@ void CoinbaseWsIn::handle_message(CoinbaseAdapter& adapter, std::string_view msg
     }
 
     auto& parser = fast_json::get_dom_parser();
-    padded_string padded(msg.data(), msg.size());
+    auto& ws_buf = fast_json::get_ws_buffer();
+    const char* buf = ws_buf.prepare(msg);
     dom::element doc;
-    auto parse_result = parser.parse(padded);
+    auto parse_result = parser.parse(buf, msg.size());
     if (parse_result.error()) [[unlikely]] return;
     doc = parse_result.value();
 

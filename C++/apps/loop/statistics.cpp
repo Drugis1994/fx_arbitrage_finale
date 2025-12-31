@@ -20,8 +20,9 @@ std::atomic<uint64_t> g_opportunities_dropped{0};
 
 std::atomic<uint64_t> g_latency_sum_ns{0};
 std::atomic<uint64_t> g_latency_count{0};
-std::atomic<uint64_t> g_latency_max_ns{0};
-std::atomic<uint64_t> g_latency_min_ns{UINT64_MAX};
+// Separate cache lines for min/max to avoid false sharing under contention
+alignas(64) std::atomic<uint64_t> g_latency_max_ns{0};
+alignas(64) std::atomic<uint64_t> g_latency_min_ns{UINT64_MAX};
 std::atomic<uint64_t> g_latency_buckets[8] = {};
 
 std::atomic<uint64_t> g_loop_count{0};
@@ -47,6 +48,16 @@ std::atomic<uint64_t> g_ioc_heartbeat{0};
 std::atomic<uint64_t> g_ioc_last_heartbeat_ns{0};
 
 std::atomic<uint64_t> g_pair_arb_found{0};
+
+// T3 Fast Path metrics
+std::atomic<uint64_t> g_t3_signals_verified{0};
+std::atomic<uint64_t> g_t3_signals_rejected{0};
+std::atomic<uint64_t> g_t3_queue_latency_sum_ns{0};
+std::atomic<uint64_t> g_t3_queue_latency_count{0};
+std::atomic<uint64_t> g_t3_queue_latency_max_ns{0};
+std::atomic<uint64_t> g_t3_verify_latency_sum_ns{0};
+std::atomic<uint64_t> g_t3_verify_latency_count{0};
+std::atomic<uint64_t> g_t3_queue_depth_max{0};
 
 int g_venue_index_by_id[MAX_VENUE_STATS];
 std::vector<VenueRouteStats> g_route_stats_by_venue;

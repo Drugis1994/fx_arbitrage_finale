@@ -65,6 +65,11 @@ inline uint64_t now_sec() {
 
 // Parse PEM EC private key - handles both raw and escaped newlines
 inline EVP_PKEY *parse_ec_private_key(const std::string &pem_str) {
+    if (pem_str.empty()) {
+        fprintf(stderr, "JWT: EC key is empty\n");
+        return nullptr;
+    }
+
     // Handle escaped newlines (\n as literal characters)
     std::string pem = pem_str;
     size_t pos = 0;
@@ -73,8 +78,21 @@ inline EVP_PKEY *parse_ec_private_key(const std::string &pem_str) {
         pos += 1;
     }
 
+    // Check for PEM headers
+    bool has_ec_header = (pem.find("-----BEGIN EC PRIVATE KEY-----") != std::string::npos);
+    bool has_pkcs8_header = (pem.find("-----BEGIN PRIVATE KEY-----") != std::string::npos);
+    if (!has_ec_header && !has_pkcs8_header) {
+        fprintf(stderr, "JWT: EC key missing PEM headers (expected BEGIN EC PRIVATE KEY or BEGIN PRIVATE KEY)\n");
+        fprintf(stderr, "JWT: Key starts with: %.40s%s\n",
+                pem.c_str(), pem.length() > 40 ? "..." : "");
+        return nullptr;
+    }
+
     BIO *bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
-    if (!bio) return nullptr;
+    if (!bio) {
+        fprintf(stderr, "JWT: Failed to create BIO\n");
+        return nullptr;
+    }
 
     EVP_PKEY *key = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
     BIO_free(bio);
@@ -84,6 +102,8 @@ inline EVP_PKEY *parse_ec_private_key(const std::string &pem_str) {
         char err_buf[256];
         ERR_error_string_n(err, err_buf, sizeof(err_buf));
         fprintf(stderr, "JWT: Failed to parse EC key: %s\n", err_buf);
+        fprintf(stderr, "JWT: Key length=%zu, has_ec=%d, has_pkcs8=%d\n",
+                pem.length(), has_ec_header, has_pkcs8_header);
     }
 
     return key;

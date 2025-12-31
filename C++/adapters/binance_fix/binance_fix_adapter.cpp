@@ -1,10 +1,11 @@
 // binance_fix_adapter.cpp - Binance FIX API adapter implementation
 #include "binance_fix_adapter.h"
-#include "http_client.h"  // http_get, http_post
+#include "http/http_client.h"  // http_get, http_post
 #include "auth/hmac_sha256.h"
 #include "utils/logger.h"
 #include "utils/ticks.h"
 #include "venue/venue_symbol_normalizer.h"  // sym_to_venue
+#include "infra/cpu_affinity.h"
 #include <nlohmann/json.hpp>
 #include <chrono>
 #include <cstring>
@@ -12,6 +13,9 @@
 using json = nlohmann::json;
 
 namespace adapter {
+
+// IO thread role counter - starts at 3 (0=ingestion, 1=engine, 2=execution, 3+=IO)
+static std::atomic<int> s_io_thread_role{3};
 
 // =============================================================================
 // C API Trampolines
@@ -179,8 +183,12 @@ int BinanceFixAdapter::connect(const char** symbols, size_t n_symbols, int chann
         log_warn("binance_fix", "disconnected", "FIX disconnected: %s", reason.c_str());
     });
 
-    // Start IO thread
+    // Start IO thread with CPU pinning
     io_thread_ = std::thread([this]() {
+        // Best-effort CPU pinning: IO threads use roles 3+ (E-cores on Apple Silicon)
+        int role = s_io_thread_role.fetch_add(1, std::memory_order_relaxed);
+        cpu_pin_latency_critical(role);
+
         io_ctx_->run();
     });
 
