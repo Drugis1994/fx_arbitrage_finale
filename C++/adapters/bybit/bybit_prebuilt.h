@@ -12,11 +12,10 @@
 // Expected savings: ~200ns per order (JSON template pre-built)
 
 #include "prebuilt_order_base.h"
+#include "prebuilt_cache_base.h"
 #include <cstdint>
 #include <cstring>
 #include <string_view>
-#include <string>
-#include <unordered_map>
 
 namespace adapter {
 
@@ -58,44 +57,8 @@ struct alignas(64) BybitPrebuiltOrder {
 };
 
 // =============================================================================
-// BybitPrebuiltCache - Symbol-indexed prebuilt orders
+// BybitPrebuiltCache - Symbol-indexed prebuilt orders (uses generic base)
 // =============================================================================
-class BybitPrebuiltCache {
-public:
-    void init_symbol(const char* bb_symbol, const char* side,
-                     int qty_precision, double step_size, double min_notional) {
-        std::string key = make_key(bb_symbol, side);
-        auto& order = orders_[key];
-        order.init(bb_symbol, side, qty_precision, step_size, min_notional);
-    }
-
-    [[gnu::hot]]
-    BybitPrebuiltOrder* get(const std::string& bb_symbol, const char* side) {
-        std::string key = make_key(bb_symbol.c_str(), side);
-        auto it = orders_.find(key);
-        return (it != orders_.end()) ? &it->second : nullptr;
-    }
-
-    bool has(const std::string& bb_symbol, const char* side) const {
-        std::string key = make_key(bb_symbol.c_str(), side);
-        return orders_.find(key) != orders_.end();
-    }
-
-    size_t size() const { return orders_.size(); }
-    bool is_ready() const { return !orders_.empty(); }
-    void clear() { orders_.clear(); }
-
-private:
-    std::unordered_map<std::string, BybitPrebuiltOrder> orders_;
-
-    static std::string make_key(const char* symbol, const char* side) {
-        std::string key;
-        key.reserve(32);
-        key = symbol;
-        key += '_';
-        key += side;
-        return key;
-    }
-};
+using BybitPrebuiltCache = PrebuiltCacheBase<BybitPrebuiltOrder>;
 
 } // namespace adapter
