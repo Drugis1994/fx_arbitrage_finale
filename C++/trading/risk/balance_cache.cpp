@@ -1,6 +1,7 @@
 #include "risk/balance_cache.h"
 #include "utils/ticks.h"
 #include "utils/cache_line_atomic.h"
+#include "config/params.h"
 
 #include <string.h>
 #include <atomic>
@@ -71,9 +72,9 @@ struct alignas(64) VenueCache {
 // =============================================================================
 
 static balance_cache_config_t g_config = {
-    .min_fetch_interval_ns = 1000000000ULL,    // 1 second
-    .rate_limit_backoff_ns = 5000000000ULL,    // 5 seconds
-    .stale_threshold_ns = 10000000000ULL,      // 10 seconds
+    .min_fetch_interval_ns = params::timing::BALANCE_MIN_FETCH_NS,
+    .rate_limit_backoff_ns = params::timing::BALANCE_RATE_LIMIT_NS,
+    .stale_threshold_ns = params::timing::BALANCE_STALE_THRESHOLD_NS,
     .min_balance_buffer = 0.05,                 // 5% buffer
     .auto_fetch_on_miss = 0
 };

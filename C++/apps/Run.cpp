@@ -449,8 +449,8 @@ int main(int argc, char *argv[]) {
         burst_config_t burst_cfg = burst_default_config();
         burst_cfg.sender_core = 2;      // Dedicated core for order sender
         burst_cfg.reconciler_core = 3;  // Dedicated core for fill reconciler
-        burst_cfg.leg_timeout_ns = 500000000ULL;   // 500ms per leg
-        burst_cfg.burst_timeout_ns = 2000000000ULL; // 2s total timeout
+        burst_cfg.leg_timeout_ns = params::timing::LEG_ORDER_TIMEOUT_NS;
+        burst_cfg.burst_timeout_ns = params::timing::BURST_TOTAL_TIMEOUT_NS;
         burst_cfg.use_market_exit = 0;  // Use aggressive IOC for exits
         burst_set_config(&burst_cfg);
 
@@ -464,9 +464,9 @@ int main(int argc, char *argv[]) {
     // Initialize burst unwind executor (for triangle arb recovery)
     {
         unwind_config_t unwind_cfg = unwind_default_config();
-        unwind_cfg.urgent_after_ns = 500000000ULL;    // 500ms → HIGH urgency
-        unwind_cfg.critical_after_ns = 2000000000ULL; // 2s → CRITICAL urgency
-        unwind_cfg.order_timeout_ns = 5000000000ULL;  // 5s per order
+        unwind_cfg.urgent_after_ns = params::timing::UNWIND_URGENT_AFTER_NS;
+        unwind_cfg.critical_after_ns = params::timing::UNWIND_CRITICAL_AFTER_NS;
+        unwind_cfg.order_timeout_ns = params::timing::UNWIND_ORDER_TIMEOUT_NS;
         unwind_cfg.enable_complete_cycle = 1;         // Allow finishing the triangle
         unwind_cfg.enable_best_path = 0;              // Disable BFS (too slow for HFT)
         unwind_cfg.prefer_reverse_path = 1;           // Prefer direct reversal
@@ -596,10 +596,10 @@ int main(int argc, char *argv[]) {
     // ==========================================================================
     {
         TriangleSignalBridgeConfig bridge_cfg{};
-        bridge_cfg.min_edge_bps = cfg.min_edge_bps > 0.0 ? cfg.min_edge_bps : 5.0;
+        bridge_cfg.min_edge_bps = cfg.min_edge_bps > 0.0 ? cfg.min_edge_bps : params::risk::TRI_MIN_EDGE_BPS;
         bridge_cfg.max_staleness_ns = 50000;        // 50μs max signal age
         bridge_cfg.min_fill_ratio = 0.5;
-        bridge_cfg.target_notional_usd = 1000.0;    // $1k default trade size
+        bridge_cfg.target_notional_usd = params::risk::TRI_TARGET_NOTIONAL_USD;
 
         // NOTE: tri (TriangleArbData) is currently nullptr - engine results flow
         // through arb_coordinator for now. Bridge step will return 0 until wired.
@@ -677,14 +677,14 @@ int main(int argc, char *argv[]) {
 
     // Main loop - poll for results and print stats
     uint64_t last_stats_print = now_ns();
-    const uint64_t stats_interval_ns = 5000000000ULL;  // 5 seconds
+    const uint64_t stats_interval_ns = params::timing::STATS_PRINT_INTERVAL_NS;
 
     // Adaptive backoff for CPU efficiency during idle periods
     // Multi-tier: (1) spin + pause, (2) yield, (3) nanosleep
     uint32_t idle_count = 0;
-    const uint32_t BACKOFF_TIER1 = 64;          // 0-63: aggressive spin with pause
-    const uint32_t BACKOFF_TIER2 = 256;         // 64-255: sched_yield()
-    const uint32_t BACKOFF_MAX = 1024;          // 256+: nanosleep (cap counter)
+    const uint32_t BACKOFF_TIER1 = params::tuning::ADAPTIVE_BACKOFF_TIER1;
+    const uint32_t BACKOFF_TIER2 = params::tuning::ADAPTIVE_BACKOFF_TIER2;
+    const uint32_t BACKOFF_MAX = params::tuning::ADAPTIVE_BACKOFF_MAX;
 
     // Configure pair arb detection (cross-venue 2-leg arbitrage)
     // IMPORTANT: Never hardcode fees - require dynamic fee from venue or explicit config
@@ -824,7 +824,7 @@ int main(int argc, char *argv[]) {
     // Uses event-driven wakeup: immediate fetch on order fills, else 200ms timeout
     balance_thread = std::thread([&venues]() {
         std::unordered_map<int, uint64_t> last_fail_ns;
-        const uint64_t log_interval_ns = 60000000000ULL;  // 60s
+        const uint64_t log_interval_ns = params::timing::BALANCE_LOG_INTERVAL_NS;
         std::array<venue_balance_t, BALANCE_CACHE_MAX_CURRENCIES> balances{};
 
         while (!g_shutdown_requested.load(std::memory_order_relaxed)) {
@@ -870,7 +870,7 @@ int main(int argc, char *argv[]) {
     // Deduplication for pair arb printing (only print changes)
     static std::string last_pair_arb_key;
     static uint64_t last_pair_arb_print_ns = 0;
-    const uint64_t pair_arb_print_cooldown_ns = 1000000000ULL;  // 1 second cooldown
+    const uint64_t pair_arb_print_cooldown_ns = params::timing::PAIR_ARB_LOG_COOLDOWN_NS;
 
     while (!g_shutdown_requested.load(std::memory_order_acquire)) {
         uint64_t loop_start = now_ns();

@@ -43,6 +43,27 @@ namespace timing {
     constexpr uint64_t NS_PER_MS             = 1'000'000ULL;
     constexpr uint64_t NS_PER_SEC            = 1'000'000'000ULL;
     constexpr uint64_t MS_PER_SEC            = 1000ULL;
+
+    // Triangle/Burst Execution Timeouts
+    constexpr uint64_t LEG_ORDER_TIMEOUT_NS      = 500'000'000ULL;     // 500ms per leg
+    constexpr uint64_t BURST_TOTAL_TIMEOUT_NS    = 2'000'000'000ULL;   // 2s total burst timeout
+    constexpr uint64_t UNWIND_URGENT_AFTER_NS    = 500'000'000ULL;     // 500ms → HIGH urgency
+    constexpr uint64_t UNWIND_CRITICAL_AFTER_NS  = 2'000'000'000ULL;   // 2s → CRITICAL urgency
+    constexpr uint64_t UNWIND_ORDER_TIMEOUT_NS   = 5'000'000'000ULL;   // 5s per unwind order
+
+    // Logging & Statistics Intervals
+    constexpr uint64_t STATS_PRINT_INTERVAL_NS   = 5'000'000'000ULL;   // 5s stats printing
+    constexpr uint64_t BALANCE_LOG_INTERVAL_NS   = 60'000'000'000ULL;  // 60s balance logging
+    constexpr uint64_t PAIR_ARB_LOG_COOLDOWN_NS  = 1'000'000'000ULL;   // 1s pair arb log cooldown
+
+    // Balance Cache Intervals
+    constexpr uint64_t BALANCE_MIN_FETCH_NS      = 1'000'000'000ULL;   // 1s min between fetches
+    constexpr uint64_t BALANCE_RATE_LIMIT_NS     = 5'000'000'000ULL;   // 5s rate limit backoff
+    constexpr uint64_t BALANCE_STALE_THRESHOLD_NS = 10'000'000'000ULL; // 10s stale threshold
+
+    // Depth Staleness
+    constexpr uint64_t DEPTH_MAX_AGE_NS          = 50'000'000ULL;      // 50ms depth staleness
+    constexpr uint64_t DEPTH_STALE_WARN_NS       = 100'000'000ULL;     // 100ms warning threshold
 }
 
 // =============================================================================
@@ -83,6 +104,17 @@ namespace risk {
 
     // Retry attempts
     constexpr int    MAX_RETRY_ATTEMPTS      = 3;       // Max attempts for retryable operations
+
+    // Triangle Sequential Execution Defaults
+    constexpr double TRI_MIN_EDGE_BPS            = 5.0;    // Minimum edge for triangle
+    constexpr double TRI_TARGET_NOTIONAL_USD     = 1000.0; // Target triangle size
+    constexpr double TRI_MIN_NOTIONAL_USD        = 10.0;   // Minimum viable triangle
+    constexpr double TRI_MAX_EDGE_BPS            = 500.0;  // Sanity check threshold
+
+    // Pair Arb Execution Defaults
+    constexpr double PAIR_MIN_EDGE_BPS           = 3.0;    // Minimum edge for pair arb
+    constexpr double PAIR_MAX_SLIP_BPS           = 50.0;   // Max slippage for pair arb
+    constexpr double PAIR_MAX_NOTIONAL_USD       = 1000.0; // Max per-leg pair arb size
 }
 
 // =============================================================================
@@ -275,6 +307,12 @@ namespace tuning {
     constexpr int    SEQLOCK_MAX_SPINS       = 1000;    // ~2µs at 2ns per pause (was 10000)
     constexpr int    ATOMIC_BACKOFF_SPINS    = 16;
     constexpr int    BALANCE_READ_SPINS      = 100;     // Max read spins for balance cache
+
+    // Adaptive CPU Backoff (Main Event Loop)
+    // Multi-tier backoff for CPU efficiency during idle periods
+    constexpr uint32_t ADAPTIVE_BACKOFF_TIER1    = 64;     // 0-63: aggressive spin with pause
+    constexpr uint32_t ADAPTIVE_BACKOFF_TIER2    = 256;    // 64-255: sched_yield()
+    constexpr uint32_t ADAPTIVE_BACKOFF_MAX      = 1024;   // 256+: nanosleep (cap counter)
 
     // Batch processing
     constexpr int    POLL_CHUNK_SIZE         = 512;
