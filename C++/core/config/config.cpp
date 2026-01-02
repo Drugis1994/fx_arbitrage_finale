@@ -569,37 +569,6 @@ static bool parse_config_file(const char *path, AppConfig &cfg)
             cfg.pair_arb_executor.max_active = pe["max_active"].get<int>();
     }
 
-    // Parse burst executor config
-    if (j.contains("burst_executor") && j["burst_executor"].is_object()) {
-        const auto& be = j["burst_executor"];
-        if (be.contains("sender_core"))
-            cfg.burst_executor.sender_core = be["sender_core"].get<int>();
-        if (be.contains("reconciler_core"))
-            cfg.burst_executor.reconciler_core = be["reconciler_core"].get<int>();
-        if (be.contains("leg_timeout_ms"))
-            cfg.burst_executor.leg_timeout_ns = static_cast<uint64_t>(be["leg_timeout_ms"].get<double>() * 1e6);
-        if (be.contains("burst_timeout_ms"))
-            cfg.burst_executor.burst_timeout_ns = static_cast<uint64_t>(be["burst_timeout_ms"].get<double>() * 1e6);
-        if (be.contains("unwind_timeout_ms"))
-            cfg.burst_executor.unwind_timeout_ns = static_cast<uint64_t>(be["unwind_timeout_ms"].get<double>() * 1e6);
-        if (be.contains("min_fill_ratio"))
-            cfg.burst_executor.min_fill_ratio = be["min_fill_ratio"].get<double>();
-        if (be.contains("max_imbalance_ratio"))
-            cfg.burst_executor.max_imbalance_ratio = be["max_imbalance_ratio"].get<double>();
-        if (be.contains("max_exit_slippage_bps"))
-            cfg.burst_executor.max_exit_slippage_bps = be["max_exit_slippage_bps"].get<double>();
-        if (be.contains("use_market_exit"))
-            cfg.burst_executor.use_market_exit = be["use_market_exit"].get<bool>();
-        if (be.contains("enable_partial_unwind"))
-            cfg.burst_executor.enable_partial_unwind = be["enable_partial_unwind"].get<bool>();
-        if (be.contains("log_all_bursts"))
-            cfg.burst_executor.log_all_bursts = be["log_all_bursts"].get<bool>();
-        if (be.contains("queue_size"))
-            cfg.burst_executor.queue_size = be["queue_size"].get<int>();
-        if (be.contains("max_active"))
-            cfg.burst_executor.max_active = be["max_active"].get<int>();
-    }
-
     if (j.contains("venues") && j["venues"].is_array())
     {
         cfg.venues.clear();
