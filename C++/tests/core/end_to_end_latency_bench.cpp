@@ -432,10 +432,15 @@ int main() {
     printf("  (produced %zu results)\n", total_results);
 
     // ==========================================================================
-    // STAGE 4: Pair Arb Scan
+    // STAGE 4: Pair Arb Scan [DISABLED - runtime_poll_pair_arb removed]
     // ==========================================================================
-    printf("\nStage 4: Pair Arb Scan\n");
+    // NOTE: runtime_poll_pair_arb was removed (replaced by pair_arb_verify_step).
+    // Production uses event-driven T3 path with PairArbCache + SIMD depth verification.
+    // To re-enable: initialize PairArbCache, PairArbDepthVerifier, and use pair_arb_verify_step().
+
+    printf("\nStage 4: Pair Arb Scan [DISABLED]\n");
     printf("─────────────────────────────────────────────────────────────────\n");
+    printf("  (Benchmark disabled - API changed to event-driven)\n");
 
     pair_arb_cfg pair_cfg{};
     pair_cfg.min_spread_bps = 5.0;
@@ -445,22 +450,8 @@ int main() {
     pair_cfg.max_skew_ms = 1000.0;
 
     pair_arb_result pair_results[64];
-
-    // Warmup
-    for (int i = 0; i < WARMUP; i++) {
-        runtime_poll_pair_arb(ctx, &pair_cfg, pair_results, 64);
-    }
-
-    t0 = std::chrono::high_resolution_clock::now();
-    size_t pair_found = 0;
-    for (int i = 0; i < ITERATIONS; i++) {
-        pair_found += runtime_poll_pair_arb(ctx, &pair_cfg, pair_results, 64);
-    }
-    t1 = std::chrono::high_resolution_clock::now();
-
-    double pair_ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / ITERATIONS;
-    printf("  Pair arb scan:              %6.1f ns/poll\n", pair_ns);
-    printf("  (found %zu opportunities)\n", pair_found);
+    (void)pair_cfg;  // Suppress unused warning
+    (void)pair_results;  // Suppress unused warning
 
     // ==========================================================================
     // STAGE 5: Pair Arb Depth Verification
@@ -653,7 +644,8 @@ int main() {
         runtime_push_tick_sync_by_indices(ctx, btc_usdt.i0, btc_usdt.j0, 1, bid, ask, 0, results, 64, &n_results);
 
         // T3: Sizing/balance check (pair arb + depth)
-        runtime_poll_pair_arb(ctx, &pair_cfg, pair_results, 64);
+        // NOTE: runtime_poll_pair_arb removed - use pair_arb_verify_step in production
+        // runtime_poll_pair_arb(ctx, &pair_cfg, pair_results, 64);
         test_result.depth_verified = 0;
         verify_pair_arb_depth(&test_result, buy_depth, sell_depth, 5.0, 0.5);
 
@@ -681,7 +673,7 @@ int main() {
         double bid = 0, ask = 0;
         extract_bid_ask_fast((const char*)(ticker_frame.data() + offset), len, bid, ask);
         runtime_push_tick_sync_by_indices(ctx, btc_usdt.i0, btc_usdt.j0, 1, bid, ask, 0, results, 64, &n_results);
-        runtime_poll_pair_arb(ctx, &pair_cfg, pair_results, 64);
+        // runtime_poll_pair_arb(ctx, &pair_cfg, pair_results, 64);  // Removed
         test_result.depth_verified = 0;
         verify_pair_arb_depth(&test_result, buy_depth, sell_depth, 5.0, 0.5);
         auto sig = hmac_signer.sign_hex(SAMPLE_ORDER_PAYLOAD);
@@ -704,7 +696,7 @@ int main() {
         runtime_push_tick_sync_by_indices(ctx, btc_usdt.i0, btc_usdt.j0, 1, bid, ask, 0, results, 64, &n_results);
 
         // T3: Sizing/balance check (pair arb + depth verification)
-        runtime_poll_pair_arb(ctx, &pair_cfg, pair_results, 64);
+        // runtime_poll_pair_arb(ctx, &pair_cfg, pair_results, 64);  // Removed
         test_result.depth_verified = 0;
         verify_pair_arb_depth(&test_result, buy_depth, sell_depth, 5.0, 0.5);
 

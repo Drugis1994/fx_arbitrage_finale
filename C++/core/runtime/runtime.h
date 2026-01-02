@@ -215,11 +215,7 @@ extern "C"
 struct pair_arb_cfg;
 struct pair_arb_result;
 
-// Poll for cross-venue pair arbitrage opportunities.
-// Unlike triangular arb which must be intra-venue, pair arb CAN cross venues.
-// Returns number of opportunities found (up to cap).
-size_t runtime_poll_pair_arb(runtime_ctx *ctx,
-                             const pair_arb_cfg *cfg,
-                             pair_arb_result *out, size_t cap);
+// NOTE: runtime_poll_pair_arb was removed (replaced by pair_arb_verify_step).
+// Production uses event-driven T3 fast path with integrated depth verification.
 
 #endif  // __cplusplus

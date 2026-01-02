@@ -484,57 +484,11 @@ void runtime_ingest_reset(runtime_ctx *ctx) {
 }
 
 // =============================================================================
-// Pair Arbitrage Polling
+// Pair Arbitrage (Event-Driven T3 Path)
 // =============================================================================
-
-size_t runtime_poll_pair_arb(runtime_ctx *ctx,
-                             const pair_arb_cfg *cfg,
-                             pair_arb_result *out, size_t cap) {
-    if (!ctx || !cfg || !out || cap == 0)
-        return 0;
-
-    ctx->pair_arb_pairs_cache.clear();
-    ctx->pair_arb_venues_cache.clear();
-
-    ctx->pair_arb_pairs_cache.reserve((size_t)ctx->n_pairs);
-    for (int i = 0; i < ctx->n_pairs; ++i) {
-        const struct pair_idx_entry *p = &ctx->pairs[i];
-        if (p->streamed && p->pair_slash) {
-            ctx->pair_arb_pairs_cache.push_back(p->pair_slash);
-        }
-    }
-
-    if (ctx->pair_arb_pairs_cache.empty())
-        return 0;
-
-    if (ctx->venue_cache_valid) [[likely]] {
-        ctx->pair_arb_venues_cache.reserve(ctx->active_venue_cache.size());
-        for (const auto *vb : ctx->active_venue_cache) {
-            ctx->pair_arb_venues_cache.push_back(vb->venue_id);
-        }
-    } else {
-        ctx->pair_arb_venues_cache.reserve(ctx->venue_books.size());
-        for (const auto &bp : ctx->venue_books) {
-            if (bp)
-                ctx->pair_arb_venues_cache.push_back(bp->venue_id);
-        }
-    }
-
-    if (ctx->pair_arb_venues_cache.size() < 2)
-        return 0;
-
-    std::vector<pair_arb_result> results;
-    results.reserve(cap);
-    size_t found = plan_pair_arbitrage(ctx, ctx->pair_arb_pairs_cache,
-                                       ctx->pair_arb_venues_cache, *cfg, results);
-
-    size_t copied = std::min(found, cap);
-    for (size_t i = 0; i < copied; ++i) {
-        out[i] = results[i];
-    }
-
-    return copied;
-}
+// NOTE: runtime_poll_pair_arb removed - replaced by pair_arb_verify_step().
+// Production uses event-driven signal queue (PairArbCache) + SIMD depth verification.
+// Old polling approach (O(n²) scan) replaced with tick-triggered O(k) verification.
 
 // =============================================================================
 // Seal-Pattern API

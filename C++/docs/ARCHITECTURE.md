@@ -144,9 +144,10 @@
 │   │    └────────────────────────────────────────────────────────────────────────────────────────────┘   │   │
 │   │                                                                                                      │   │
 │   │    ┌────────────────────────────────────────────────────────────────────────────────────────────┐   │   │
-│   │    │  3. PAIR ARB POLL (Cross-venue)                                                            │   │   │
-│   │    │     runtime_poll_pair_arb()                                                                 │   │   │
-│   │    │       → Detect cross-venue spread opportunities                                             │   │   │
+│   │    │  3. PAIR ARB VERIFY (Cross-venue T3 Fast Path)                                             │   │   │
+│   │    │     pair_arb_verify_step()                                                                  │   │   │
+│   │    │       → Drain signals from PairArbCache (tick-triggered)                                    │   │   │
+│   │    │       → SIMD depth verification (~16ns per signal)                                          │   │   │
 │   │    │       → Buy on venue A, sell on venue B                                                     │   │   │
 │   │    └────────────────────────────────────────────────────────────────────────────────────────────┘   │   │
 │   │                                                                                                      │   │
