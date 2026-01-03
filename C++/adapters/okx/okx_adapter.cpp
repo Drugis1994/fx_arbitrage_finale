@@ -26,7 +26,7 @@ namespace adapter {
 DEFINE_ADAPTER_TRAMPOLINES(OkxAdapter, okx)
 
 // Use common auth function
-using auth::hmac_sha256_b64;
+using auth::hmac_sha256_base64;
 using auth::hmac_sha256_b64_fast;
 
 void OkxAdapter::configure_ws_client(WsClientAsync& client) {

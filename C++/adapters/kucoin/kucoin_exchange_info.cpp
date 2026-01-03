@@ -178,7 +178,7 @@ std::string KucoinAdapter::sign_request(uint64_t timestamp, const std::string& m
         pos += path_len;
         memcpy(prehash_buf + pos, body.data(), body_len);
         pos += body_len;
-        return auth::hmac_sha256_b64(state_.api_secret, std::string(prehash_buf, pos));
+        return auth::hmac_sha256_base64(state_.api_secret, std::string(prehash_buf, pos));
     }
     // Fallback for very long bodies
     std::string prehash;
@@ -187,7 +187,7 @@ std::string KucoinAdapter::sign_request(uint64_t timestamp, const std::string& m
     prehash.append(method);
     prehash.append(path);
     prehash.append(body);
-    return auth::hmac_sha256_b64(state_.api_secret, prehash);
+    return auth::hmac_sha256_base64(state_.api_secret, prehash);
 }
 
 std::vector<std::string> KucoinAdapter::auth_headers(const std::string& method,
@@ -195,7 +195,7 @@ std::vector<std::string> KucoinAdapter::auth_headers(const std::string& method,
                                                       const std::string& body) {
     uint64_t timestamp = timer::wall_ms();
     std::string sign = sign_request(timestamp, method, path, body);
-    std::string passphrase_enc = auth::hmac_sha256_b64(state_.api_secret, state_.api_passphrase);
+    std::string passphrase_enc = auth::hmac_sha256_base64(state_.api_secret, state_.api_passphrase);
 
     auto& hb = fast_fmt::get_header_builder();
     hb.reset();

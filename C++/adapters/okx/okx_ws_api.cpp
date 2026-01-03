@@ -169,7 +169,7 @@ std::string OkxWsApi::sign_login(const std::string& timestamp) {
     // prehash = timestamp + "GET" + "/users/self/verify"
     // signature = Base64(HMAC-SHA256(prehash, secret))
     std::string prehash = timestamp + "GET" + "/users/self/verify";
-    return auth::hmac_sha256_b64(api_secret_, prehash);
+    return auth::hmac_sha256_base64(api_secret_, prehash);
 }
 
 void OkxWsApi::send_login() {

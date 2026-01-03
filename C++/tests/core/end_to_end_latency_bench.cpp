@@ -442,6 +442,9 @@ int main() {
     printf("─────────────────────────────────────────────────────────────────\n");
     printf("  (Benchmark disabled - API changed to event-driven)\n");
 
+    // Stub values for disabled benchmark (used in summary)
+    double pair_ns = 0.0;
+
     pair_arb_cfg pair_cfg{};
     pair_cfg.min_spread_bps = 5.0;
     pair_cfg.max_age_ms = 1000.0;

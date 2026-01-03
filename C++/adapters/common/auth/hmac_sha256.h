@@ -51,9 +51,4 @@ inline std::string hmac_sha256_base64(const std::string &key, const std::string 
     return result;
 }
 
-// Alias for shorter name
-inline std::string hmac_sha256_b64(const std::string &key, const std::string &data) {
-    return hmac_sha256_base64(key, data);
-}
-
 } // namespace auth
