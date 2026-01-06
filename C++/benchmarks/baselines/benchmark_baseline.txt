@@ -1,0 +1,28 @@
+Venues sealed: 1 registered, cache warmed
+TSC initialized:
+  Frequency: 1.00 GHz
+  Overhead: 0 cycles (~0.0 ns)
+Benchmark config: n_ccy=150 pairs=22350 iters=100000
+Pre-resolving 22350 pairs...
+Initializing prices...
+Warming up...
+Running SYNC benchmark (100000 ticks)...
+
+╔══════════════════════════════════════════════════════════════╗
+║            SYNC HOT-PATH BENCHMARK (Production)              ║
+╠══════════════════════════════════════════════════════════════╣
+║  Config: 150 currencies, 22350 pairs, 100000 ticks           ║
+╠══════════════════════════════════════════════════════════════╣
+║  Mean latency:            25.9 ns/tick                      ║
+║  p50 latency:             41.0 ns                           ║
+║  p95 latency:             42.0 ns                           ║
+║  p99 latency:             42.0 ns                           ║
+║  Min latency:              0.0 ns                           ║
+║  Max latency:            209.0 ns                           ║
+╠══════════════════════════════════════════════════════════════╣
+║  Throughput:             23.30 M ticks/sec                  ║
+║  Total elapsed:           4.29 ms                           ║
+║  Arb results:                0                               ║
+╚══════════════════════════════════════════════════════════════╝
+
+Summary: 25.9 ns/tick (p50=41.0 p99=42.0) | 23.30M ticks/sec

@@ -1,0 +1,71 @@
+{
+  "_comment": "Core venues (Binance/OKX/Kraken/Coinbase) mainnet readonly",
+  "mode": "readonly",
+  "confirm_production": true,
+  "instruments": [],
+  "start_ccy": "USDT",
+  "risk": {
+    "min_edge_bps": -9999.0,
+    "max_notional_per_leg": 5000.0,
+    "max_concurrent_orders": 5,
+    "max_slip_bps": 9999.0,
+    "max_snap_age_ms": 0.0,
+    "max_ingest_to_decision_ms": 0.0,
+    "max_order_latency_ms": 0.0,
+    "max_data_gap_ms": 0.0,
+    "decision_min_interval_ms": 1.0,
+    "print_decisions": true,
+    "daily_loss_limit": -500.0,
+    "max_consecutive_fails": 3,
+    "max_consecutive_slow": 3,
+    "max_exit_cost_bps": 50.0,
+    "depth_factor": 0.7,
+    "order_timeout_ms": 5000.0,
+    "max_exit_slip_bps": 100.0,
+    "min_order_size_usd": 10.0,
+    "min_balance_buffer": 0.01
+  },
+  "ws_ping_interval_sec": 30,
+  "stale_timeout_ms": 5000,
+  "ingest_max_q": 65536,
+  "venues": [
+    {
+      "id": 1,
+      "name": "binance",
+      "type": "binance_native",
+      "ws_ping_interval_sec": 30,
+      "stale_timeout_ms": 5000,
+      "instruments_file": "instrument_lists/binance.txt"
+    },
+    {
+      "id": 3,
+      "name": "okx",
+      "type": "okx_native",
+      "rest_url": "https://eea.okx.com",
+      "ws_url": "wss://wseea.okx.com:8443/ws/v5/public",
+      "ws_ping_interval_sec": 25,
+      "stale_timeout_ms": 5000,
+      "instruments_file": "instrument_lists/okx.txt"
+    },
+    {
+      "id": 4,
+      "name": "kraken",
+      "type": "kraken_native",
+      "rest_url": "https://api.kraken.com",
+      "ws_url": "wss://ws.kraken.com",
+      "ws_ping_interval_sec": 30,
+      "stale_timeout_ms": 5000,
+      "instruments_file": "instrument_lists/kraken.txt"
+    },
+    {
+      "id": 6,
+      "name": "coinbase",
+      "type": "coinbase_native",
+      "rest_url": "https://api.coinbase.com",
+      "ws_url": "wss://advanced-trade-ws.coinbase.com",
+      "ws_ping_interval_sec": 30,
+      "stale_timeout_ms": 5000,
+      "instruments_file": "instrument_lists/coinbase.txt"
+    }
+  ]
+}

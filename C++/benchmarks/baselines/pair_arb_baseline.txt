@@ -1,0 +1,39 @@
+[PairArbCache] Sealed: 10 pairs, 4 venues, min_spread=5.0 bps, max_age=100.0 ms
+[PairArbCache]   pair[0]: PAIR0/QUOTE10 (i0=0, j0=10)
+[PairArbCache]   pair[1]: PAIR1/QUOTE11 (i0=1, j0=11)
+[PairArbCache]   pair[2]: PAIR2/QUOTE12 (i0=2, j0=12)
+[PairArbCache]   pair[3]: PAIR3/QUOTE13 (i0=3, j0=13)
+[PairArbCache]   pair[4]: PAIR4/QUOTE14 (i0=4, j0=14)
+[PairArbCache]   pair[5]: PAIR5/QUOTE15 (i0=5, j0=15)
+[PairArbCache]   pair[6]: PAIR6/QUOTE16 (i0=6, j0=16)
+[PairArbCache]   pair[7]: PAIR7/QUOTE17 (i0=7, j0=17)
+[PairArbCache]   pair[8]: PAIR8/QUOTE18 (i0=8, j0=18)
+[PairArbCache]   pair[9]: PAIR9/QUOTE19 (i0=9, j0=19)
+[PairArbCache]   venue[0]: enabled, fee=10.00 bps
+[PairArbCache]   venue[1]: enabled, fee=15.00 bps
+[PairArbCache]   venue[2]: enabled, fee=8.00 bps
+[PairArbCache]   venue[3]: enabled, fee=12.00 bps
+=== PairArbCache Benchmark ===
+
+Configuration:
+  pairs: 10
+  venues: 4
+  min_spread_bps: 5.0
+
+Warming up...
+
+Benchmark results (target: ~6-10ns/tick):
+  no_match path: 14.06 ns/tick (1000000 iterations)
+  same_venue path: 33.38 ns/tick (1000000 iterations)
+  no_opportunity path: 30.40 ns/tick (1000000 iterations)
+  opportunity path: 29.70 ns/tick (1000000 iterations, 713767 signals)
+  mixed workload: 31.44 ns/tick (1000000 iterations, 199642 signals)
+
+Statistics:
+  ticks_processed: 3301120
+  ticks_tracked: 3013440
+  signals_emitted: 3013376
+  signals_queued: 64
+  signals_dropped: 3013334
+
+=== Benchmark Complete ===
