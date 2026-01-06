@@ -48,6 +48,7 @@
 #endif
 
 #include "runtime/runtime.h"
+#include "core/config/params.h"
 #include "runtime/runtime_internal.h"  // For runtime_ctx struct access
 #include "utils/ringbuffer.h"
 #include "engine/results.h"
@@ -92,13 +93,11 @@
 #include "events/hft_eval.h"
 #include "init/startup_reconcile.h"
 #include "init/bootstrap.h"
+#include "utils/logger.h"
 
 // New HFT executors
-#include "trading/execution/triangle_burst_executor.h"
-#include "trading/planning/triangle_signal_bridge.h"
 #include "trading/execution/pair_arb_executor.h"
 #include "trading/execution/order_send_wrappers.h"
-#include "trading/execution/burst_unwind_executor.h"
 #include "trading/risk/risk_controller.h"
 #include "trading/risk/balance_poller.h"
 
@@ -106,15 +105,18 @@
 // Global State
 // =============================================================================
 
+static_assert(!params::apps::ENABLE_ASYNC_ENGINE_EVAL,
+              "Async engine eval must remain disabled in sync-only mode.");
+static_assert(!params::apps::ENABLE_BURST_EXECUTION,
+              "Burst execution must remain disabled in sync-only mode.");
+
 static runtime_ctx *g_ctx = nullptr;
 
 // Graceful shutdown flag
 static std::atomic<bool> g_shutdown_requested{false};
 static std::atomic<bool> g_kill_switch_handled{false};
 
-// Triangle Signal Bridge and Risk Context (P0 safety integration)
-static TriangleSignalBridge g_triangle_bridge{};
-static risk_ctx* g_risk_ctx = nullptr;
+// Sync-only mode: no triangle signal bridge or burst execution.
 
 // =============================================================================
 // Order Event State and Handler
@@ -143,8 +145,8 @@ static void install_terminate_handler() {
     std::set_terminate([]() {
         fprintf(stderr, "terminate called (thread=%lu)\n",
                 (unsigned long)pthread_self());
-        void *bt[64];
-        int n = backtrace(bt, 64);
+        void *bt[params::buffers::BACKTRACE_FRAME_COUNT];
+        int n = backtrace(bt, params::buffers::BACKTRACE_FRAME_COUNT);
         backtrace_symbols_fd(bt, n, STDERR_FILENO);
         std::_Exit(1);
     });
@@ -175,48 +177,6 @@ static int connect_venue(VenueCtx &v) {
     return connect_venue_stream(v, g_ctx);
 }
 
-// =============================================================================
-// UNWIND CALLBACKS - For burst_unwind_executor to get prices and symbols
-// =============================================================================
-
-// Get current bid/ask for a symbol from a venue
-// Uses runtime's venue_book for price lookups
-static int unwind_price_callback(int venue_id, const char* symbol, double* bid, double* ask) {
-    if (!g_ctx || !symbol || !bid || !ask) return 0;
-
-    // Parse symbol to get from/to currency indices
-    // Symbol format is venue-specific (e.g., "BTCUSDT" or "BTC/USDT")
-    // For now, try to find the pair in the runtime
-    int n_ccy = runtime_ccy_count(g_ctx);
-    for (int from = 0; from < n_ccy; ++from) {
-        for (int to = 0; to < n_ccy; ++to) {
-            if (from == to) continue;
-            uint64_t ts_ns;
-            if (runtime_venue_best(g_ctx, venue_id, from, to, bid, ask, &ts_ns)) {
-                // Check if this matches the requested symbol
-                char instr[32];
-                int inverted;
-                if (runtime_find_streamed_pair(g_ctx, from, to, instr, sizeof(instr), &inverted)) {
-                    // Compare with requested symbol (simplified comparison)
-                    if (strcmp(instr, symbol) == 0) {
-                        return 1;
-                    }
-                }
-            }
-        }
-    }
-    return 0;
-}
-
-// Convert currency indices to venue-specific symbol
-// Uses runtime's instrument mapping
-static int unwind_symbol_callback(int venue_id, int from_ccy, int to_ccy, char* symbol, int* inverted) {
-    if (!g_ctx || !symbol || !inverted) return 0;
-
-    // Find the streamed pair connecting these currencies
-    return runtime_find_streamed_pair(g_ctx, from_ccy, to_ccy, symbol, 32, inverted);
-}
-
 // startup::reconcile_venue is in init/startup_reconcile.cpp
 // capture_stage_snapshot, log_stage_delta, and all quote/edge counters
 // are in loop/statistics.h (stats:: namespace)
@@ -228,6 +188,7 @@ static int unwind_symbol_callback(int venue_id, int from_ccy, int to_ccy, char* 
 // =============================================================================
 
 int main(int argc, char *argv[]) {
+    TRACE_ONCE("Run.main");
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
     install_terminate_handler();
@@ -268,9 +229,9 @@ int main(int argc, char *argv[]) {
     }
     g_max_edge_bps = cfg.max_edge_bps;
     if (cfg.max_route_age_ms > 0.0) {
-        g_max_route_age_ns = static_cast<uint64_t>(cfg.max_route_age_ms * 1e6);
+        g_max_route_age_ns = static_cast<uint64_t>(cfg.max_route_age_ms * params::timing::NS_PER_MS);
     } else if (cfg.max_snap_age_ms > 0.0) {
-        g_max_route_age_ns = static_cast<uint64_t>(cfg.max_snap_age_ms * 1e6);
+        g_max_route_age_ns = static_cast<uint64_t>(cfg.max_snap_age_ms * params::timing::NS_PER_MS);
     }
 
     bootstrap::init_trade_logging();
@@ -333,10 +294,14 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    g_use_sync_eval = cfg.sync_eval;
-    // Sync eval is preferred for HFT - engine processes ticks in <50ns
-    // Async mode adds ~1-5μs overhead from ringbuffer + context switch
-    fprintf(stderr, "✓ %s eval (%zu venues)\n", g_use_sync_eval ? "Sync" : "Async", venues.size());
+    if (!cfg.sync_eval) {
+        fprintf(stderr, "Sync-only build: set sync_eval=true (async engine eval is disabled)\n");
+        for (auto &v : venues) v.stream->destroy(v.stream);
+        instrument_registry_destroy(ireg);
+        return 1;
+    }
+    g_use_sync_eval = true;
+    fprintf(stderr, "✓ Sync eval (sync-only) (%zu venues)\n", venues.size());
 
     // Create runtime
     std::vector<const char *> instr_ptrs;
@@ -357,33 +322,25 @@ int main(int argc, char *argv[]) {
     // Pre-register all venues BEFORE runtime_start() seals them
     bootstrap::register_venues_with_runtime(venues, g_ctx);
 
-    if (g_use_sync_eval && runtime_uses_global_engine(g_ctx) && venues.size() > 1) {
+    if (runtime_uses_global_engine(g_ctx) && venues.size() > 1) {
         fprintf(stderr,
-                "⚠️  sync_eval with global engine + multi-venue is unsafe; forcing async. "
-                "Use per-venue start_ccy to enable sync.\n");
-        g_use_sync_eval = false;
-    }
-
-    engine_t *eng = runtime_engine(g_ctx);
-    if (!eng) {
-        fprintf(stderr, "engine_start failed\n");
+                "sync-only requires per-venue start_ccy (global engine + multi-venue is unsupported)\n");
         runtime_destroy(g_ctx);
         for (auto &v : venues) v.stream->destroy(v.stream);
         instrument_registry_destroy(ireg);
         return 1;
     }
-    if (g_use_sync_eval) {
-        // Sync eval requires engine thread OFF; seal venues only.
-        runtime_seal_venues(g_ctx);
-    } else {
-        if (!runtime_start(g_ctx)) {
-            fprintf(stderr, "engine_start failed\n");
-            runtime_destroy(g_ctx);
-            for (auto &v : venues) v.stream->destroy(v.stream);
-            instrument_registry_destroy(ireg);
-            return 1;
-        }
+
+    engine_t *eng = runtime_engine(g_ctx);
+    if (!eng) {
+        fprintf(stderr, "engine_init failed\n");
+        runtime_destroy(g_ctx);
+        for (auto &v : venues) v.stream->destroy(v.stream);
+        instrument_registry_destroy(ireg);
+        return 1;
     }
+    // Sync eval requires engine thread OFF; seal venues only.
+    runtime_seal_venues(g_ctx);
 
     printf("🌐 Valuta-univers: %d\n", runtime_ccy_count(g_ctx));
     printf("📃 Instrumenter (%zu):\n", uniq_instr.size());
@@ -443,52 +400,6 @@ int main(int argc, char *argv[]) {
     };
     order_send_set_venue_lookup(venue_lookup, &venues);
 
-    // Initialize burst executor for triangle arb
-    if (burst_init()) {
-        // Configure CPU pinning for sender and reconciler threads (P2 optimization)
-        burst_config_t burst_cfg = burst_default_config();
-        burst_cfg.sender_core = 2;      // Dedicated core for order sender
-        burst_cfg.reconciler_core = 3;  // Dedicated core for fill reconciler
-        burst_cfg.leg_timeout_ns = params::timing::LEG_ORDER_TIMEOUT_NS;
-        burst_cfg.burst_timeout_ns = params::timing::BURST_TOTAL_TIMEOUT_NS;
-        burst_cfg.use_market_exit = 0;  // Use aggressive IOC for exits
-        burst_set_config(&burst_cfg);
-
-        burst_set_order_functions(order_send_ioc, order_send_market_exit);
-        fprintf(stderr, "⚡ Triangle burst executor: initialized (sender=core%d, reconciler=core%d)\n",
-                burst_cfg.sender_core, burst_cfg.reconciler_core);
-    } else {
-        fprintf(stderr, "⚠️  Triangle burst executor: init failed\n");
-    }
-
-    // Initialize burst unwind executor (for triangle arb recovery)
-    {
-        unwind_config_t unwind_cfg = unwind_default_config();
-        unwind_cfg.urgent_after_ns = params::timing::UNWIND_URGENT_AFTER_NS;
-        unwind_cfg.critical_after_ns = params::timing::UNWIND_CRITICAL_AFTER_NS;
-        unwind_cfg.order_timeout_ns = params::timing::UNWIND_ORDER_TIMEOUT_NS;
-        unwind_cfg.enable_complete_cycle = 1;         // Allow finishing the triangle
-        unwind_cfg.enable_best_path = 0;              // Disable BFS (too slow for HFT)
-        unwind_cfg.prefer_reverse_path = 1;           // Prefer direct reversal
-
-        if (unwind_init(&unwind_cfg) != 0) {
-            // Register venue streams for unwind execution
-            for (auto& v : venues) {
-                if (v.stream && v.id >= 0 && v.id < 16) {
-                    unwind_register_venue(v.id, v.stream);
-                }
-            }
-            // Register price and symbol callbacks for unwind execution
-            unwind_set_price_callback(unwind_price_callback);
-            unwind_set_symbol_callback(unwind_symbol_callback);
-            // Register as burst executor's unwind handler
-            unwind_register_burst_handler();
-            fprintf(stderr, "⚡ Burst unwind executor: initialized\n");
-        } else {
-            fprintf(stderr, "⚠️  Burst unwind executor: init failed\n");
-        }
-    }
-
     // Initialize pair arb executor
     if (pair_arb_exec_init()) {
         pair_arb_exec_set_order_functions(order_send_ioc, order_send_market_exit);
@@ -513,7 +424,7 @@ int main(int argc, char *argv[]) {
     std::thread balance_thread;
     bool balance_thread_started = false;
     if (cfg.staged_run) {
-        int step_sec = cfg.staged_run_step_sec > 0 ? cfg.staged_run_step_sec : 20;
+        int step_sec = cfg.staged_run_step_sec > 0 ? cfg.staged_run_step_sec : params::timing::DEFAULT_STAGED_RUN_STEP_SEC;
         int max_venues = (cfg.staged_run_max_venues > 0)
             ? std::min((int)venues.size(), cfg.staged_run_max_venues)
             : (int)venues.size();
@@ -526,9 +437,9 @@ int main(int argc, char *argv[]) {
                 connect_venue(venues[stage]);
 
                 StageSnapshot start = capture_stage_snapshot();
-                uint64_t end_ns = start.ts_ns + static_cast<uint64_t>(step_sec) * 1000000000ULL;
+                uint64_t end_ns = start.ts_ns + static_cast<uint64_t>(step_sec) * params::timing::NS_PER_SEC;
                 while (!g_shutdown_requested.load(std::memory_order_relaxed) && now_ns() < end_ns) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(params::timing::BALANCE_POLLER_INTERVAL_MS));
                 }
                 StageSnapshot end = capture_stage_snapshot();
                 log_stage_delta(start, end, venues, stage + 1, max_venues);
@@ -558,60 +469,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // ==========================================================================
-    // INITIALIZE RISK CONTEXT (P0 - Critical safety infrastructure)
-    // ==========================================================================
-    {
-        RiskConfig risk_cfg{};
-        risk_cfg.max_notional_per_leg = 10000.0;    // $10k max per leg
-        risk_cfg.max_concurrent_orders = 5;
-        risk_cfg.min_edge_bps = cfg.min_edge_bps > 0.0 ? cfg.min_edge_bps : 1.0;
-        risk_cfg.max_edge_bps = cfg.max_edge_bps > 0.0 ? cfg.max_edge_bps : 500.0;
-        risk_cfg.daily_loss_limit = -500.0;         // -$500 daily loss limit triggers kill switch
-        risk_cfg.max_slip_bps = 10.0;
-        risk_cfg.max_order_latency_ms = 100.0;
-        risk_cfg.max_data_gap_ms = 5000.0;
-        risk_cfg.max_snap_age_ms = 1000.0;
-        risk_cfg.max_consecutive_fails = 3;
-        risk_cfg.max_consecutive_slow = 3;
-        risk_cfg.throttle_ns = 1000000ULL;          // 1ms min between trades
-
-        g_risk_ctx = risk_ctx_create(&risk_cfg);
-        if (g_risk_ctx) {
-            // Set runtime context for risk validation
-            risk_ctx_set_runtime(g_risk_ctx, g_ctx, venues[0].id,
-                                  runtime_start_index(g_ctx), max_taker_fee_bps);
-            if (!venues.empty() && venues[0].stream) {
-                risk_ctx_set_venue(g_risk_ctx, venues[0].stream);
-            }
-            fprintf(stderr, "⚡ Risk controller: initialized (daily_loss=$%.0f)\n",
-                    risk_cfg.daily_loss_limit);
-        } else {
-            fprintf(stderr, "⚠️  Risk controller: init failed\n");
-        }
-    }
-
-    // ==========================================================================
-    // INITIALIZE TRIANGLE SIGNAL BRIDGE (P2 - connects engine to burst executor)
-    // ==========================================================================
-    {
-        TriangleSignalBridgeConfig bridge_cfg{};
-        bridge_cfg.min_edge_bps = cfg.min_edge_bps > 0.0 ? cfg.min_edge_bps : params::risk::TRI_MIN_EDGE_BPS;
-        bridge_cfg.max_staleness_ns = 50000;        // 50μs max signal age
-        bridge_cfg.min_fill_ratio = 0.5;
-        bridge_cfg.target_notional_usd = params::risk::TRI_TARGET_NOTIONAL_USD;
-
-        // NOTE: tri (TriangleArbData) is currently nullptr - engine results flow
-        // through arb_coordinator for now. Bridge step will return 0 until wired.
-        triangle_bridge_init(&g_triangle_bridge, nullptr, g_ctx, eng,
-                             g_risk_ctx, bridge_cfg);
-
-        // Pre-cache venue symbols for fast lookup in hot path
-        if (!venues.empty()) {
-            int cached = triangle_bridge_cache_symbols(&g_triangle_bridge, venues[0].id);
-            fprintf(stderr, "⚡ Triangle signal bridge: initialized (%d symbols cached)\n", cached);
-        }
-    }
+    // Sync-only mode: triangle signal bridge and burst risk context are disabled.
 
     // ==========================================================================
     // STARTUP RECONCILE + NO-TRADE GATE (fail-closed)
@@ -642,17 +500,10 @@ int main(int argc, char *argv[]) {
     // ==========================================================================
     // START HFT EXECUTORS (after venues connected and reconciled)
     // ==========================================================================
-    bool burst_running = false;
     bool pair_exec_running = false;
     if (!readonly && reconciled_ok > 0) {
-        // Start triangle burst executor
-        if (burst_start()) {
-            burst_running = true;
-            fprintf(stderr, "⚡ Triangle burst executor: started\n");
-        }
-
         // Start pair arb executor (needs 2+ venues for cross-venue)
-        if (reconciled_ok >= 2 && pair_arb_exec_start()) {
+        if (reconciled_ok >= params::apps::PAIR_ARB_MIN_VENUES && pair_arb_exec_start()) {
             pair_exec_running = true;
             fprintf(stderr, "⚡ Pair arb executor: started\n");
         }
@@ -663,11 +514,7 @@ int main(int argc, char *argv[]) {
     // NOTE: Order Executor initialization moved to BEFORE io_context starts
     // to avoid OpenSSL contention between CURL and WebSocket SSL operations
 
-    if (g_use_sync_eval) {
-        fprintf(stderr, "⚡ SYNC EVAL MODE: ~80ns tick-to-decision + direct order send\n");
-    } else {
-        fprintf(stderr, "📊 ASYNC EVAL MODE: ~5-25μs tick-to-decision\n");
-    }
+    fprintf(stderr, "⚡ SYNC EVAL MODE (sync-only): ~80ns tick-to-decision + direct order send\n");
 
     // ==========================================================================
     // START METRICS EXPORTER
@@ -678,6 +525,8 @@ int main(int argc, char *argv[]) {
     // Main loop - poll for results and print stats
     uint64_t last_stats_print = now_ns();
     const uint64_t stats_interval_ns = params::timing::STATS_PRINT_INTERVAL_NS;
+    uint64_t last_order_events_dropped = 0;
+    uint64_t last_pair_arb_signals_dropped = 0;
 
     // Adaptive backoff for CPU efficiency during idle periods
     // Multi-tier: (1) spin + pause, (2) yield, (3) nanosleep
@@ -698,13 +547,9 @@ int main(int argc, char *argv[]) {
     if (max_taker_fee_bps > 0.0) {
         pair_cfg.fee_bps = max_taker_fee_bps;
         pair_arb_enabled = true;
-        fprintf(stderr, "📊 Pair arb: enabled (fee=%.2f bps from venue)\n", max_taker_fee_bps);
-    } else if (cfg.manual_fee_bps > 0.0) {
-        pair_cfg.fee_bps = cfg.manual_fee_bps;
-        pair_arb_enabled = true;
-        fprintf(stderr, "📊 Pair arb: enabled (fee=%.2f bps from config)\n", cfg.manual_fee_bps);
+        fprintf(stderr, "📊 Pair arb: enabled (fee=%.2f bps from venue API)\n", max_taker_fee_bps);
     } else {
-        fprintf(stderr, "⚠️  Pair arb: DISABLED - no fees available (refusing to use hardcoded default)\n");
+        fprintf(stderr, "⚠️  Pair arb: DISABLED - no fees from venue API (manual fees not supported)\n");
     }
 
     // Initialize pair arb coordinator (cross-venue execution)
@@ -712,9 +557,9 @@ int main(int argc, char *argv[]) {
     bool pair_coord_ready = false;
     if (pair_arb_enabled && !readonly) {
         PairArbConfig pair_exec_cfg = pair_arb_config_default();
-        pair_exec_cfg.min_edge_bps = 3.0;         // Min edge after depth verification
-        pair_exec_cfg.max_slip_bps = 50.0;        // 50 bps max slippage per leg
-        pair_exec_cfg.max_notional_usd = 1000.0;  // Max trade size
+        pair_exec_cfg.min_edge_bps = params::risk::PAIR_MIN_EDGE_BPS;      // Min edge after depth verification
+        pair_exec_cfg.max_slip_bps = params::risk::PAIR_MAX_SLIP_BPS;     // Max slippage per leg
+        pair_exec_cfg.max_notional_usd = params::risk::PAIR_MAX_NOTIONAL_USD;  // Max trade size
         pair_exec_cfg.print_decisions = true;
 
         if (pair_arb_coordinator_init(&pair_coord, g_ctx, ireg, &pair_exec_cfg) == 0) {
@@ -732,7 +577,7 @@ int main(int argc, char *argv[]) {
     }
 
     // Enable pair arb trading if at least 2 venues reconciled (need cross-venue)
-    if (pair_coord_ready && reconciled_ok >= 2) {
+    if (pair_coord_ready && reconciled_ok >= params::apps::PAIR_ARB_MIN_VENUES) {
         pair_arb_coordinator_set_trading_enabled(&pair_coord, true);
         fprintf(stderr, "✅ Pair arb: trading enabled (%zu venues reconciled)\n", reconciled_ok);
     }
@@ -745,7 +590,7 @@ int main(int argc, char *argv[]) {
     static strategies::pair_arb::PairArbCache t3_pair_arb_cache{};
     static PairArbDepthVerifier t3_depth_verifier{};
 
-    if (pair_arb_enabled && reconciled_ok >= 2) {
+    if (pair_arb_enabled && reconciled_ok >= params::apps::PAIR_ARB_MIN_VENUES) {
         using namespace strategies::pair_arb;
 
         // Initialize T3 cache
@@ -803,7 +648,7 @@ int main(int argc, char *argv[]) {
 
         // Set venue fees in verifier
         for (auto& v : venues) {
-            if (v.stream && v.id < 16) {
+            if (v.stream && v.id < params::buffers::PAIR_ARB_MAX_VENUES) {
                 t3_depth_verifier.venue_fee_bps[v.id] = max_taker_fee_bps;
             }
         }
@@ -817,7 +662,7 @@ int main(int argc, char *argv[]) {
     }
 
     // Create event-driven balance poller (global instance for order handler signaling)
-    static BalancePoller balance_poller(std::chrono::milliseconds(200));
+    static BalancePoller balance_poller{std::chrono::milliseconds(params::timing::BALANCE_POLLER_INTERVAL_MS)};
     g_balance_poller = &balance_poller;
 
     // Background balance poller (REST) - keeps balance_cache fresh for risk gates
@@ -887,7 +732,7 @@ int main(int argc, char *argv[]) {
 
         // Drain order events on trading thread (bounded to avoid stalls).
         uint64_t t0_poll = now_ns();
-        size_t events_drained = order_bus::drain_all(64);
+        size_t events_drained = order_bus::drain_all(params::apps::ORDER_EVENT_DRAIN_LIMIT);
         uint64_t poll_elapsed = now_ns() - t0_poll;
         g_loop_poll_ns.fetch_add(poll_elapsed, std::memory_order_relaxed);
         if (events_drained > 0) had_activity = true;
@@ -902,32 +747,18 @@ int main(int argc, char *argv[]) {
         uint64_t coord_elapsed = now_ns() - t0_coord;
         g_loop_coordinator_ns.fetch_add(coord_elapsed, std::memory_order_relaxed);
 
-        // =======================================================================
-        // Triangle Signal Bridge Step (P2 - HFT path from engine to burst executor)
-        // =======================================================================
-        // Drains triangle arb signals from engine, validates via risk_ctx_pre_execute_check(),
-        // and submits to burst executor. Currently inactive until TriangleArbData is wired.
-        if (burst_running) {
-            size_t bridge_submitted = triangle_bridge_step(&g_triangle_bridge);
-            if (bridge_submitted > 0) {
-                had_activity = true;
-            }
-        }
-
         // Poll cross-venue pair arbitrage opportunities
         // T3 Fast Path: Use pair_arb_verify_step (SIMD depth verification ~16ns)
         // Fallback: Use runtime_poll_pair_arb (polling-based ~78ns)
         if (pair_arb_enabled) {
             uint64_t t0_pair = now_ns();
-            pair_arb_result pair_results[64];
+            pair_arb_result pair_results[params::buffers::PAIR_ARB_SIGNAL_QUEUE];
             size_t n_pair = 0;
 
             // T3 FAST PATH: Drain signal queue and verify with SIMD
+            // NOTE: runtime_poll_pair_arb was removed - T3 is now the only path
             if (hft_eval::g_pair_arb_enabled) {
-                n_pair = pair_arb_verify_step(&t3_depth_verifier, pair_results, 64);
-            } else {
-                // FALLBACK: Old polling-based path
-                n_pair = runtime_poll_pair_arb(g_ctx, &pair_cfg, pair_results, 64);
+                n_pair = pair_arb_verify_step(&t3_depth_verifier, pair_results, params::buffers::PAIR_ARB_SIGNAL_QUEUE);
             }
 
             uint64_t pair_elapsed = now_ns() - t0_pair;
@@ -939,7 +770,7 @@ int main(int argc, char *argv[]) {
 
                 // Only print best opportunity, and only if changed or cooldown expired
                 const auto &best = pair_results[0];  // Sorted by net_spread_bps descending
-                char key[128];
+                char key[params::buffers::TEMP_FORMAT_BUFFER_MEDIUM];
                 snprintf(key, sizeof(key), "%s|%d|%d|%.0f", best.pair, best.buy_venue_id, best.sell_venue_id, best.net_spread_bps);
                 uint64_t now_print = now_ns();
 
@@ -1045,6 +876,46 @@ int main(int argc, char *argv[]) {
             uint64_t trade_log_drop = trade_log_dropped();
             uint64_t order_journal_drop = order_journal_dropped();
 
+            uint64_t order_events_dropped_delta =
+                (order_events_dropped >= last_order_events_dropped)
+                    ? (order_events_dropped - last_order_events_dropped)
+                    : 0;
+            if (order_events_dropped_delta > 0) {
+                log_warn("order_event_bus", "dropped",
+                         "delta=%llu total=%llu",
+                         (unsigned long long)order_events_dropped_delta,
+                         (unsigned long long)order_events_dropped);
+                if (order_events_dropped_delta >= params::buffers::ORDER_EVENT_RING_SIZE) {
+                    log_error("order_event_bus", "drop_burst",
+                              "delta=%llu threshold=%d",
+                              (unsigned long long)order_events_dropped_delta,
+                              params::buffers::ORDER_EVENT_RING_SIZE);
+                }
+            }
+            last_order_events_dropped = order_events_dropped;
+
+            uint64_t pair_arb_signals_dropped = 0;
+            if (auto* cache = hft_eval::get_pair_arb_cache()) {
+                pair_arb_signals_dropped = pair_arb_cache_signals_dropped(cache);
+            }
+            uint64_t pair_arb_dropped_delta =
+                (pair_arb_signals_dropped >= last_pair_arb_signals_dropped)
+                    ? (pair_arb_signals_dropped - last_pair_arb_signals_dropped)
+                    : 0;
+            if (pair_arb_dropped_delta > 0) {
+                log_warn("pair_arb", "signal_drop",
+                         "delta=%llu total=%llu",
+                         (unsigned long long)pair_arb_dropped_delta,
+                         (unsigned long long)pair_arb_signals_dropped);
+                if (pair_arb_dropped_delta >= params::buffers::PAIR_ARB_SIGNAL_QUEUE) {
+                    log_error("pair_arb", "signal_drop_burst",
+                              "delta=%llu threshold=%d",
+                              (unsigned long long)pair_arb_dropped_delta,
+                              params::buffers::PAIR_ARB_SIGNAL_QUEUE);
+                }
+            }
+            last_pair_arb_signals_dropped = pair_arb_signals_dropped;
+
             // Latency stats
             uint64_t lat_count = g_latency_count.load(std::memory_order_relaxed);
             uint64_t lat_sum = g_latency_sum_ns.load(std::memory_order_relaxed);
@@ -1058,19 +929,31 @@ int main(int argc, char *argv[]) {
             }
 
             // Calculate p50/p99 approximations from buckets
-            uint64_t buckets[8];
-            for (int b = 0; b < 8; ++b) buckets[b] = g_latency_buckets[b].load(std::memory_order_relaxed);
+            static constexpr int N_BUCKETS = params::tuning::LATENCY_BUCKET_COUNT;
+            uint64_t buckets[N_BUCKETS];
+            for (int b = 0; b < N_BUCKETS; ++b) buckets[b] = g_latency_buckets[b].load(std::memory_order_relaxed);
             uint64_t bucket_total = 0;
-            for (int b = 0; b < 8; ++b) bucket_total += buckets[b];
+            for (int b = 0; b < N_BUCKETS; ++b) bucket_total += buckets[b];
 
-            // Find p50 and p99 bucket thresholds
-            static const uint64_t bucket_thresh[] = {50, 100, 250, 500, 1000, 5000, 10000, UINT64_MAX};
+            // Find p50 and p99 bucket thresholds (use params + UINT64_MAX sentinel)
+            static const uint64_t bucket_thresh[] = {
+                params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[0],
+                params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[1],
+                params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[2],
+                params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[3],
+                params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[4],
+                params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[5],
+                params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[6],
+                UINT64_MAX  // Sentinel for everything beyond last threshold
+            };
             uint64_t p50_ns = 0, p99_ns = 0;
             uint64_t cumsum = 0;
-            for (int b = 0; b < 8; ++b) {
+            const uint64_t p50_target = (bucket_total * params::tuning::PERCENTILE_P50) / params::tuning::PERCENTILE_P100;
+            const uint64_t p99_target = (bucket_total * params::tuning::PERCENTILE_P99) / params::tuning::PERCENTILE_P100;
+            for (int b = 0; b < N_BUCKETS; ++b) {
                 cumsum += buckets[b];
-                if (p50_ns == 0 && cumsum >= bucket_total / 2) p50_ns = bucket_thresh[b];
-                if (p99_ns == 0 && cumsum >= bucket_total * 99 / 100) p99_ns = bucket_thresh[b];
+                if (p50_ns == 0 && cumsum >= p50_target) p50_ns = bucket_thresh[b];
+                if (p99_ns == 0 && cumsum >= p99_target) p99_ns = bucket_thresh[b];
             }
 
             fprintf(stderr, "📊 HFT Stats: evals=%llu tri_opps=%llu (raw=%llu drop=%llu) pair_opps=%llu | quotes=%llu (invalid=%llu)\n",
@@ -1086,7 +969,7 @@ int main(int argc, char *argv[]) {
                     (unsigned long long)drop_edge,
                     (unsigned long long)drop_nan,
                     g_max_edge_bps,
-                    (unsigned long long)(g_max_route_age_ns / 1000000ULL));
+                    (unsigned long long)(g_max_route_age_ns / NS_PER_MS));
 
             engine_stats_t eng_stats{};
             runtime_engine_stats(g_ctx, &eng_stats);
@@ -1117,13 +1000,13 @@ int main(int argc, char *argv[]) {
             uint64_t hb_count = g_ioc_heartbeat.load(std::memory_order_relaxed);
             uint64_t hb_last = g_ioc_last_heartbeat_ns.load(std::memory_order_relaxed);
             // Safe subtraction: avoid underflow when last > now (clock drift, NTP adjustment)
-            uint64_t hb_age_ms = (hb_last > 0 && now >= hb_last) ? (now - hb_last) / 1000000ULL : 9999999;
+            uint64_t hb_age_ms = (hb_last > 0 && now >= hb_last) ? (now - hb_last) / NS_PER_MS : params::timing::MAX_SENTINEL_AGE_MS;
 
             // Calculate age since last quote per venue (in ms)
             // Safe subtraction: avoid underflow when last > now
             auto quote_age_ms = [now](int venue_id) -> uint64_t {
                 uint64_t last = g_last_quote_time[venue_id].load(std::memory_order_relaxed);
-                return (last > 0 && now >= last) ? (now - last) / 1000000ULL : 9999999;
+                return (last > 0 && now >= last) ? (now - last) / NS_PER_MS : params::timing::MAX_SENTINEL_AGE_MS;
             };
 
             fprintf(stderr, "🔧 IO heartbeat: count=%llu age=%llums | quote_age:",
@@ -1184,14 +1067,14 @@ int main(int argc, char *argv[]) {
             uint64_t loop_active = g_loop_active_count.load(std::memory_order_relaxed);
 
             if (loop_cnt > 0) {
-                double avg_loop_us = (double)loop_total / (double)loop_cnt / 1000.0;
-                double avg_poll_us = (double)loop_poll / (double)loop_cnt / 1000.0;
-                double avg_coord_us = (double)loop_coord / (double)loop_cnt / 1000.0;
-                double avg_pair_us = (double)loop_pair / (double)loop_cnt / 1000.0;
-                double active_pct = 100.0 * (double)loop_active / (double)loop_cnt;
+                double avg_loop_us = (double)loop_total / (double)loop_cnt / params::timing::NS_TO_US_DIVISOR;
+                double avg_poll_us = (double)loop_poll / (double)loop_cnt / params::timing::NS_TO_US_DIVISOR;
+                double avg_coord_us = (double)loop_coord / (double)loop_cnt / params::timing::NS_TO_US_DIVISOR;
+                double avg_pair_us = (double)loop_pair / (double)loop_cnt / params::timing::NS_TO_US_DIVISOR;
+                double active_pct = params::tuning::PERCENTAGE_SCALE * (double)loop_active / (double)loop_cnt;
                 fprintf(stderr, "🔄 Main loop: avg=%.1fμs max=%.1fμs | poll=%.1fμs coord=%.1fμs pair=%.1fμs | active=%.1f%%\n",
                         avg_loop_us,
-                        (double)loop_max / 1000.0,
+                        (double)loop_max / params::timing::NS_TO_US_DIVISOR,
                         avg_poll_us,
                         avg_coord_us,
                         avg_pair_us,
@@ -1209,14 +1092,14 @@ int main(int argc, char *argv[]) {
                 uint64_t t3_verify_cnt = g_t3_verify_latency_count.load(std::memory_order_relaxed);
                 uint64_t t3_queue_max = g_t3_queue_depth_max.load(std::memory_order_relaxed);
 
-                double avg_queue_lat_us = t3_queue_lat_cnt > 0 ? (double)t3_queue_lat_sum / (double)t3_queue_lat_cnt / 1000.0 : 0.0;
+                double avg_queue_lat_us = t3_queue_lat_cnt > 0 ? (double)t3_queue_lat_sum / (double)t3_queue_lat_cnt / params::timing::NS_TO_US_DIVISOR : 0.0;
                 double avg_verify_ns = t3_verify_cnt > 0 ? (double)t3_verify_sum / (double)t3_verify_cnt : 0.0;
 
                 fprintf(stderr, "⚡ T3 PairArb: verified=%llu rejected=%llu | queue_lat=%.1fμs (max=%.1fms) | verify=%.0fns | q_depth_max=%llu\n",
                         (unsigned long long)t3_verified,
                         (unsigned long long)t3_rejected,
                         avg_queue_lat_us,
-                        (double)t3_queue_lat_max / 1e6,
+                        (double)t3_queue_lat_max / params::timing::NS_TO_MS_DIVISOR,
                         avg_verify_ns,
                         (unsigned long long)t3_queue_max);
             }
@@ -1257,8 +1140,8 @@ int main(int argc, char *argv[]) {
                     int64_t best_edge_x1e8 = rs.best_edge_x1e8.load(std::memory_order_relaxed);
                     int64_t last_pnl_x100 = rs.last_pnl_x100.load(std::memory_order_relaxed);
 
-                    double best_edge_bps = (best_edge_x1e8 / 1e8) * BPS_SCALE;
-                    double last_pnl = last_pnl_x100 / 100.0;
+                    double best_edge_bps = (best_edge_x1e8 / params::tuning::X1E8_SCALE) * BPS_SCALE;
+                    double last_pnl = last_pnl_x100 / params::tuning::X100_SCALE;
                     double hit_rate = route_evals > 0 ? (100.0 * route_pos / route_evals) : 0.0;
 
                     const char* status = route_pos > 0 ? "✅" : "⚪";
@@ -1294,7 +1177,7 @@ int main(int argc, char *argv[]) {
         // Tier 3 (256+): nanosleep - highest latency, lowest CPU
         if (idle_count < BACKOFF_TIER1) {
             // Tier 1: Aggressive spin with multiple pause hints
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < params::tuning::CPU_PAUSE_INSTRUCTION_COUNT; ++i) {
                 #if defined(__x86_64__) || defined(_M_X64)
                     _mm_pause();
                 #elif defined(__aarch64__)
@@ -1306,7 +1189,7 @@ int main(int argc, char *argv[]) {
             sched_yield();
         } else {
             // Tier 3: Sleep briefly to reduce CPU usage during extended idle
-            struct timespec ts = {0, 10000};  // 10μs
+            struct timespec ts = {0, params::tuning::IDLE_BACKOFF_SLEEP_NS};
             nanosleep(&ts, nullptr);
         }
     }
@@ -1328,15 +1211,6 @@ int main(int argc, char *argv[]) {
     // ==========================================================================
     // STOP HFT EXECUTORS (before venue disconnect)
     // ==========================================================================
-    if (burst_running) {
-        fprintf(stderr, "⚡ Stopping triangle burst executor...\n");
-        burst_stop();
-        burst_destroy();
-    }
-
-    // Shutdown unwind executor (waits for active unwinds)
-    fprintf(stderr, "⚡ Stopping burst unwind executor...\n");
-    unwind_shutdown();
     if (pair_exec_running) {
         fprintf(stderr, "⚡ Stopping pair arb executor...\n");
         pair_arb_exec_stop();
@@ -1364,12 +1238,6 @@ int main(int argc, char *argv[]) {
     runtime_stop(g_ctx);
     runtime_destroy(g_ctx);
     instrument_registry_destroy(ireg);
-
-    // Cleanup risk context
-    if (g_risk_ctx) {
-        risk_ctx_destroy(g_risk_ctx);
-        g_risk_ctx = nullptr;
-    }
 
     cpu_topology_t *topo = cpu_topology_get_global();
     if (topo) {

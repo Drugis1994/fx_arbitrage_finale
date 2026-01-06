@@ -1,5 +1,6 @@
 #include "order_event_bus_core.h"
 #include "utils/logger.h"
+#include "health/metrics.h"
 
 #include <functional>
 
@@ -93,6 +94,7 @@ bool publish_unchecked(const OrderEvent& ev) {
 
     // Slow path: ring full
     uint64_t dropped = bus.dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+    metrics::inc_order_event_dropped(ev.venue_id);
     log_warn("order_bus", "ring_full", "venue=%s type=%s cid=%s dropped=%llu",
              str::venue(ev.venue_id), str::event_type(ev.type),
              ev.client_order_id,
@@ -120,6 +122,7 @@ bool publish_checked(const OrderEvent& ev) {
     // Check thread (should always match in production)
     if (expected != 0 && expected != current) [[unlikely]] {
         uint64_t dropped = bus.dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+        metrics::inc_order_event_dropped(ev.venue_id);
         log_warn("order_bus", "wrong_thread", "venue=%s expected=%zu current=%zu dropped=%llu",
                  str::venue(ev.venue_id), expected, current,
                  static_cast<unsigned long long>(dropped));
@@ -133,6 +136,7 @@ bool publish_checked(const OrderEvent& ev) {
 
     // Slow path: ring full
     uint64_t dropped = bus.dropped.fetch_add(1, std::memory_order_relaxed) + 1;
+    metrics::inc_order_event_dropped(ev.venue_id);
     log_warn("order_bus", "ring_full", "venue=%s type=%s cid=%s dropped=%llu",
              str::venue(ev.venue_id), str::event_type(ev.type),
              ev.client_order_id,

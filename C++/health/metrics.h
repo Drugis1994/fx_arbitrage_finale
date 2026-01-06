@@ -21,6 +21,7 @@
  */
 
 #include "utils/cache_line_atomic.h"
+#include "core/config/params.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -30,16 +31,11 @@ extern "C" {
 
 // =============================================================================
 // CONSTANTS
+// NOTE: These should align with params:: (C API cannot use constexpr)
 // =============================================================================
 
-#define METRICS_MAX_VENUES 8
-#define METRICS_LATENCY_BUCKETS 8
-
-// Latency bucket thresholds (nanoseconds)
-// Buckets: <=50ns, <=100ns, <=250ns, <=500ns, <=1μs, <=5μs, <=10μs, >10μs
-static const uint64_t METRICS_LATENCY_THRESHOLDS[METRICS_LATENCY_BUCKETS] = {
-    50, 100, 250, 500, 1000, 5000, 10000, UINT64_MAX
-};
+#define METRICS_MAX_VENUES params::health::MAX_METRICS_VENUES
+#define METRICS_LATENCY_BUCKETS params::tuning::LATENCY_BUCKET_COUNT
 
 // =============================================================================
 // METRIC STRUCTURES (Cache-Line Aligned)
@@ -60,6 +56,10 @@ typedef struct metrics_counters {
     CacheLineAtomic<uint64_t> circuit_breaker_trips;
     CacheLineAtomic<uint64_t> wal_entries_logged;
     CacheLineAtomic<uint64_t> wal_entries_dropped;
+    CacheLineAtomic<uint64_t> order_event_dropped_total;
+    CacheLineAtomic<uint64_t> runtime_poll_results_dropped;
+    CacheLineAtomic<uint64_t> result_age_dropped;
+    CacheLineAtomic<uint64_t> signal_staleness_dropped;
 } metrics_counters_t;
 
 // Global gauges (current values)
@@ -87,6 +87,7 @@ typedef struct metrics_venue {
     CacheLineAtomic<uint64_t> orders_sent;
     CacheLineAtomic<uint64_t> orders_filled;
     CacheLineAtomic<uint64_t> orders_rejected;
+    CacheLineAtomic<uint64_t> order_event_dropped;
     CacheLineAtomic<int64_t> connected;            // 0 or 1
     CacheLineAtomic<uint64_t> last_quote_ns;
     CacheLineAtomic<uint64_t> reconnect_count;
@@ -126,6 +127,15 @@ void metrics_reset(void);
 #include <algorithm>
 
 namespace metrics {
+
+namespace detail {
+inline uint64_t latency_bucket_threshold(int bucket) {
+    if (bucket < params::tuning::LATENCY_BUCKET_COUNT - 1) {
+        return params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[bucket];
+    }
+    return UINT64_MAX;
+}
+} // namespace detail
 
 // ---------------------------------------------------------------------------
 // Counter Increments (~1ns each)
@@ -199,6 +209,26 @@ inline void inc_wal_dropped() {
     metrics_counters()->wal_entries_dropped.fetch_add(1, std::memory_order_relaxed);
 }
 
+inline void inc_order_event_dropped(int venue_id = -1) {
+    metrics_counters()->order_event_dropped_total.fetch_add(1, std::memory_order_relaxed);
+    if (venue_id >= 0 && venue_id < METRICS_MAX_VENUES) {
+        metrics_venue(venue_id)->order_event_dropped.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+inline void add_runtime_poll_results_dropped(uint64_t n) {
+    if (n == 0) return;
+    metrics_counters()->runtime_poll_results_dropped.fetch_add(n, std::memory_order_relaxed);
+}
+
+inline void inc_result_age_dropped() {
+    metrics_counters()->result_age_dropped.fetch_add(1, std::memory_order_relaxed);
+}
+
+inline void inc_signal_staleness_dropped() {
+    metrics_counters()->signal_staleness_dropped.fetch_add(1, std::memory_order_relaxed);
+}
+
 // ---------------------------------------------------------------------------
 // Gauge Updates
 // ---------------------------------------------------------------------------
@@ -227,12 +257,12 @@ inline void set_venue_connected(int venue_id, bool connected) {
 
 inline void set_realized_pnl(double pnl) {
     metrics_gauges()->realized_pnl_cents.store(
-        static_cast<int64_t>(pnl * 100), std::memory_order_relaxed);
+        static_cast<int64_t>(pnl * params::health::PNL_CENTS_SCALE), std::memory_order_relaxed);
 }
 
 inline void set_daily_pnl(double pnl) {
     metrics_gauges()->daily_pnl_cents.store(
-        static_cast<int64_t>(pnl * 100), std::memory_order_relaxed);
+        static_cast<int64_t>(pnl * params::health::PNL_CENTS_SCALE), std::memory_order_relaxed);
 }
 
 inline void set_uptime(int64_t seconds) {
@@ -247,7 +277,7 @@ inline void record_histogram(metrics_histogram_t* hist, uint64_t value_ns) {
     // Find bucket
     int bucket = 0;
     for (; bucket < METRICS_LATENCY_BUCKETS - 1; bucket++) {
-        if (value_ns <= METRICS_LATENCY_THRESHOLDS[bucket]) break;
+        if (value_ns <= params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[bucket]) break;
     }
     hist->buckets[bucket].fetch_add(1, std::memory_order_relaxed);
 
@@ -315,7 +345,7 @@ inline double avg_order_latency_us() {
     uint64_t count = h->count.load(std::memory_order_relaxed);
     if (count == 0) return 0.0;
     uint64_t sum = h->sum_ns.load(std::memory_order_relaxed);
-    return static_cast<double>(sum) / static_cast<double>(count) / 1000.0;
+    return static_cast<double>(sum) / static_cast<double>(count) / params::timing::NS_TO_US_DIVISOR;
 }
 
 // Get estimated percentile from histogram
@@ -329,7 +359,7 @@ inline uint64_t histogram_percentile(const metrics_histogram_t* hist, double per
     for (int i = 0; i < METRICS_LATENCY_BUCKETS; i++) {
         cumulative += hist->buckets[i].load(std::memory_order_relaxed);
         if (cumulative >= target) {
-            return METRICS_LATENCY_THRESHOLDS[i];
+            return detail::latency_bucket_threshold(i);
         }
     }
     return hist->max_ns.load(std::memory_order_relaxed);

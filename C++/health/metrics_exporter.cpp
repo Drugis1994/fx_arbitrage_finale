@@ -5,6 +5,8 @@
 #include "metrics_exporter.h"
 #include "metrics.h"
 #include "utils/timer.h"
+#include "core/config/params.h"
+#include "utils/logger.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -39,35 +41,35 @@
 #endif
 
 // =============================================================================
-// CONSTANTS
+// CONSTANTS (from params.h)
 // =============================================================================
 
-static constexpr size_t MAX_HEALTH_CHECKS = 16;
-static constexpr size_t MAX_CUSTOM_GAUGES = 32;
-static constexpr size_t MAX_CUSTOM_COUNTERS = 32;
-static constexpr size_t HTTP_BUFFER_SIZE = 8192;
-static constexpr size_t RESPONSE_BUFFER_SIZE = 65536;
+static constexpr size_t MAX_HEALTH_CHECKS = params::health::MAX_HEALTH_CHECKS;
+static constexpr size_t MAX_CUSTOM_GAUGES = params::health::MAX_CUSTOM_GAUGES;
+static constexpr size_t MAX_CUSTOM_COUNTERS = params::health::MAX_CUSTOM_COUNTERS;
+static constexpr size_t HTTP_BUFFER_SIZE = params::health::HTTP_BUFFER_SIZE;
+static constexpr size_t RESPONSE_BUFFER_SIZE = params::health::RESPONSE_BUFFER_SIZE;
 
 // =============================================================================
 // INTERNAL STRUCTURES
 // =============================================================================
 
 struct health_check_entry {
-    char name[64];
+    char name[params::buffers::TEMP_FORMAT_BUFFER];
     health_check_fn fn;
     void* ctx;
 };
 
 struct custom_gauge_entry {
-    char name[64];
-    char help[128];
+    char name[params::buffers::TEMP_FORMAT_BUFFER];
+    char help[params::buffers::TEMP_FORMAT_BUFFER_MEDIUM];
     custom_gauge_fn fn;
     void* ctx;
 };
 
 struct custom_counter_entry {
-    char name[64];
-    char help[128];
+    char name[params::buffers::TEMP_FORMAT_BUFFER];
+    char help[params::buffers::TEMP_FORMAT_BUFFER_MEDIUM];
     custom_counter_fn fn;
     void* ctx;
 };
@@ -89,7 +91,7 @@ struct metrics_exporter {
     // Health override
     std::atomic<bool> health_override_active;
     health_status_t health_override_status;
-    char health_override_message[128];
+    char health_override_message[params::buffers::TEMP_FORMAT_BUFFER_MEDIUM];
 
     // Custom metrics
     custom_gauge_entry custom_gauges[MAX_CUSTOM_GAUGES];
@@ -124,10 +126,10 @@ const char* health_status_name(health_status_t status) {
 
 int health_status_http_code(health_status_t status) {
     switch (status) {
-        case HEALTH_OK: return 200;
-        case HEALTH_DEGRADED: return 200;  // Still accepting traffic
-        case HEALTH_UNHEALTHY: return 503;
-        default: return 500;
+        case HEALTH_OK: return params::http::STATUS_OK;
+        case HEALTH_DEGRADED: return params::http::STATUS_OK;  // Still accepting traffic
+        case HEALTH_UNHEALTHY: return params::http::STATUS_SERVICE_UNAVAILABLE;
+        default: return params::http::STATUS_INTERNAL_ERROR;
     }
 }
 
@@ -154,10 +156,16 @@ static void set_socket_options(socket_t fd) {
 
 static int send_response(socket_t fd, int status, const char* content_type,
                          const char* body, size_t body_len) {
-    char header[512];
-    const char* status_text = (status == 200) ? "OK" :
-                              (status == 404) ? "Not Found" :
-                              (status == 503) ? "Service Unavailable" : "Error";
+    char header[params::buffers::SIGN_BUFFER_SIZE];
+    const char* status_text;
+    switch (status) {
+        case params::http::STATUS_OK: status_text = "OK"; break;
+        case params::http::STATUS_NOT_FOUND: status_text = "Not Found"; break;
+        case params::http::STATUS_SERVICE_UNAVAILABLE: status_text = "Service Unavailable"; break;
+        case params::http::STATUS_METHOD_NOT_ALLOWED: status_text = "Method Not Allowed"; break;
+        case params::http::STATUS_INTERNAL_ERROR: status_text = "Internal Error"; break;
+        default: status_text = "Error"; break;
+    }
 
     int header_len = snprintf(header, sizeof(header),
         "HTTP/1.1 %d %s\r\n"
@@ -238,6 +246,26 @@ static size_t format_prometheus_metrics(metrics_exporter_t* exp, char* buf, size
     APPEND("%s_circuit_breaker_trips_total %" PRIu64 "\n\n", prefix,
            counters->circuit_breaker_trips.load(std::memory_order_relaxed));
 
+    APPEND("# HELP %s_order_event_dropped_total Order events dropped\n", prefix);
+    APPEND("# TYPE %s_order_event_dropped_total counter\n", prefix);
+    APPEND("%s_order_event_dropped_total %" PRIu64 "\n\n", prefix,
+           counters->order_event_dropped_total.load(std::memory_order_relaxed));
+
+    APPEND("# HELP %s_runtime_poll_results_dropped Results dropped during runtime_poll\n", prefix);
+    APPEND("# TYPE %s_runtime_poll_results_dropped counter\n", prefix);
+    APPEND("%s_runtime_poll_results_dropped %" PRIu64 "\n\n", prefix,
+           counters->runtime_poll_results_dropped.load(std::memory_order_relaxed));
+
+    APPEND("# HELP %s_result_age_dropped Results dropped due to age guard\n", prefix);
+    APPEND("# TYPE %s_result_age_dropped counter\n", prefix);
+    APPEND("%s_result_age_dropped %" PRIu64 "\n\n", prefix,
+           counters->result_age_dropped.load(std::memory_order_relaxed));
+
+    APPEND("# HELP %s_signal_staleness_dropped Signals dropped due to staleness\n", prefix);
+    APPEND("# TYPE %s_signal_staleness_dropped counter\n", prefix);
+    APPEND("%s_signal_staleness_dropped %" PRIu64 "\n\n", prefix,
+           counters->signal_staleness_dropped.load(std::memory_order_relaxed));
+
     // Gauges
     APPEND("# HELP %s_active_orders Currently active orders\n", prefix);
     APPEND("# TYPE %s_active_orders gauge\n", prefix);
@@ -264,15 +292,14 @@ static size_t format_prometheus_metrics(metrics_exporter_t* exp, char* buf, size
     APPEND("%s_uptime_seconds %" PRId64 "\n\n", prefix,
            gauges->uptime_seconds.load(std::memory_order_relaxed));
 
-    // Tick latency histogram
+    // Tick latency histogram (bucket thresholds from params.h)
     APPEND("# HELP %s_tick_latency_ns Tick processing latency\n", prefix);
     APPEND("# TYPE %s_tick_latency_ns histogram\n", prefix);
     uint64_t cumulative = 0;
-    const uint64_t bucket_bounds[] = {50, 100, 200, 500, 1000, 2000, 5000, 10000};
-    for (int i = 0; i < METRICS_LATENCY_BUCKETS; i++) {
+    for (int i = 0; i < params::tuning::TICK_LATENCY_BUCKET_COUNT; i++) {
         cumulative += tick_lat->buckets[i].load(std::memory_order_relaxed);
         APPEND("%s_tick_latency_ns_bucket{le=\"%" PRIu64 "\"} %" PRIu64 "\n", prefix,
-               bucket_bounds[i], cumulative);
+               params::tuning::TICK_LATENCY_BUCKET_NS[i], cumulative);
     }
     APPEND("%s_tick_latency_ns_bucket{le=\"+Inf\"} %" PRIu64 "\n", prefix, cumulative);
     APPEND("%s_tick_latency_ns_sum %" PRIu64 "\n", prefix,
@@ -280,16 +307,14 @@ static size_t format_prometheus_metrics(metrics_exporter_t* exp, char* buf, size
     APPEND("%s_tick_latency_ns_count %" PRIu64 "\n\n", prefix,
            tick_lat->count.load(std::memory_order_relaxed));
 
-    // Order latency histogram
+    // Order latency histogram (bucket thresholds from params.h)
     APPEND("# HELP %s_order_latency_ns Order round-trip latency\n", prefix);
     APPEND("# TYPE %s_order_latency_ns histogram\n", prefix);
     cumulative = 0;
-    const uint64_t order_bounds[] = {1000000, 5000000, 10000000, 50000000,
-                                     100000000, 500000000, 1000000000, 5000000000ULL};
-    for (int i = 0; i < METRICS_LATENCY_BUCKETS; i++) {
+    for (int i = 0; i < params::tuning::ORDER_LATENCY_BUCKET_COUNT; i++) {
         cumulative += order_lat->buckets[i].load(std::memory_order_relaxed);
         APPEND("%s_order_latency_ns_bucket{le=\"%" PRIu64 "\"} %" PRIu64 "\n", prefix,
-               order_bounds[i], cumulative);
+               params::tuning::ORDER_LATENCY_BUCKET_NS[i], cumulative);
     }
     APPEND("%s_order_latency_ns_bucket{le=\"+Inf\"} %" PRIu64 "\n", prefix, cumulative);
     APPEND("%s_order_latency_ns_sum %" PRIu64 "\n", prefix,
@@ -300,19 +325,30 @@ static size_t format_prometheus_metrics(metrics_exporter_t* exp, char* buf, size
     // Per-venue metrics
     APPEND("# HELP %s_venue_quotes_total Quotes received per venue\n", prefix);
     APPEND("# TYPE %s_venue_quotes_total counter\n", prefix);
-    const char* venue_names[] = {"binance", "bybit", "okx", "coinbase", "gateio", "kraken", "kucoin"};
-    for (int i = 0; i < METRICS_MAX_VENUES && i < 7; i++) {
+    for (int i = 0; i < METRICS_MAX_VENUES && i < params::health::DEFAULT_N_VENUES; i++) {
         auto* v = metrics_venue(i);
-        APPEND("%s_venue_quotes_total{venue=\"%s\"} %" PRIu64 "\n", prefix, venue_names[i],
+        APPEND("%s_venue_quotes_total{venue=\"%s\"} %" PRIu64 "\n", prefix,
+               params::health::DEFAULT_VENUE_NAMES[i],
                v->quotes_received.load(std::memory_order_relaxed));
+    }
+    APPEND("\n");
+
+    APPEND("# HELP %s_order_event_dropped_per_venue Order events dropped per venue\n", prefix);
+    APPEND("# TYPE %s_order_event_dropped_per_venue counter\n", prefix);
+    for (int i = 0; i < METRICS_MAX_VENUES && i < params::health::DEFAULT_N_VENUES; i++) {
+        auto* v = metrics_venue(i);
+        APPEND("%s_order_event_dropped_per_venue{venue=\"%s\"} %" PRIu64 "\n", prefix,
+               params::health::DEFAULT_VENUE_NAMES[i],
+               v->order_event_dropped.load(std::memory_order_relaxed));
     }
     APPEND("\n");
 
     APPEND("# HELP %s_venue_connected Venue connection status (1=connected)\n", prefix);
     APPEND("# TYPE %s_venue_connected gauge\n", prefix);
-    for (int i = 0; i < METRICS_MAX_VENUES && i < 7; i++) {
+    for (int i = 0; i < METRICS_MAX_VENUES && i < params::health::DEFAULT_N_VENUES; i++) {
         auto* v = metrics_venue(i);
-        APPEND("%s_venue_connected{venue=\"%s\"} %d\n", prefix, venue_names[i],
+        APPEND("%s_venue_connected{venue=\"%s\"} %d\n", prefix,
+               params::health::DEFAULT_VENUE_NAMES[i],
                v->connected.load(std::memory_order_relaxed) ? 1 : 0);
     }
     APPEND("\n");
@@ -418,7 +454,8 @@ static void handle_request(metrics_exporter_t* exp, socket_t client_fd,
     // Only handle GET
     if (strcmp(method, "GET") != 0) {
         const char* body = "Method not allowed";
-        bytes_sent = send_response(client_fd, 405, "text/plain", body, strlen(body));
+        bytes_sent = send_response(client_fd, params::http::STATUS_METHOD_NOT_ALLOWED,
+                                   "text/plain", body, strlen(body));
         goto done;
     }
 
@@ -426,7 +463,7 @@ static void handle_request(metrics_exporter_t* exp, socket_t client_fd,
     if (strcmp(path, "/metrics") == 0) {
         exp->requests_metrics.fetch_add(1, std::memory_order_relaxed);
         size_t len = format_prometheus_metrics(exp, response_buf, sizeof(response_buf));
-        bytes_sent = send_response(client_fd, 200, "text/plain; charset=utf-8",
+        bytes_sent = send_response(client_fd, params::http::STATUS_OK, "text/plain; charset=utf-8",
                                    response_buf, len);
     }
     else if (strcmp(path, "/health") == 0 || strcmp(path, "/health/ready") == 0) {
@@ -438,12 +475,12 @@ static void handle_request(metrics_exporter_t* exp, socket_t client_fd,
     else if (strcmp(path, "/health/live") == 0) {
         exp->requests_health.fetch_add(1, std::memory_order_relaxed);
         const char* body = "{\"status\":\"ok\",\"alive\":true}";
-        bytes_sent = send_response(client_fd, 200, "application/json", body, strlen(body));
+        bytes_sent = send_response(client_fd, params::http::STATUS_OK, "application/json", body, strlen(body));
     }
     else {
         exp->requests_404.fetch_add(1, std::memory_order_relaxed);
         const char* body = "Not Found";
-        bytes_sent = send_response(client_fd, 404, "text/plain", body, strlen(body));
+        bytes_sent = send_response(client_fd, params::http::STATUS_NOT_FOUND, "text/plain", body, strlen(body));
     }
 
 done:
@@ -460,7 +497,7 @@ static bool parse_http_request(const char* buf, size_t len, char* method, char* 
     // Parse method
     size_t method_start = 0;
     while (i < len && buf[i] != ' ') i++;
-    if (i >= len || i > 10) return false;
+    if (i >= len || i > params::health::HTTP_METHOD_MAX_LEN) return false;
     memcpy(method, buf + method_start, i);
     method[i] = '\0';
     i++;
@@ -468,7 +505,7 @@ static bool parse_http_request(const char* buf, size_t len, char* method, char* 
     // Parse path
     size_t path_start = i;
     while (i < len && buf[i] != ' ' && buf[i] != '?') i++;
-    if (i >= len || i - path_start > 255) return false;
+    if (i >= len || i - path_start > params::health::HTTP_PATH_MAX_LEN) return false;
     memcpy(path, buf + path_start, i - path_start);
     path[i - path_start] = '\0';
 
@@ -481,15 +518,15 @@ static bool parse_http_request(const char* buf, size_t len, char* method, char* 
 
 static void server_loop(metrics_exporter_t* exp) {
     char recv_buf[HTTP_BUFFER_SIZE];
-    char method[16];
-    char path[256];
+    char method[params::buffers::TIMESTAMP_BUFFER_SIZE];
+    char path[params::buffers::LOG_LINE_BUFFER_SIZE];
 
     while (exp->running.load(std::memory_order_relaxed)) {
         struct pollfd pfd;
         pfd.fd = exp->listen_fd;
         pfd.events = POLLIN;
 
-        int ret = poll(&pfd, 1, 100);  // 100ms timeout
+        int ret = poll(&pfd, 1, params::health::METRICS_POLL_INTERVAL_MS);
         if (ret <= 0) continue;
 
         struct sockaddr_in client_addr;
@@ -563,6 +600,7 @@ metrics_exporter_t* metrics_exporter_create(const metrics_exporter_config_t* cfg
 }
 
 int metrics_exporter_start(metrics_exporter_t* exp) {
+    TRACE_ONCE("health.metrics_exporter_start");
     if (!exp || exp->running.load()) return 0;
 
 #ifdef _WIN32
@@ -601,7 +639,7 @@ int metrics_exporter_start(metrics_exporter_t* exp) {
     }
 
     // Listen
-    if (listen(exp->listen_fd, 16) < 0) {
+    if (listen(exp->listen_fd, params::health::METRICS_LISTEN_BACKLOG) < 0) {
         fprintf(stderr, "[metrics_exporter] listen() failed: %d\n", SOCK_ERRNO);
         close_socket(exp->listen_fd);
         exp->listen_fd = INVALID_SOCK;

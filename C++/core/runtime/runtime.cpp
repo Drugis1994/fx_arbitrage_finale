@@ -5,6 +5,10 @@
 // - runtime_tick.cpp     : Hot path tick processing and sync evaluation
 
 #include "runtime/runtime_internal.h"
+#include "engine/engine_internal.h"
+#include "core/config/params.h"
+#include "utils/logger.h"
+#include "health/metrics.h"
 
 // Forward declarations for seal-pattern API
 int runtime_seal_venues(runtime_ctx *ctx);
@@ -14,7 +18,10 @@ int runtime_register_venue(runtime_ctx *ctx, int venue_id);
 // Runtime Creation
 // =============================================================================
 
+static std::atomic<bool> g_runtime_poll_drop_warned{false};
+
 runtime_ctx *runtime_create(const char **instruments, int n_instruments, const char *start_ccy) {
+    TRACE_ONCE("runtime.runtime_create");
     if (!instruments || n_instruments <= 0 || !start_ccy)
         return NULL;
 
@@ -60,8 +67,9 @@ runtime_ctx *runtime_create(const char **instruments, int n_instruments, const c
     // Build O(1) index lookup table (64-byte aligned for cache efficiency)
     size_t idx_cells = (size_t)ctx->n_ccy * (size_t)ctx->n_ccy;
     size_t idx_size = idx_cells * sizeof(int);
-    size_t idx_aligned = (idx_size + 63) & ~size_t(63);
-    ctx->pair_by_indices = (int *)std::aligned_alloc(64, idx_aligned);
+    size_t align = params::tuning::CACHE_LINE;
+    size_t idx_aligned = (idx_size + align - 1) & ~(align - 1);
+    ctx->pair_by_indices = (int *)std::aligned_alloc(align, idx_aligned);
     if (ctx->pair_by_indices) {
         for (size_t k = 0; k < idx_cells; ++k) ctx->pair_by_indices[k] = -1;
         for (int i = 0; i < ctx->n_pairs; ++i) {
@@ -94,7 +102,7 @@ runtime_ctx *runtime_create(const char **instruments, int n_instruments, const c
         return NULL;
     }
     for (int i = 0; i < n_instruments; ++i) {
-        char buf[64];
+        char buf[params::buffers::TEMP_FORMAT_BUFFER];
         runtime_normalize_pair(instruments[i], buf, sizeof(buf));
         pair_slash[i] = runtime_dupstr(buf);
         if (!pair_slash[i]) {
@@ -121,8 +129,8 @@ runtime_ctx *runtime_create(const char **instruments, int n_instruments, const c
 
     ctx->n_routes = n_routes;
     size_t routes_size = (size_t)n_routes * 2 * sizeof(int);
-    size_t routes_aligned = (routes_size + 63) & ~size_t(63);
-    ctx->routes_mid_end = (int *)std::aligned_alloc(64, routes_aligned);
+    size_t routes_aligned = (routes_size + align - 1) & ~(align - 1);
+    ctx->routes_mid_end = (int *)std::aligned_alloc(align, routes_aligned);
     if (!ctx->routes_mid_end) {
         free(mid_end);
         runtime_destroy(ctx);
@@ -145,7 +153,7 @@ runtime_ctx *runtime_create(const char **instruments, int n_instruments, const c
         }
     }
     for (int i = 0; i < n_instruments; ++i) {
-        char buf[64];
+        char buf[params::buffers::TEMP_FORMAT_BUFFER];
         runtime_normalize_pair(instruments[i], buf, sizeof(buf));
         if (ctx->normalized_cache.find(instruments[i]) == ctx->normalized_cache.end()) {
             ctx->normalized_cache[instruments[i]] = buf;
@@ -160,10 +168,19 @@ runtime_ctx *runtime_create(const char **instruments, int n_instruments, const c
 // =============================================================================
 
 int runtime_start(runtime_ctx *ctx) {
+    TRACE_ONCE("runtime.runtime_start");
     if (!ctx || !ctx->eng)
         return 0;
 
     runtime_seal_venues(ctx);
+
+    // Enforce single-producer invariant for global engine tick queue.
+    if (ctx->use_global_engine && ctx->venue_books.size() > 1) {
+        fprintf(stderr,
+                "runtime_start: global engine requires a single tick producer; "
+                "use per-venue start_ccy or a shared ingest thread.\n");
+        return 0;
+    }
 
     if (ctx->use_global_engine) {
         if (!engine_start(ctx->eng))
@@ -277,10 +294,47 @@ int runtime_poll(runtime_ctx *ctx, result_t *out, size_t cap, size_t *out_n) {
 
     size_t n = 0;
     result_t r;
+    const size_t result_coalesce_threshold =
+        params::buffers::RESULT_RING_CAPACITY / params::tuning::RESULT_COALESCE_DIVISOR;
+
+    auto result_rb_occupancy = [](const engine_t* eng) -> size_t {
+        size_t h = eng->result_rb.head();
+        size_t t = eng->result_rb.tail();
+        size_t cap = decltype(eng->result_rb)::capacity();
+        return (h - t) & (cap - 1);
+    };
 
     for (auto *eng : engines) {
         if (!eng)
             continue;
+
+        size_t remaining = (cap > n) ? (cap - n) : 0;
+        if (remaining == 0) {
+            break;
+        }
+
+        size_t occ = result_rb_occupancy(eng);
+        if (occ > result_coalesce_threshold && occ > remaining) {
+            size_t drop = occ - remaining;
+            size_t dropped_count = 0;
+            result_t dropped{};
+            for (size_t i = 0; i < drop; ++i) {
+                if (!engine_pop_result(eng, &dropped)) break;
+                ++dropped_count;
+            }
+            if (dropped_count > 0) {
+                metrics::add_runtime_poll_results_dropped(dropped_count);
+                if (!g_runtime_poll_drop_warned.exchange(true, std::memory_order_relaxed)) {
+                    log_warn("runtime", "result_drop", "dropped=%zu occ=%zu remaining=%zu",
+                             dropped_count, occ, remaining);
+                }
+                if (dropped_count >= result_coalesce_threshold) {
+                    log_error("runtime", "result_drop_burst",
+                              "dropped=%zu threshold=%zu occ=%zu remaining=%zu",
+                              dropped_count, result_coalesce_threshold, occ, remaining);
+                }
+            }
+        }
 
         while (n < cap && engine_pop_result(eng, &r)) {
             if (result_executable(&r)) {
@@ -400,7 +454,7 @@ int runtime_venue_best(const runtime_ctx *ctx, int venue_id, int from_idx, int t
     if (!b) [[unlikely]]
         return 0;
 
-    constexpr int MAX_SPINS = 10000;
+    constexpr int MAX_SPINS = params::tuning::VERSION_SPIN_LIMIT;
 
     for (int spins = 0; spins < MAX_SPINS; ++spins) {
         uint64_t v1 = b->version.load(std::memory_order_acquire);
@@ -429,6 +483,77 @@ int runtime_venue_best(const runtime_ctx *ctx, int venue_id, int from_idx, int t
                 *ask = aval;
             if (ts_ns)
                 *ts_ns = t;
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+void runtime_audit_update_quote(runtime_ctx *ctx, const venue_quote_t *quote) {
+    if (!ctx || !quote)
+        return;
+    if (!quote->indices_valid)
+        return;
+    if (quote->i0 < 0 || quote->j0 < 0 || quote->i0 >= ctx->n_ccy || quote->j0 >= ctx->n_ccy)
+        return;
+
+    auto *book = const_cast<runtime_ctx::venue_book*>(runtime_find_book(ctx, quote->venue_id));
+    if (!book || !book->audit)
+        return;
+
+    book->version.fetch_add(1, std::memory_order_acquire);
+    size_t idx = matrix_idx(&book->mat, quote->i0, quote->j0);
+    audit_quote_entry *entry = &book->audit[idx];
+    entry->bid = quote->bid;
+    entry->ask = quote->ask;
+    entry->ts_local = quote->ts_local;
+    entry->ts_exchange = quote->ts_exchange;
+    entry->source = quote->source;
+    book->version.fetch_add(1, std::memory_order_release);
+}
+
+int runtime_audit_get(const runtime_ctx *ctx, int venue_id, int base_idx, int quote_idx,
+                      runtime_audit_quote_t *out) {
+    if (!ctx || !out)
+        return 0;
+    if (base_idx < 0 || quote_idx < 0 || base_idx >= ctx->n_ccy || quote_idx >= ctx->n_ccy)
+        return 0;
+
+    const auto *book = runtime_find_book(ctx, venue_id);
+    if (!book || !book->audit)
+        return 0;
+
+    constexpr int MAX_SPINS = params::tuning::VERSION_SPIN_LIMIT;
+
+    for (int spins = 0; spins < MAX_SPINS; ++spins) {
+        uint64_t v1 = book->version.load(std::memory_order_acquire);
+        if (v1 & 1) [[unlikely]] {
+            #if defined(__x86_64__) || defined(_M_X64)
+                _mm_pause();
+            #elif defined(__aarch64__)
+                __asm__ __volatile__("yield" ::: "memory");
+            #endif
+            continue;
+        }
+
+        size_t idx = matrix_idx(&book->mat, base_idx, quote_idx);
+        const audit_quote_entry *entry = &book->audit[idx];
+        double bid = entry->bid;
+        double ask = entry->ask;
+        uint64_t ts_local = entry->ts_local;
+        uint64_t ts_exchange = entry->ts_exchange;
+        uint8_t source = entry->source;
+
+        uint64_t v2 = book->version.load(std::memory_order_acquire);
+        if (v1 == v2 && !(v2 & 1)) [[likely]] {
+            if (!(bid > 0.0) || !(ask > 0.0))
+                return 0;
+            out->bid = bid;
+            out->ask = ask;
+            out->ts_local = ts_local;
+            out->ts_exchange = ts_exchange;
+            out->source = source;
             return 1;
         }
     }
@@ -507,6 +632,7 @@ int runtime_register_venue(runtime_ctx *ctx, int venue_id) {
 int runtime_register_venue_with_start(runtime_ctx *ctx, int venue_id,
                                       const char *start_ccy,
                                       const char **instruments, int n_instruments) {
+    TRACE_ONCE("runtime.runtime_register_venue_with_start");
     if (!ctx || venue_id < 0)
         return 0;
     if (ctx->phase.load(std::memory_order_acquire) == runtime_ctx::Phase::RUNNING) {

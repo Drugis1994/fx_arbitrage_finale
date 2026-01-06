@@ -3,6 +3,7 @@
  */
 
 #include "metrics.h"
+#include "utils/logger.h"
 #include <cstring>
 #include <cstdio>
 
@@ -48,6 +49,7 @@ metrics_venue_t* metrics_venue(int venue_id) {
 }
 
 void metrics_init(void) {
+    TRACE_ONCE("health.metrics_init");
     if (g_initialized) return;
 
     // Zero out all metrics
@@ -80,6 +82,10 @@ void metrics_reset(void) {
     g_counters.circuit_breaker_trips.store(0, std::memory_order_relaxed);
     g_counters.wal_entries_logged.store(0, std::memory_order_relaxed);
     g_counters.wal_entries_dropped.store(0, std::memory_order_relaxed);
+    g_counters.order_event_dropped_total.store(0, std::memory_order_relaxed);
+    g_counters.runtime_poll_results_dropped.store(0, std::memory_order_relaxed);
+    g_counters.result_age_dropped.store(0, std::memory_order_relaxed);
+    g_counters.signal_staleness_dropped.store(0, std::memory_order_relaxed);
 
     // Reset gauges
     g_gauges.active_orders.store(0, std::memory_order_relaxed);
@@ -110,6 +116,7 @@ void metrics_reset(void) {
         g_venues[i].orders_sent.store(0, std::memory_order_relaxed);
         g_venues[i].orders_filled.store(0, std::memory_order_relaxed);
         g_venues[i].orders_rejected.store(0, std::memory_order_relaxed);
+        g_venues[i].order_event_dropped.store(0, std::memory_order_relaxed);
         g_venues[i].connected.store(0, std::memory_order_relaxed);
         g_venues[i].last_quote_ns.store(0, std::memory_order_relaxed);
         g_venues[i].reconnect_count.store(0, std::memory_order_relaxed);

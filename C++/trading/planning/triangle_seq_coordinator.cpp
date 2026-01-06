@@ -11,6 +11,7 @@
 #include "triangle_seq_coordinator.h"
 #include "core/engine/engine_internal.h"
 #include "core/utils/timer.h"
+#include "core/config/params.h"
 #include "infra/seqlock.h"
 #include "adapters/common/venue_registry.h"
 #include "core/venue/venue_symbol_normalizer.h"
@@ -58,9 +59,9 @@ const char* triangle_seq_state_name(TriangleSeqState state) {
 
 // Convert currency pair to venue symbol
 static bool to_venue_symbol(int venue_id, const char* base, const char* quote, char* out, size_t len) {
-    if (!base || !quote || !out || len < 16) return false;
+    if (!base || !quote || !out || len < params::buffers::VENUE_SYMBOL_MIN_LEN) return false;
 
-    char canonical[32];
+    char canonical[params::buffers::PAIR_STR_SIZE];
     std::snprintf(canonical, sizeof(canonical), "%s/%s", base, quote);
 
     const char* venue_name = adapter::venue_name(venue_id);
@@ -113,7 +114,7 @@ int triangle_seq_init(TriangleSeqCoordinator* c,
     }
 
     c->fee_bps = fee_bps;
-    c->fee_mult = 1.0 - fee_bps / 10000.0;
+    c->fee_mult = 1.0 - fee_bps / params::tuning::BPS_SCALE;
     c->cfg = cfg ? *cfg : triangle_seq_config_default();
     c->trading_enabled = false;
     c->send_order_fn = nullptr;
@@ -189,7 +190,7 @@ static bool compute_cascaded_qtys(engine_t* e, int start_i, int mid_i, int end_i
         // Leg3: end → start
         final_qty = end_qty * e->ask_recip[idx3] * fee_mult;
 
-        if (++retries > 10) return false;
+        if (++retries > params::tuning::SEQLOCK_READ_RETRY_LIMIT) return false;
     } while (seqlock_read_retry(&e->matrix_lock, seq));
 
     if (!std::isfinite(mid_qty) || !std::isfinite(end_qty) || !std::isfinite(final_qty))
@@ -216,11 +217,12 @@ int triangle_seq_submit(TriangleSeqCoordinator* c, const result_t* r, double sta
     uint64_t now = timer::mono_ns_fast();
     if (r->oldest_leg_age_ns > c->cfg.max_staleness_ns) {
         c->stats.rejected_stale++;
+        metrics::inc_signal_staleness_dropped();
         return -1;
     }
 
     // Check edge threshold
-    double edge_bps = r->edge * 10000.0;
+    double edge_bps = r->edge * params::tuning::BPS_SCALE;
     if (edge_bps < c->cfg.min_edge_bps || edge_bps > c->cfg.max_edge_bps) {
         c->stats.rejected_edge++;
         return -1;
@@ -257,7 +259,7 @@ int triangle_seq_submit(TriangleSeqCoordinator* c, const result_t* r, double sta
 
     // POST-QUANTIZATION VERIFICATION: Recalculate edge after cascading through fees
     // This ensures the triangle is still profitable after fee deductions
-    double cascaded_edge_bps = ((expected_final / start_qty) - 1.0) * 10000.0;
+    double cascaded_edge_bps = ((expected_final / start_qty) - 1.0) * params::tuning::BPS_SCALE;
     if (cascaded_edge_bps < c->cfg.min_edge_bps) {
         c->stats.rejected_edge++;
         if (c->cfg.print_decisions) {
@@ -344,7 +346,7 @@ static bool check_order_filled([[maybe_unused]] TriangleSeqExecution* exec, Tria
     if (leg->fill_received.load(std::memory_order_acquire)) {
         // Fill data already populated by triangle_seq_on_order_event()
         leg->fill_ns = timer::mono_ns_fast();
-        leg->rtt_ms = static_cast<double>(leg->fill_ns - leg->submit_ns) / 1000000.0;
+        leg->rtt_ms = static_cast<double>(leg->fill_ns - leg->submit_ns) / params::timing::NS_TO_MS_DIVISOR;
         leg->rc = 0;
         return true;
     }
@@ -443,7 +445,7 @@ static size_t step_single(TriangleSeqCoordinator* c, TriangleSeqExecution* exec,
 
                 if (c->cfg.print_decisions) {
                     fprintf(stderr, "[TRIANGLE-SEQ] Slot %d: Leg1 TIMEOUT after %.1fms\n",
-                            slot, (double)(now - exec->leg1.submit_ns) / 1000000.0);
+                            slot, (double)(now - exec->leg1.submit_ns) / params::timing::NS_TO_MS_DIVISOR);
                 }
             }
             break;
@@ -533,7 +535,7 @@ static size_t step_single(TriangleSeqCoordinator* c, TriangleSeqExecution* exec,
 
                 if (c->cfg.print_decisions) {
                     fprintf(stderr, "[TRIANGLE-SEQ] Slot %d: Leg2 TIMEOUT after %.1fms, holding %.4f %s\n",
-                            slot, (double)(now - exec->leg2.submit_ns) / 1000000.0,
+                            slot, (double)(now - exec->leg2.submit_ns) / params::timing::NS_TO_MS_DIVISOR,
                             exec->holding_qty, exec->holding_ccy);
                 }
             }
@@ -586,7 +588,7 @@ static size_t step_single(TriangleSeqCoordinator* c, TriangleSeqExecution* exec,
                 // Calculate realized PnL
                 double final_qty = exec->leg3.filled_qty * c->fee_mult;
                 exec->realized_pnl = final_qty - exec->start_qty;
-                exec->realized_edge_bps = (final_qty / exec->start_qty - 1.0) * 10000.0;
+                exec->realized_edge_bps = (final_qty / exec->start_qty - 1.0) * params::tuning::BPS_SCALE;
                 c->stats.total_pnl += exec->realized_pnl;
 
                 if (exec->realized_pnl > c->stats.best_trade_pnl) {
@@ -596,7 +598,7 @@ static size_t step_single(TriangleSeqCoordinator* c, TriangleSeqExecution* exec,
                     c->stats.worst_trade_pnl = exec->realized_pnl;
                 }
 
-                double total_time_ms = (double)(exec->complete_ns - exec->start_ns) / 1000000.0;
+                double total_time_ms = (double)(exec->complete_ns - exec->start_ns) / params::timing::NS_TO_MS_DIVISOR;
 
                 // Risk controller: report successful leg completion
                 if (c->risk) {
@@ -642,7 +644,7 @@ static size_t step_single(TriangleSeqCoordinator* c, TriangleSeqExecution* exec,
 
                 if (c->cfg.print_decisions) {
                     fprintf(stderr, "[TRIANGLE-SEQ] Slot %d: Leg3 TIMEOUT after %.1fms, holding %.4f %s\n",
-                            slot, (double)(now - exec->leg3.submit_ns) / 1000000.0,
+                            slot, (double)(now - exec->leg3.submit_ns) / params::timing::NS_TO_MS_DIVISOR,
                             exec->holding_qty, exec->holding_ccy);
                 }
             }
@@ -707,12 +709,12 @@ static size_t step_single(TriangleSeqCoordinator* c, TriangleSeqExecution* exec,
             if (check_order_filled(exec, &exec->unwind_leg)) {
                 // Unwind filled successfully
                 exec->unwind_leg.fill_ns = timer::mono_ns_fast();
-                exec->unwind_leg.rtt_ms = static_cast<double>(exec->unwind_leg.fill_ns - exec->unwind_leg.submit_ns) / 1000000.0;
+                exec->unwind_leg.rtt_ms = static_cast<double>(exec->unwind_leg.fill_ns - exec->unwind_leg.submit_ns) / params::timing::NS_TO_MS_DIVISOR;
 
                 // Calculate loss from unwind
                 double recovered = exec->unwind_leg.filled_qty * c->fee_mult;
                 exec->realized_pnl = recovered - exec->start_qty;
-                exec->realized_edge_bps = (recovered / exec->start_qty - 1.0) * 10000.0;
+                exec->realized_edge_bps = (recovered / exec->start_qty - 1.0) * params::tuning::BPS_SCALE;
                 c->stats.total_pnl += exec->realized_pnl;
 
                 if (exec->realized_pnl < c->stats.worst_trade_pnl) {
@@ -843,7 +845,7 @@ void triangle_seq_on_order_event(TriangleSeqCoordinator* c,
             leg->avg_fill_price = avg_price;
             leg->fee_paid = fee;
             // For FILLED (complete fill), mark as received
-            if (event_type == 0 || filled_qty >= leg->planned_qty * 0.99) {
+            if (event_type == 0 || filled_qty >= leg->planned_qty * params::risk::FILL_NEAR_COMPLETE_THRESHOLD) {
                 leg->fill_received.store(true, std::memory_order_release);
             }
             break;

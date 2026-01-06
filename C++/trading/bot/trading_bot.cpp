@@ -12,6 +12,11 @@
  */
 
 #include "bot/trading_bot_internal.h"
+#include "trading/bot/tri_audit.h"
+#include "infra/tsc_timer.h"
+#include "health/metrics.h"
+
+#include <unordered_map>
 
 // =============================================================================
 // CONFIG
@@ -19,26 +24,280 @@
 
 TradingConfig trading_config_default(void) {
     return TradingConfig{
-        .min_edge_bps = 5.0,
-        .max_edge_bps = 0.0,
-        .max_notional_start = 5000.0,
-        .max_slip_bps = 50.0,
-        .max_snap_age_ms = 100.0,
-        .max_ingest_to_decision_ms = 0.0,
-        .max_order_latency_ms = 0.0,
-        .max_data_gap_ms = 0.0,
-        .decision_min_interval_ns = 1ULL * 1000000ULL,
+        .min_edge_bps = params::risk::MIN_EDGE_BPS,
+        .max_edge_bps = params::risk::MAX_EDGE_BPS_UNSET,  // Disabled by default
+        .max_notional_start = params::risk::START_QTY_DEFAULT,
+        .max_slip_bps = params::risk::MAX_SLIP_BPS,
+        .max_snap_age_ms = params::timing::MAX_SNAP_AGE_MS,
+        .max_ingest_to_decision_ms = params::timing::MAX_INGEST_TO_DECISION_MS_UNSET,
+        .max_order_latency_ms = params::timing::MAX_ORDER_LATENCY_MS_UNSET,
+        .max_data_gap_ms = params::timing::MAX_DATA_GAP_MS_UNSET,
+        .decision_min_interval_ns = params::timing::DECISION_MIN_NS,
         .print_decisions = false,
-        .max_concurrent_orders = 5,
-        .daily_loss_limit = -250.0,
-        .max_consecutive_fails = 3,
-        .max_consecutive_slow = 3,
-        .max_exit_cost_bps = 50.0,
-        .depth_factor = 0.7,
-        .order_timeout_ns = 5000000000ULL,
-        .max_exit_slip_bps = 100.0,
-        .min_order_size_usd = 10.0,
-        .min_balance_buffer = 0.01};
+        .print_leg_details = params::apps::TRI_PRINT_LEG_DETAILS,
+        .max_concurrent_orders = params::risk::MAX_CONCURRENT_ORDERS,
+        .daily_loss_limit = params::risk::BOT_DAILY_LOSS_LIMIT_USD,
+        .max_consecutive_fails = params::risk::MAX_CONSECUTIVE_FAILS,
+        .max_consecutive_slow = params::risk::MAX_CONSECUTIVE_SLOW,
+        .max_exit_cost_bps = params::risk::MAX_EXIT_COST_BPS,
+        .depth_factor = params::risk::DEPTH_FACTOR,
+        .order_timeout_ns = params::timing::ORDER_TIMEOUT_NS,
+        .max_exit_slip_bps = params::risk::MAX_EXIT_SLIP_BPS,
+        .min_order_size_usd = params::risk::MIN_ORDER_SIZE_USD,
+        .min_balance_buffer = params::risk::MIN_BALANCE_BUFFER};
+}
+
+namespace {
+struct QuoteHashState {
+    uint64_t hash;
+    int count;
+};
+
+uint64_t fnv1a64(const char *s) {
+    if (!s) return 0;
+    uint64_t h = 1469598103934665603ULL;
+    while (*s) {
+        h ^= static_cast<uint8_t>(*s++);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+uint64_t hash_quote_key(const char *pair, double bid, double ask) {
+    uint64_t h = fnv1a64(pair);
+    uint64_t b = 0;
+    uint64_t a = 0;
+    memcpy(&b, &bid, sizeof(b));
+    memcpy(&a, &ask, sizeof(a));
+    h ^= b + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= a + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+}  // namespace
+
+static void print_signal_leg_details(TradingBot *bot, int mid_idx, int end_idx) {
+    if (!bot || !bot->cfg.print_leg_details)
+        return;
+
+    double start_amount = bot->cfg.max_notional_start;
+    if (bot->cfg.depth_factor > 0.0 && bot->cfg.depth_factor <= 1.0) {
+        start_amount *= bot->cfg.depth_factor;
+    }
+    if (!(start_amount > 0.0))
+        return;
+
+    const uint64_t now_ns = ticks_now_ns();
+
+    tri_leg_result_t l1{};
+    tri_leg_result_t l2{};
+    tri_leg_result_t l3{};
+    const double fee_bps = bot->cached_taker_fee_bps;
+    const double fee_mult = fee_multiplier(fee_bps);
+
+    if (!async_plan_leg(bot, bot->start_idx, mid_idx, start_amount, &l1))
+        return;
+    double l1_gross = compute_filled_recv(l1.inverted, l1.planned_units, l1.planned_price);
+    double l1_net = l1_gross * fee_mult;
+
+    if (!async_plan_leg(bot, mid_idx, end_idx, l1_net, &l2))
+        return;
+    double l2_gross = compute_filled_recv(l2.inverted, l2.planned_units, l2.planned_price);
+    double l2_net = l2_gross * fee_mult;
+
+    if (!async_plan_leg(bot, end_idx, bot->start_idx, l2_net, &l3))
+        return;
+    double l3_gross = compute_filled_recv(l3.inverted, l3.planned_units, l3.planned_price);
+    double l3_net = l3_gross * fee_mult;
+
+    bool signal_invalid = false;
+    bool stale_price = false;
+    bool peg_artefakt = false;
+    bool fee_sign_bug = false;
+    bool side_bug = false;
+    bool pegged_asset = false;
+
+    static std::unordered_map<uint64_t, QuoteHashState> hash_state;
+
+    auto log_leg_audit = [&](const char *label, const tri_leg_result_t *leg, double gross, double net) {
+        const char *from = runtime_ccy_at(bot->rt, leg->from_idx);
+        const char *to = runtime_ccy_at(bot->rt, leg->to_idx);
+        if (!from) from = "?";
+        if (!to) to = "?";
+
+        int base_idx = leg->inverted == 0 ? leg->from_idx : leg->to_idx;
+        int quote_idx = leg->inverted == 0 ? leg->to_idx : leg->from_idx;
+        runtime_audit_quote_t aq{};
+        bool have_aq = runtime_audit_get(bot->rt, bot->venue_id, base_idx, quote_idx, &aq) != 0;
+
+        double bid = have_aq ? aq.bid : 0.0;
+        double ask = have_aq ? aq.ask : 0.0;
+        double mid = (bid > 0.0 && ask > 0.0) ? (bid + ask) * 0.5 : 0.0;
+        uint64_t local_ns = have_aq && aq.ts_local ? tsc_to_ns_fast(aq.ts_local) : 0;
+        double quote_age_ms = -1.0;
+        if (local_ns > 0 && now_ns >= local_ns) {
+            quote_age_ms = (double)(now_ns - local_ns) / params::timing::NS_TO_MS_DIVISOR;
+            if (quote_age_ms > params::timing::MAX_QUOTE_AGE_MS) {
+                signal_invalid = true;
+            }
+        }
+
+        const char *pair = leg->instrument[0] ? leg->instrument : "?";
+        uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(bot->venue_id)) << 32) |
+                       (static_cast<uint64_t>(static_cast<uint16_t>(base_idx)) << 16) |
+                       static_cast<uint16_t>(quote_idx);
+        auto &state = hash_state[key];
+        if (have_aq) {
+            uint64_t h = hash_quote_key(pair, bid, ask);
+            if (state.count == 0 || state.hash != h) {
+                state.hash = h;
+                state.count = 1;
+            } else {
+                state.count += 1;
+            }
+            if (state.count >= params::apps::TRI_AUDIT_STALE_HASH_THRESHOLD) {
+                stale_price = true;
+            }
+        } else {
+            state.count = 0;
+        }
+
+        const char *side = leg->side ? leg->side : "?";
+        const char *formula = (leg->inverted == 0) ? "to=from*bid" : "to=from/ask";
+        if ((leg->inverted == 0 && strcmp(side, "sell") != 0) ||
+            (leg->inverted != 0 && strcmp(side, "buy") != 0)) {
+            side_bug = true;
+        }
+
+        if ((strstr(from, "USDG") != nullptr || strstr(to, "USDG") != nullptr) &&
+            have_aq && fabs(bid - ask) <= params::tuning::FLOAT_COMPARE_EPSILON) {
+            pegged_asset = true;
+        }
+
+        double fee_amt = gross - net;
+        double spent = (leg->inverted == 0) ? leg->planned_units
+                                            : (leg->planned_units * leg->planned_price);
+        fprintf(stderr,
+                "TRI_SIGNAL_LEG %s flow=%s->%s pair=%s side=%s bid=%.8f ask=%.8f mid=%.8f exec_px=%.8f fee_bps=%.2f "
+                "ex_ts=%llu local_ts_ns=%llu quote_age_ms=%.2f source=%s hash_count=%d formula=%s units=%.6f spend=%.6f gross=%.6f "
+                "fee=%.6f net=%.6f\n",
+                label, from, to, pair, side,
+                bid, ask, mid, leg->planned_price, fee_bps,
+                static_cast<unsigned long long>(have_aq ? aq.ts_exchange : 0ULL),
+                static_cast<unsigned long long>(local_ns),
+                quote_age_ms,
+                have_aq ? venue_quote_source_str(aq.source) : "UNKNOWN",
+                state.count, formula,
+                leg->planned_units, spent, gross, fee_amt, net);
+    };
+
+    log_leg_audit("L1", &l1, l1_gross, l1_net);
+    log_leg_audit("L2", &l2, l2_gross, l2_net);
+    log_leg_audit("L3", &l3, l3_gross, l3_net);
+
+    tri_leg_result_t z1{}, z2{}, z3{};
+    double gross_return_0 = 0.0;
+    double net_return_0 = 0.0;
+    auto plan_with_fee = [&](double fee, tri_leg_result_t *a, tri_leg_result_t *b, tri_leg_result_t *c,
+                             double *gross_out, double *net_out) -> bool {
+        if (!async_plan_leg(bot, bot->start_idx, mid_idx, start_amount, a))
+            return false;
+        double g1 = compute_filled_recv(a->inverted, a->planned_units, a->planned_price);
+        double n1 = g1 * fee_multiplier(fee);
+        if (!async_plan_leg(bot, mid_idx, end_idx, n1, b))
+            return false;
+        double g2 = compute_filled_recv(b->inverted, b->planned_units, b->planned_price);
+        double n2 = g2 * fee_multiplier(fee);
+        if (!async_plan_leg(bot, end_idx, bot->start_idx, n2, c))
+            return false;
+        double g3 = compute_filled_recv(c->inverted, c->planned_units, c->planned_price);
+        double n3 = g3 * fee_multiplier(fee);
+        if (gross_out) *gross_out = g3;
+        if (net_out) *net_out = n3;
+        return true;
+    };
+
+    bool ok_0 = plan_with_fee(params::apps::TRI_AUDIT_FEE_BPS_0, &z1, &z2, &z3, &gross_return_0, &net_return_0);
+    if (ok_0) {
+        if (gross_return_0 > start_amount) {
+            peg_artefakt = true;
+        }
+        const char *start_ccy = runtime_ccy_at(bot->rt, bot->start_idx);
+        const char *mid_ccy = runtime_ccy_at(bot->rt, mid_idx);
+        const char *end_ccy = runtime_ccy_at(bot->rt, end_idx);
+        if (!start_ccy) start_ccy = "?";
+        if (!mid_ccy) mid_ccy = "?";
+        if (!end_ccy) end_ccy = "?";
+        fprintf(stderr,
+                "TRI_AUDIT_ALGEBRA route=%s->%s->%s->%s start=%.6f gross_return=%.6f net_return=%.6f fee_bps=%.2f\n",
+                start_ccy, mid_ccy, end_ccy, start_ccy,
+                start_amount, gross_return_0, net_return_0,
+                params::apps::TRI_AUDIT_FEE_BPS_0);
+        fprintf(stderr,
+                "TRI_AUDIT_FEE_RUN fee_bps=%.2f gross_return=%.6f fee_drag=%.6f net_return=%.6f\n",
+                params::apps::TRI_AUDIT_FEE_BPS_0, gross_return_0,
+                gross_return_0 - net_return_0, net_return_0);
+    } else {
+        fprintf(stderr, "TRI_AUDIT_ALGEBRA status=PLAN_FAIL\n");
+    }
+
+    double gross_return_40 = 0.0, net_return_40 = 0.0;
+    double gross_return_80 = 0.0, net_return_80 = 0.0;
+    bool ok_40 = plan_with_fee(params::apps::TRI_AUDIT_FEE_BPS_1, &z1, &z2, &z3, &gross_return_40, &net_return_40);
+    bool ok_80 = plan_with_fee(params::apps::TRI_AUDIT_FEE_BPS_2, &z1, &z2, &z3, &gross_return_80, &net_return_80);
+
+    if (ok_40) {
+        double fee_drag = gross_return_40 - net_return_40;
+        fprintf(stderr,
+                "TRI_AUDIT_FEE_RUN fee_bps=%.2f gross_return=%.6f fee_drag=%.6f net_return=%.6f\n",
+                params::apps::TRI_AUDIT_FEE_BPS_1, gross_return_40, fee_drag, net_return_40);
+    } else {
+        fprintf(stderr, "TRI_AUDIT_FEE_RUN fee_bps=%.2f status=PLAN_FAIL\n",
+                params::apps::TRI_AUDIT_FEE_BPS_1);
+    }
+    if (ok_80) {
+        double fee_drag = gross_return_80 - net_return_80;
+        fprintf(stderr,
+                "TRI_AUDIT_FEE_RUN fee_bps=%.2f gross_return=%.6f fee_drag=%.6f net_return=%.6f\n",
+                params::apps::TRI_AUDIT_FEE_BPS_2, gross_return_80, fee_drag, net_return_80);
+    } else {
+        fprintf(stderr, "TRI_AUDIT_FEE_RUN fee_bps=%.2f status=PLAN_FAIL\n",
+                params::apps::TRI_AUDIT_FEE_BPS_2);
+    }
+    if (ok_0 && ok_40 && ok_80) {
+        const double eps = params::tuning::FLOAT_COMPARE_EPSILON;
+        if ((net_return_40 > net_return_0 + eps) || (net_return_80 > net_return_40 + eps)) {
+            fee_sign_bug = true;
+        }
+    }
+
+    double edge_bps = calc_edge_bps(l3_net, start_amount);
+    if (tri_audit_signal_during_freeze()) {
+        fprintf(stderr, "TRI_AUDIT_FLAG STATE_REUSE_BUG\n");
+    }
+    if (stale_price) {
+        fprintf(stderr, "TRI_AUDIT_FLAG STALE_PRICE\n");
+    }
+    if (signal_invalid) {
+        fprintf(stderr, "TRI_AUDIT_FLAG SIGNAL_INVALID\n");
+    }
+    if (peg_artefakt) {
+        fprintf(stderr, "TRI_AUDIT_FLAG PEG_ARTEFAKT\n");
+    }
+    if (fee_sign_bug) {
+        fprintf(stderr, "TRI_AUDIT_FLAG FEE_SIGN_BUG\n");
+    }
+    if (side_bug) {
+        fprintf(stderr, "TRI_AUDIT_FLAG SIDE_BUG\n");
+    }
+    if (pegged_asset) {
+        fprintf(stderr, "TRI_AUDIT_FLAG PEGGED_ASSET\n");
+    }
+
+    fprintf(stderr,
+            "TRI_SIGNAL_SUMMARY start=%.6f final=%.6f edge=%.2fbps fee=%.2fbps\n",
+            start_amount, l3_net, edge_bps, fee_bps);
+
+    tri_audit_request_freeze(now_ns);
 }
 
 // =============================================================================
@@ -59,13 +318,13 @@ int trading_bot_init(TradingBot *bot, runtime_ctx *rt, const char *start_ccy,
     if (bot->cfg.min_edge_bps < 0.0) {
         log_warn("trading", "config_danger", "min_edge_bps=%.1f allows negative edge trades!", bot->cfg.min_edge_bps);
     }
-    if (bot->cfg.max_slip_bps > 100.0) {
+    if (bot->cfg.max_slip_bps > params::risk::SLIPPAGE_WARNING_THRESHOLD_BPS) {
         log_warn("trading", "config_danger", "max_slip_bps=%.1f allows excessive slippage!", bot->cfg.max_slip_bps);
     }
     if (bot->cfg.max_snap_age_ms <= 0.0) {
         log_warn("trading", "config_danger", "max_snap_age_ms disabled - stale data not rejected");
     }
-    if (bot->cfg.daily_loss_limit < -1000.0) {
+    if (bot->cfg.daily_loss_limit < params::risk::LARGE_LOSS_WARNING_USD) {
         log_warn("trading", "config_danger", "daily_loss_limit=%.1f allows large losses!", bot->cfg.daily_loss_limit);
     }
 
@@ -140,17 +399,17 @@ int trading_bot_init(TradingBot *bot, runtime_ctx *rt, const char *start_ccy,
 
     // Initialize balance cache
     balance_cache_config_t bcfg = {
-        .min_fetch_interval_ns = 1000000000ULL,
-        .rate_limit_backoff_ns = 5000000000ULL,
-        .stale_threshold_ns = 10000000000ULL,
+        .min_fetch_interval_ns = params::timing::BALANCE_MIN_FETCH_NS,
+        .rate_limit_backoff_ns = params::timing::BALANCE_RATE_LIMIT_NS,
+        .stale_threshold_ns = params::timing::BALANCE_STALE_THRESHOLD_NS,
         .min_balance_buffer = bot->cfg.min_balance_buffer,
-        .auto_fetch_on_miss = 0
+        .auto_fetch_on_miss = params::risk::BALANCE_AUTO_FETCH_ON_MISS
     };
     balance_cache_init(&bcfg);
     balance_cache_register_venue(venue_id);
 
     // Pre-allocate depth snapshot arrays
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < params::buffers::DEPTH_CACHE_ARRAYS; ++i) {
         bot->depth_bids_cache[i] = (depth_level_t *)calloc(DEPTH_LEVELS, sizeof(depth_level_t));
         bot->depth_asks_cache[i] = (depth_level_t *)calloc(DEPTH_LEVELS, sizeof(depth_level_t));
     }
@@ -171,6 +430,20 @@ int trading_bot_try_execute(TradingBot *bot, const result_t *r, uint64_t now_ns)
     const int venue_id = bot->venue_id;
     if (r->leg1_venue_id != venue_id || r->leg2_venue_id != venue_id || r->leg3_venue_id != venue_id)
         return 0;
+
+    if (r->ts_ns > 0 && params::timing::RESULT_MAX_AGE_NS > 0) {
+        uint64_t age_ns = (now_ns > r->ts_ns) ? (now_ns - r->ts_ns) : 0;
+        if (age_ns > params::timing::RESULT_MAX_AGE_NS) {
+            if (bot->cfg.print_decisions) {
+                log_warn("trading", "stale_result", "v%d: result age %.3fms > %.3fms",
+                         venue_id,
+                         (double)age_ns / params::timing::NS_TO_MS_DIVISOR,
+                         (double)params::timing::RESULT_MAX_AGE_NS / params::timing::NS_TO_MS_DIVISOR);
+            }
+            metrics::inc_result_age_dropped();
+            return 0;
+        }
+    }
 
     if (!venue_is_healthy(venue_id)) [[unlikely]] {
         if (bot->cfg.print_decisions) {
@@ -200,7 +473,7 @@ int trading_bot_try_execute(TradingBot *bot, const result_t *r, uint64_t now_ns)
     if (!risk_ctx_check_edge(bot->risk_context, edge_bps))
         return 0;
 
-    double ingest_ms = (double)r->ingest_to_decision_ns / 1e6;
+    double ingest_ms = (double)r->ingest_to_decision_ns / params::timing::NS_TO_MS_DIVISOR;
     if (bot->cfg.max_ingest_to_decision_ms > 0.0 &&
         ingest_ms > bot->cfg.max_ingest_to_decision_ms)
         return 0;
@@ -212,6 +485,38 @@ int trading_bot_try_execute(TradingBot *bot, const result_t *r, uint64_t now_ns)
         printf("SIGNAL: %s->%s->%s->%s edge=%.2fbps ingest=%.1fms\n",
                start_ccy, mid_ccy, end_ccy, start_ccy, edge_bps, ingest_ms);
     }
+
+    if (bot->cfg.print_leg_details) {
+        tri_audit_note_signal(now_ns);
+    }
+
+    print_signal_leg_details(bot, mid_idx, end_idx);
+
+    auto is_blocking_quote = [&](int from_idx, int to_idx, int inverted) -> bool {
+        int base_idx = (inverted == 0) ? from_idx : to_idx;
+        int quote_idx = (inverted == 0) ? to_idx : from_idx;
+        runtime_audit_quote_t aq{};
+        if (runtime_audit_get(bot->rt, venue_id, base_idx, quote_idx, &aq) == 0)
+            return false;
+        if (aq.ts_exchange == 0)
+            return true;
+        if (aq.ts_local == 0)
+            return false;
+        uint64_t local_ns = tsc_to_ns_fast(aq.ts_local);
+        if (local_ns > 0 && now_ns >= local_ns) {
+            double quote_age_ms = (double)(now_ns - local_ns) / params::timing::NS_TO_MS_DIVISOR;
+            if (quote_age_ms > params::timing::MAX_QUOTE_AGE_MS)
+                return true;
+        }
+        return false;
+    };
+
+    bool block_signal =
+        is_blocking_quote(bot->start_idx, mid_idx, result_leg1_inverted(r)) ||
+        is_blocking_quote(mid_idx, end_idx, result_leg2_inverted(r)) ||
+        is_blocking_quote(end_idx, bot->start_idx, result_leg3_inverted(r));
+    if (block_signal)
+        return 0;
 
     if (trading_bot_start_triangle_async(bot, mid_idx, end_idx,
                                          result_leg1_inverted(r), result_leg2_inverted(r), result_leg3_inverted(r),
@@ -245,11 +550,12 @@ size_t trading_bot_step(TradingBot *bot) {
         }
     }
 
-    const size_t CHUNK = 512;
+    constexpr size_t CHUNK = params::tuning::POLL_CHUNK_SIZE;
     result_t tmp[CHUNK];
     int placed = 0;
 
-    while (1) {
+    // Single consumer: main loop drains runtime results with bounded batches.
+    for (size_t batch = 0; batch < params::tuning::POLL_MAX_BATCHES_SYNC; ++batch) {
         size_t nrows = 0;
         if (!runtime_poll(bot->rt, tmp, CHUNK, &nrows) || nrows == 0)
             break;
@@ -262,6 +568,29 @@ size_t trading_bot_step(TradingBot *bot) {
 
         if (placed)
             break;
+    }
+
+    if (bot->cfg.print_leg_details) {
+        uint64_t audit_now = ticks_now_ns();
+        if (tri_audit_start_freeze_if_requested(audit_now)) {
+            size_t drained = 0;
+            for (size_t batch = 0; batch < params::tuning::POLL_MAX_BATCHES_SYNC; ++batch) {
+                size_t nrows = 0;
+                if (!runtime_poll(bot->rt, tmp, CHUNK, &nrows) || nrows == 0)
+                    break;
+                drained += nrows;
+            }
+            uint64_t until = tri_audit_freeze_until_ns();
+            fprintf(stderr,
+                    "TRI_AUDIT_FREEZE start_ns=%llu until_ns=%llu drained=%zu\n",
+                    static_cast<unsigned long long>(audit_now),
+                    static_cast<unsigned long long>(until),
+                    drained);
+        }
+        if (tri_audit_freeze_completed(audit_now)) {
+            fprintf(stderr, "TRI_AUDIT_FREEZE_DONE now_ns=%llu\n",
+                    static_cast<unsigned long long>(audit_now));
+        }
     }
 
     return placed ? 1 : 0;
@@ -296,7 +625,7 @@ void trading_bot_cleanup(TradingBot *bot) {
         bot->active_tri = nullptr;
     }
 
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < params::buffers::DEPTH_CACHE_ARRAYS; ++i) {
         free(bot->depth_bids_cache[i]);
         free(bot->depth_asks_cache[i]);
         bot->depth_bids_cache[i] = nullptr;

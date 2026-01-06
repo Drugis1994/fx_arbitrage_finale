@@ -5,12 +5,15 @@
 
 #include "triangle_signal_bridge.h"
 #include "core/utils/timer.h"
+#include "core/config/params.h"
 #include "core/engine/matrix.h"
-#include "core/engine/engine_internal.h"  // For engine->result_rb access
+#include "core/engine/engine_internal.h"  // For engine matrix access
 #include "adapters/common/venue_registry.h"
 #include "core/venue/venue_symbol_normalizer.h"
+#include "health/metrics.h"
 #include <cstring>
 #include <algorithm>
+#include <cmath>
 
 // =============================================================================
 // SYMBOL CONVERSION HELPER
@@ -26,10 +29,10 @@ static inline bool convert_to_venue_symbol(
     char* out_symbol,
     size_t out_len)
 {
-    if (!base_ccy || !quote_ccy || !out_symbol || out_len < 16) return false;
+    if (!base_ccy || !quote_ccy || !out_symbol || out_len < params::buffers::VENUE_SYMBOL_MIN_LEN) return false;
 
     // Build canonical symbol: "BASE/QUOTE"
-    char canonical[32];
+    char canonical[params::buffers::PAIR_STR_SIZE];
     int n = std::snprintf(canonical, sizeof(canonical), "%s/%s", base_ccy, quote_ccy);
     if (n <= 0 || n >= static_cast<int>(sizeof(canonical))) return false;
 
@@ -50,6 +53,59 @@ static inline bool convert_to_venue_symbol(
     if (copy_len >= out_len) copy_len = out_len - 1;
     std::memcpy(out_symbol, venue_sym.c_str(), copy_len);
     out_symbol[copy_len] = '\0';
+    return true;
+}
+
+// =============================================================================
+// SEQLOCK-SAFE MATRIX READ - Cascaded Quantity Calculation
+// =============================================================================
+
+static bool compute_cascaded_qtys(engine_t* e,
+                                  int start_i,
+                                  int mid_i,
+                                  int end_i,
+                                  double start_qty,
+                                  double fee_mult,
+                                  double* out_mid,
+                                  double* out_end,
+                                  double* out_final) {
+    if (!e || !out_mid || !out_end || !out_final) return false;
+
+    const int n = e->n_ccy;
+    if (start_i < 0 || mid_i < 0 || end_i < 0 ||
+        start_i >= n || mid_i >= n || end_i >= n) {
+        return false;
+    }
+
+    uint64_t seq = 0;
+    double mid_qty = 0.0;
+    double end_qty = 0.0;
+    double final_qty = 0.0;
+    int retries = 0;
+
+    do {
+        seq = seqlock_read_begin(&e->matrix_lock);
+
+        size_t idx1 = static_cast<size_t>(start_i) * n + mid_i;
+        size_t idx2 = static_cast<size_t>(mid_i) * n + end_i;
+        size_t idx3 = static_cast<size_t>(end_i) * n + start_i;
+
+        mid_qty = start_qty * e->ask_recip[idx1] * fee_mult;
+        end_qty = mid_qty * e->ask_recip[idx2] * fee_mult;
+        final_qty = end_qty * e->ask_recip[idx3] * fee_mult;
+
+        if (++retries > params::tuning::SEQLOCK_READ_RETRY_LIMIT) {
+            return false;
+        }
+    } while (seqlock_read_retry(&e->matrix_lock, seq));
+
+    if (!std::isfinite(mid_qty) || !std::isfinite(end_qty) || !std::isfinite(final_qty)) {
+        return false;
+    }
+
+    *out_mid = mid_qty;
+    *out_end = end_qty;
+    *out_final = final_qty;
     return true;
 }
 
@@ -135,10 +191,10 @@ size_t triangle_bridge_step(TriangleSignalBridge* b) {
     if (!b || !burst_is_running()) [[unlikely]]
         return 0;
 
-    // Support two modes:
-    // 1. If tri is set, read from tri->result_rb (separate strategy buffer)
-    // 2. If tri is null but engine is set, read from engine->result_rb directly
-    if (!b->tri && !b->engine) [[unlikely]]
+    // Only drain from TriangleArbData to keep engine result_rb single-consumer.
+    if (!b->tri) [[unlikely]]
+        return 0;
+    if (!b->engine) [[unlikely]]
         return 0;
 
     uint64_t now_ns = timer::mono_ns_fast();
@@ -147,14 +203,9 @@ size_t triangle_bridge_step(TriangleSignalBridge* b) {
     size_t submitted = 0;
     result_t r;
 
-    // Drain all available results from ring buffer
-    // Use engine's result_rb directly if tri is null
+    // Drain all available results from ring buffer (single-consumer).
     auto pop_result = [&]() -> bool {
-        if (b->tri) {
-            return b->tri->result_rb.pop(r);
-        } else {
-            return b->engine->result_rb.pop(r);
-        }
+        return b->tri->result_rb.pop(r);
     };
 
     while (pop_result()) {
@@ -163,7 +214,7 @@ size_t triangle_bridge_step(TriangleSignalBridge* b) {
         // =====================================================================
         // FILTER 1: Edge threshold
         // =====================================================================
-        double edge_bps = r.edge * 10000.0;  // Convert to bps
+        double edge_bps = r.edge * params::tuning::BPS_SCALE;  // Convert to bps
         if (edge_bps < b->cfg.min_edge_bps) [[unlikely]] {
             b->signals_skipped_edge.fetch_add(1, std::memory_order_relaxed);
             continue;
@@ -174,6 +225,7 @@ size_t triangle_bridge_step(TriangleSignalBridge* b) {
         // =====================================================================
         if (r.oldest_leg_age_ns > b->cfg.max_staleness_ns) [[unlikely]] {
             b->signals_skipped_stale.fetch_add(1, std::memory_order_relaxed);
+            metrics::inc_signal_staleness_dropped();
             continue;
         }
 
@@ -243,16 +295,29 @@ size_t triangle_bridge_step(TriangleSignalBridge* b) {
         if (!start_ccy || !mid_ccy || !end_ccy) [[unlikely]]
             continue;
 
-        // Get prices from engine matrix (fast lookup)
-        // Note: In production, would use seqlock-protected read
+        // Get prices from engine matrix (seqlock-protected read)
         engine_t* e = b->engine;
         if (!e) [[unlikely]]
             continue;
 
         // Calculate quantities through the triangle
         // Start with target notional, derive leg quantities from prices
-        // Note: Actual implementation would read from engine matrix safely
         double start_qty = b->cfg.target_notional_usd;
+        double fee_mult = 1.0;
+        if (e->use_per_venue_fees &&
+            r.leg1_venue_id >= 0 &&
+            r.leg1_venue_id < ENGINE_MAX_VENUES) {
+            fee_mult = e->fee_mult_by_venue[r.leg1_venue_id];
+        }
+        double expected_mid = 0.0;
+        double expected_end = 0.0;
+        double expected_final = 0.0;
+        if (!compute_cascaded_qtys(e, start_i, mid_i, end_i,
+                                   start_qty, fee_mult,
+                                   &expected_mid, &expected_end, &expected_final)) {
+            continue;
+        }
+        (void)expected_final;  // reserved for future edge validation
 
         // =====================================================================
         // LEG 1: start -> mid
@@ -264,7 +329,7 @@ size_t triangle_bridge_step(TriangleSignalBridge* b) {
             continue;
         }
         req.legs[0].side = result_leg1_inverted(&r) ? -1 : 1;
-        req.legs[0].qty = start_qty;  // Base quantity
+        req.legs[0].qty = expected_mid;
         req.legs[0].price = 0.0;      // Will be set by execution from orderbook
 
         // =====================================================================
@@ -276,7 +341,7 @@ size_t triangle_bridge_step(TriangleSignalBridge* b) {
             continue;
         }
         req.legs[1].side = result_leg2_inverted(&r) ? -1 : 1;
-        req.legs[1].qty = start_qty;  // Will be adjusted by reconciler
+        req.legs[1].qty = expected_end;
         req.legs[1].price = 0.0;
 
         // =====================================================================
@@ -288,7 +353,7 @@ size_t triangle_bridge_step(TriangleSignalBridge* b) {
             continue;
         }
         req.legs[2].side = result_leg3_inverted(&r) ? -1 : 1;
-        req.legs[2].qty = start_qty;  // Will be adjusted by reconciler
+        req.legs[2].qty = expected_end;
         req.legs[2].price = 0.0;
 
         // =====================================================================

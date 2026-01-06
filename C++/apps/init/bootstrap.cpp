@@ -23,6 +23,7 @@
 #include "okx_adapter.h"
 #include "gateio_adapter.h"
 #include "kucoin_adapter.h"
+#include "pair_arb/pair_eval.h"
 #include "../loop/statistics.h"
 #include "../events/hft_eval.h"
 #include "config/params.h"
@@ -160,6 +161,17 @@ void register_standard_metrics() {
         [](void*) -> uint64_t { return g_opportunities_found.load(std::memory_order_relaxed); }, nullptr);
     g_metrics_exporter->register_counter("opportunities_positive", "Opportunities with positive edge",
         [](void*) -> uint64_t { return g_positive_opportunities.load(std::memory_order_relaxed); }, nullptr);
+
+    g_metrics_exporter->register_counter("pair_arb_signals_queued", "Pair arb signals queued",
+        [](void*) -> uint64_t {
+            auto* cache = get_pair_arb_cache();
+            return cache ? pair_arb_cache_signals_queued(cache) : 0;
+        }, nullptr);
+    g_metrics_exporter->register_counter("pair_arb_signals_dropped", "Pair arb signals dropped",
+        [](void*) -> uint64_t {
+            auto* cache = get_pair_arb_cache();
+            return cache ? pair_arb_cache_signals_dropped(cache) : 0;
+        }, nullptr);
 
     // Register gauges for latency stats
     g_metrics_exporter->register_gauge("latency_avg_ns", "Average tick-to-decision latency in nanoseconds",
