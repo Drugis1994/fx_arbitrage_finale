@@ -25,6 +25,8 @@
 #include "kucoin_adapter.h"
 #include "../loop/statistics.h"
 #include "../events/hft_eval.h"
+#include "config/params.h"
+#include "utils/logger.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,6 +43,7 @@ namespace bootstrap {
 // =============================================================================
 
 void init_trade_logging() {
+    TRACE_ONCE("bootstrap.init_trade_logging");
     const char *trade_log_env = getenv("TRADE_LOG_CSV");
     const char *trade_log_path = (trade_log_env && *trade_log_env) ? trade_log_env : "data/trade_log.csv";
     if (trade_log_env && (strcmp(trade_log_env, "off") == 0 || strcmp(trade_log_env, "0") == 0)) {
@@ -66,12 +69,13 @@ void init_trade_logging() {
 // =============================================================================
 
 bool init_balance_infrastructure(const AppConfig& cfg) {
+    TRACE_ONCE("bootstrap.init_balance_infrastructure");
     balance_cache_config_t balance_cfg = {
-        .min_fetch_interval_ns = 1000000000ULL,    // 1 second
-        .rate_limit_backoff_ns = 5000000000ULL,    // 5 seconds
-        .stale_threshold_ns = 10000000000ULL,      // 10 seconds
-        .min_balance_buffer = cfg.min_balance_buffer > 0 ? cfg.min_balance_buffer : 0.05,
-        .auto_fetch_on_miss = 0
+        .min_fetch_interval_ns = params::timing::BALANCE_MIN_FETCH_NS,
+        .rate_limit_backoff_ns = params::timing::BALANCE_RATE_LIMIT_NS,
+        .stale_threshold_ns = params::timing::BALANCE_STALE_THRESHOLD_NS,
+        .min_balance_buffer = cfg.min_balance_buffer > 0 ? cfg.min_balance_buffer : params::risk::BALANCE_BUFFER_DEFAULT,
+        .auto_fetch_on_miss = params::risk::BALANCE_AUTO_FETCH_ON_MISS
     };
     balance_cache_init(&balance_cfg);
 
@@ -84,7 +88,7 @@ bool init_balance_infrastructure(const AppConfig& cfg) {
     if (ledger_persist_enabled) {
         ledger_path = (ledger_env && *ledger_env) ? ledger_env : "data/inventory_ledger.csv";
     }
-    double ledger_secs = 5.0;
+    double ledger_secs = params::timing::LEDGER_PERSIST_SECS;
     const char *ledger_secs_env = getenv("INVENTORY_LEDGER_PERSIST_SECS");
     if (ledger_secs_env && *ledger_secs_env) {
         double parsed = strtod(ledger_secs_env, nullptr);
@@ -92,18 +96,18 @@ bool init_balance_infrastructure(const AppConfig& cfg) {
             ledger_secs = parsed;
     }
     uint64_t ledger_interval_ns = (ledger_persist_enabled && ledger_secs > 0.0)
-                                  ? (uint64_t)(ledger_secs * 1e9)
+                                  ? (uint64_t)(ledger_secs * params::timing::NS_PER_SEC)
                                   : 0;
     inventory_ledger_config_t inv_cfg = {
-        .max_abs_diff = 1.0,
-        .max_rel_diff = 0.01,
+        .max_abs_diff = params::risk::MAX_ABS_DIFF,
+        .max_rel_diff = params::risk::MAX_REL_DIFF,
         .persist_path = ledger_path,
         .persist_interval_ns = ledger_interval_ns
     };
     inventory_ledger_init(&inv_cfg);
 
     fprintf(stderr, "✓ Balance cache: initialized (buffer=%.1f%%)\n",
-            balance_cfg.min_balance_buffer * 100.0);
+            balance_cfg.min_balance_buffer * params::tuning::PERCENTAGE_SCALE);
     if (ledger_persist_enabled) {
         fprintf(stderr, "📒 Inventory ledger: %s (persist %.1fs)\n",
                 ledger_path ? ledger_path : "(auto)", ledger_secs);
@@ -118,31 +122,33 @@ bool init_balance_infrastructure(const AppConfig& cfg) {
 // =============================================================================
 
 void init_health_metrics(size_t n_venues) {
+    TRACE_ONCE("bootstrap.init_health_metrics");
     metrics_init();  // Initialize global metric singletons
 
     // Configure health checker for our venue count
     health_checker_config_t health_cfg = health_checker_config_default();
     health_cfg.n_venues = n_venues;
-    health_cfg.min_venues_connected = 1;  // Degraded if all venues down
-    health_cfg.quote_stale_threshold_ns = 5ULL * 1000000000ULL;  // 5s stale threshold
+    health_cfg.min_venues_connected = params::health::MIN_VENUES_CONNECTED;
+    health_cfg.quote_stale_threshold_ns = params::timing::QUOTE_STALE_NS;
     g_health_checker = new health::HealthChecker(&health_cfg);
 
     // Configure metrics exporter for Prometheus scraping
     metrics_exporter_config_t exporter_cfg = metrics_exporter_config_default();
-    exporter_cfg.port = 9090;  // Default Prometheus port
+    exporter_cfg.port = params::apps::METRICS_PORT;
     exporter_cfg.metrics_prefix = "arb";
     g_metrics_exporter = new health::MetricsExporter(&exporter_cfg);
 
     if (*g_health_checker && *g_metrics_exporter) {
         // Register health checks with exporter
         g_health_checker->register_all(g_metrics_exporter->handle());
-        fprintf(stderr, "✓ Health & Metrics: initialized (port 9090)\n");
+        fprintf(stderr, "✓ Health & Metrics: initialized (port %d)\n", params::apps::METRICS_PORT);
     } else {
         fprintf(stderr, "⚠️  Health & Metrics: initialization failed\n");
     }
 }
 
 void register_standard_metrics() {
+    TRACE_ONCE("bootstrap.register_standard_metrics");
     if (!g_metrics_exporter || !*g_metrics_exporter) return;
 
     // Register counters that read our existing atomics
@@ -173,9 +179,10 @@ void register_standard_metrics() {
 }
 
 bool start_metrics_server() {
+    TRACE_ONCE("bootstrap.start_metrics_server");
     if (!g_metrics_exporter || !*g_metrics_exporter) return false;
     if (g_metrics_exporter->start()) {
-        fprintf(stderr, "📊 Metrics exporter: started on port 9090 (/metrics, /health)\n");
+        fprintf(stderr, "📊 Metrics exporter: started on port %d (/metrics, /health)\n", params::apps::METRICS_PORT);
         return true;
     }
     fprintf(stderr, "⚠️  Metrics exporter: failed to start\n");
@@ -191,6 +198,7 @@ std::vector<VenueCtx> create_venues(
     instrument_registry* ireg,
     const std::vector<std::string>& uniq_instr)
 {
+    TRACE_ONCE("bootstrap.create_venues");
     std::vector<VenueCtx> venues;
 
     for (const auto &v : cfg.venues) {
@@ -204,11 +212,11 @@ std::vector<VenueCtx> create_venues(
         vcfg.ed25519_private_key = v.ed25519_private_key.empty() ? nullptr : v.ed25519_private_key.c_str();
         vcfg.use_fix = v.use_fix ? 1 : 0;
         vcfg.ws_ping_interval_sec = v.ws_ping_interval_sec;
-        vcfg.reconnect_delay_ms = 1000;
-        vcfg.max_reconnect_attempts = 0;  // infinite
-        vcfg.depth_levels = 5;
-        vcfg.rate_limit_per_sec = v.rest_rate_per_sec > 0 ? v.rest_rate_per_sec : 10;
-        vcfg.rate_limit_burst = v.rest_burst > 0 ? v.rest_burst : 20;
+        vcfg.reconnect_delay_ms = params::apps::RECONNECT_DELAY_MS;
+        vcfg.max_reconnect_attempts = params::apps::RECONNECT_MAX_ATTEMPTS;
+        vcfg.depth_levels = params::buffers::DEPTH_LEVELS;
+        vcfg.rate_limit_per_sec = v.rest_rate_per_sec;
+        vcfg.rate_limit_burst = v.rest_burst;
 
         venue_stream_t *stream = create_stream(v.type, &vcfg);
         if (!stream) {
@@ -242,7 +250,7 @@ std::vector<VenueCtx> create_venues(
 
         // Register instruments
         for (const auto &sym : vctx.instruments) {
-            char canon[64];
+            char canon[params::buffers::CANONICAL_BUFFER_SIZE];
             instrument_canonicalize(sym.c_str(), canon, sizeof(canon));
             instrument_register_pair(ireg, v.id, canon, sym.c_str());
         }
@@ -261,6 +269,7 @@ bool register_venues_with_runtime(
     const std::vector<VenueCtx>& venues,
     runtime_ctx* ctx)
 {
+    TRACE_ONCE("bootstrap.register_venues_with_runtime");
     bool all_ok = true;
     for (const auto &v : venues) {
         std::vector<const char *> syms;
@@ -291,6 +300,7 @@ double configure_arb_coordinator(
     const char* start_ccy,
     bool readonly)
 {
+    TRACE_ONCE("bootstrap.configure_arb_coordinator");
     TradingConfig base_cfg = trading_config_default();
     base_cfg.min_edge_bps = cfg.min_edge_bps;
     base_cfg.max_edge_bps = cfg.max_edge_bps;
@@ -302,6 +312,7 @@ double configure_arb_coordinator(
     base_cfg.max_data_gap_ms = cfg.max_data_gap_ms;
     base_cfg.decision_min_interval_ns = cfg.decision_min_interval_ns;
     base_cfg.print_decisions = cfg.print_decisions;
+    base_cfg.print_leg_details = cfg.print_leg_details;
     base_cfg.max_concurrent_orders = cfg.max_concurrent_orders;
     base_cfg.daily_loss_limit = cfg.daily_loss_limit;
     base_cfg.max_consecutive_fails = cfg.max_consecutive_fails;
@@ -339,10 +350,8 @@ double configure_arb_coordinator(
             } else if (v.stream->get_taker_fee_bps) {
                 fee = v.stream->get_taker_fee_bps(v.stream);
                 fee_source = "API";
-            } else if (cfg.manual_fee_bps > 0.0) {
-                fee = cfg.manual_fee_bps;
-                fee_source = "manual";
             }
+            // No manual fallback - fees MUST come from config or API
 
             if (fee > 0.0) {
                 runtime_set_fee_bps_for_venue(ctx, v.id, fee);
@@ -371,6 +380,7 @@ double configure_arb_coordinator(
 // =============================================================================
 
 bool validate_trading_mode(const AppConfig& cfg) {
+    TRACE_ONCE("bootstrap.validate_trading_mode");
     bool readonly = (cfg.mode == TradingMode::READONLY);
     if (readonly) {
         fprintf(stderr, "\n");
