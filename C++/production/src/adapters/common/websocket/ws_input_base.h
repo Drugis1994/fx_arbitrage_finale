@@ -54,8 +54,7 @@ public:
     void set_venue_id(int id) { venue_id_ = id; }
     int venue_id() const { return venue_id_; }
 
-    // Enable permessage-deflate compression (reduces bandwidth ~70%, adds CPU cost)
-    // Recommended for: Coinbase, OKX
+    // Enable permessage-deflate compression (negotiated at handshake; adds CPU cost)
     void set_compression_enabled(bool enabled) { compression_enabled_ = enabled; }
 
     // ---------------------------------------------------------------------------
@@ -90,7 +89,7 @@ public:
         );
         ws_->set_venue_id(venue_id_);
 
-        // Enable compression if configured (reduces bandwidth ~70%, recommended for Coinbase/OKX)
+        // Enable compression if configured (negotiated during handshake)
         if (compression_enabled_) {
             ws_->set_compression_enabled(true);
         }
@@ -176,6 +175,8 @@ protected:
 
 private:
     void handle_message(std::string_view msg) {
+        if (msg.empty()) [[unlikely]]
+            return;
         stats_.on_message();
         // Dispatch to derived class
         static_cast<Derived*>(this)->parse_message_impl(msg);

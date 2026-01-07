@@ -226,9 +226,8 @@ void WsClientAsync::do_ws_handshake() {
     ws_timeout.idle_timeout = boost::beast::websocket::stream_base::none();  // No idle timeout!
     ws_timeout.keep_alive_pings = true;
 
-    // Optional: Enable permessage-deflate compression
-    // Reduces bandwidth ~70% for JSON but adds CPU overhead
-    // Recommended for: Coinbase, OKX (per their documentation)
+    // Optional: Enable permessage-deflate compression (negotiated at handshake)
+    // Reduces bandwidth for JSON but adds CPU overhead
     boost::beast::websocket::permessage_deflate pmd;
     pmd.client_enable = compression_enabled_;
     pmd.server_enable = compression_enabled_;
@@ -328,11 +327,7 @@ void WsClientAsync::send_subscriptions() {
     }
     sub_send_idx_ = 0;
 
-    log_debug("ws_async", "send_subs", "host=%s pending=%zu", host_.c_str(), pending_subs_.size());
-
     if (pending_subs_.empty()) {
-        // No subscriptions (do_read already started)
-        log_debug("ws_async", "no_subs", "host=%s", host_.c_str());
         return;
     }
 
@@ -357,19 +352,12 @@ void WsClientAsync::send_next_subscription() {
 
 void WsClientAsync::on_subscription_sent(boost::beast::error_code ec) {
     if (ec) [[unlikely]] {
-        log_warn("ws_async", "sub_error", "at %zu/%zu: %s",
-                 sub_send_idx_, pending_subs_.size(), ec.message().c_str());
         pending_subs_.clear();
         sub_send_idx_ = 0;
         return;
     }
 
     ++sub_send_idx_;
-    // DIAGNOSTIC: Log subscription progress every 5 messages
-    if (sub_send_idx_ % params::tuning::WS_SUB_PROGRESS_LOG_EVERY == 0 ||
-        sub_send_idx_ == pending_subs_.size()) {
-        log_debug("ws_async", "sub_sent", "%zu/%zu", sub_send_idx_, pending_subs_.size());
-    }
 
     // Check if more subscriptions to send
     if (sub_send_idx_ < pending_subs_.size()) {
@@ -384,8 +372,6 @@ void WsClientAsync::on_subscription_sent(boost::beast::error_code ec) {
         // Send next subscription (with or without delay)
         send_next_subscription();
     } else {
-        // All subscriptions sent - clean up (do_read already running)
-        log_debug("ws_async", "subs_complete", NULL);
         pending_subs_.clear();
         sub_send_idx_ = 0;
     }
@@ -399,39 +385,11 @@ void WsClientAsync::on_sub_delay(boost::beast::error_code ec) {
 
 void WsClientAsync::do_read() {
     // Per-connection read counter (thread-safe instance tracking)
-    uint64_t count = ++read_count_;
-
-    // DIAGNOSTIC: Log every Nth read to track read loop progress (N = params::tuning::WS_MESSAGE_LOG_THRESHOLD)
-    if (count % params::tuning::WS_MESSAGE_LOG_THRESHOLD == 0 ||
-        count <= params::tuning::WS_MESSAGE_LOG_FIRST_N) {
-        log_debug("ws_async", "do_read", "count=%llu", (unsigned long long)count);
-    }
-
-    // HOT PATH: No logging here - fprintf blocks io_context
-    // Debug with VERBOSE_WS=1 environment variable only
+    ++read_count_;
 
     if (!running_.load(std::memory_order_relaxed)) {
         return;
     }
-
-    const bool is_ssl = use_ssl_;
-    bool ws_open = false;
-    bool sock_open = false;
-    if (is_ssl) {
-        if (ws_ssl_) {
-            ws_open = ws_ssl_->is_open();
-            sock_open = boost::beast::get_lowest_layer(*ws_ssl_).socket().is_open();
-        }
-    } else {
-        if (ws_plain_) {
-            ws_open = ws_plain_->is_open();
-            sock_open = boost::beast::get_lowest_layer(*ws_plain_).socket().is_open();
-        }
-    }
-    fprintf(stderr,
-            "ws_async pre_read venue=%d ssl=%d ws_open=%d sock_open=%d running=%d\n",
-            venue_id_, (int)is_ssl, (int)ws_open, (int)sock_open,
-            (int)running_.load(std::memory_order_relaxed));
 
     if (use_ssl_) {
         // No timeout on async read - let it wait indefinitely
@@ -454,35 +412,12 @@ void WsClientAsync::do_read() {
 }
 
 void WsClientAsync::on_read(boost::beast::error_code ec, std::size_t bytes_transferred) {
-    const bool is_ssl = use_ssl_;
-    bool have_ws = false;
-    bool got_text = false;
-    int fin = -1;
-    int close_code = -1;
-    if (is_ssl) {
-        if (ws_ssl_) {
-            have_ws = true;
-            got_text = ws_ssl_->got_text();
-            fin = ws_ssl_->is_message_done() ? 1 : 0;
-            close_code = static_cast<int>(ws_ssl_->reason().code);
-        }
-    } else {
-        if (ws_plain_) {
-            have_ws = true;
-            got_text = ws_plain_->got_text();
-            fin = ws_plain_->is_message_done() ? 1 : 0;
-            close_code = static_cast<int>(ws_plain_->reason().code);
-        }
+    if (bytes_transferred == 0) [[unlikely]] {
+        buffer_.consume(buffer_.size());
+        do_read();
+        return;
     }
-    const char* opcode = have_ws ? (got_text ? "text" : "binary") : "unknown";
-    fprintf(stderr,
-            "ws_async read_meta venue=%d opcode=%s fin=%d payload_size=%zu close_code=%d\n",
-            venue_id_, opcode, fin, bytes_transferred, close_code);
-
-    // DIAGNOSTIC: Log WebSocket errors (temporary for debugging)
     if (ec == boost::beast::websocket::error::closed) [[unlikely]] {
-        log_debug("ws_async", "closed", "by peer after %llu reads",
-                  (unsigned long long)read_count_.load());
         if (running_.load(std::memory_order_relaxed)) {
             schedule_reconnect();
         }
@@ -490,8 +425,6 @@ void WsClientAsync::on_read(boost::beast::error_code ec, std::size_t bytes_trans
     }
 
     if (ec) [[unlikely]] {
-        log_warn("ws_async", "read_error", "after %llu reads: %s",
-                 (unsigned long long)read_count_.load(), ec.message().c_str());
         handle_error("read", ec);
         return;
     }
@@ -511,6 +444,21 @@ void WsClientAsync::on_read(boost::beast::error_code ec, std::size_t bytes_trans
 
     if (buffer_.size() == 0) { do_read(); return; }
 
+    bool got_text = true;
+    bool msg_done = true;
+    if (use_ssl_ && ws_ssl_) {
+        got_text = ws_ssl_->got_text();
+        msg_done = ws_ssl_->is_message_done();
+    } else if (ws_plain_) {
+        got_text = ws_plain_->got_text();
+        msg_done = ws_plain_->is_message_done();
+    }
+    if (!got_text || !msg_done) [[unlikely]] {
+        buffer_.consume(buffer_.size());
+        do_read();
+        return;
+    }
+
     // ZERO-COPY: Pass string_view directly into buffer
     // WARNING: Only valid during this callback!
     if (on_msg_) {
@@ -518,10 +466,8 @@ void WsClientAsync::on_read(boost::beast::error_code ec, std::size_t bytes_trans
             auto data = buffer_.data();
             std::string_view sv(static_cast<const char*>(data.data()), data.size());
             on_msg_(sv);
-        } catch (const std::exception& e) {
-            log_warn("ws_async", "on_msg_exception", "%s", e.what());
         } catch (...) {
-            log_warn("ws_async", "on_msg_exception", "unknown");
+            if (on_err_) on_err_("ws_client_async: on_msg exception");
         }
     }
 
@@ -594,35 +540,70 @@ void WsClientAsync::schedule_reconnect() {
     if (!running_.load(std::memory_order_relaxed))
         return;
 
-    if (max_retries_ > 0 && retry_count_ >= max_retries_) {
-        if (on_err_) on_err_("ws_client_async: max retries reached");
-        return;
-    }
-
-    // Clean up old connections
-    ws_ssl_.reset();
-    ws_plain_.reset();
-    buffer_.consume(buffer_.size());
-    sub_delay_timer_.cancel();
-    write_queue_.clear();
-    write_in_flight_ = false;
-
-    int sleep_ms = bounded_backoff_ms(retry_count_++, backoff_min_ms_, backoff_max_ms_);
-
-    if (on_err_) {
-        char buf[params::buffers::WS_TEMP_BUFFER_SMALL];
-        snprintf(buf, sizeof(buf), "ws_client_async: reconnect in %dms (attempt %d)",
-                 sleep_ms, retry_count_);
-        on_err_(buf);
-    }
-
-    reconnect_timer_.expires_after(std::chrono::milliseconds(sleep_ms));
-    reconnect_timer_.async_wait([self = shared_from_this()](boost::beast::error_code ec) {
-        if (ec == boost::asio::error::operation_aborted)
+    // Ensure all teardown and reconnect scheduling happens on the strand.
+    boost::asio::post(strand_, [self = shared_from_this()]() {
+        if (!self->running_.load(std::memory_order_relaxed))
             return;
-        if (self->running_.load(std::memory_order_relaxed)) {
-            self->do_resolve();
+
+        if (self->max_retries_ > 0 && self->retry_count_ >= self->max_retries_) {
+            if (self->on_err_) self->on_err_("ws_client_async: max retries reached");
+            return;
         }
+
+        self->ping_timer_.cancel();
+        self->sub_delay_timer_.cancel();
+        self->reconnect_timer_.cancel();
+
+        int sleep_ms = bounded_backoff_ms(self->retry_count_++, self->backoff_min_ms_, self->backoff_max_ms_);
+
+        if (self->on_err_) {
+            char buf[params::buffers::WS_TEMP_BUFFER_SMALL];
+            snprintf(buf, sizeof(buf), "ws_client_async: reconnect in %dms (attempt %d)",
+                     sleep_ms, self->retry_count_);
+            self->on_err_(buf);
+        }
+
+        auto schedule_timer = [self, sleep_ms]() {
+            self->reconnect_timer_.expires_after(std::chrono::milliseconds(sleep_ms));
+            self->reconnect_timer_.async_wait([self](boost::beast::error_code ec) {
+                if (ec == boost::asio::error::operation_aborted)
+                    return;
+                if (self->running_.load(std::memory_order_relaxed)) {
+                    self->do_resolve();
+                }
+            });
+        };
+
+        auto finalize = [self, schedule_timer]() mutable {
+            self->buffer_.consume(self->buffer_.size());
+            self->write_queue_.clear();
+            self->write_in_flight_ = false;
+            schedule_timer();
+        };
+
+        if (self->use_ssl_ && self->ws_ssl_) {
+            auto ws = std::move(self->ws_ssl_);
+            boost::beast::get_lowest_layer(*ws).cancel();
+            ws->async_close(
+                boost::beast::websocket::close_code::normal,
+                [self, ws = std::move(ws), finalize](boost::beast::error_code) mutable {
+                    finalize();
+                });
+            return;
+        }
+
+        if (self->ws_plain_) {
+            auto ws = std::move(self->ws_plain_);
+            ws->next_layer().cancel();
+            ws->async_close(
+                boost::beast::websocket::close_code::normal,
+                [self, ws = std::move(ws), finalize](boost::beast::error_code) mutable {
+                    finalize();
+                });
+            return;
+        }
+
+        finalize();
     });
 }
 
