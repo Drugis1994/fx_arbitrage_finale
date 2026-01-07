@@ -43,7 +43,7 @@ static const RiskConfig kDefaultConfig = {
     .max_consecutive_slow = params::risk::MAX_CONSECUTIVE_SLOW,
     .max_exit_cost_bps = params::risk::MAX_EXIT_COST_BPS,
     .depth_factor = params::risk::DEPTH_FACTOR,
-    .throttle_ns = params::timing::NS_PER_MS,
+    .throttle_ns = params::timing::DECISION_MIN_NS,
     .order_timeout_ns = params::timing::ORDER_TIMEOUT_NS,
     .max_exit_slip_bps = params::risk::MAX_EXIT_SLIP_BPS,
     .min_order_size_usd = params::risk::MIN_ORDER_SIZE_USD,
@@ -66,6 +66,14 @@ constexpr size_t CTX_MAX_FAIL_HISTORY = params::buffers::FAIL_HISTORY_SIZE;
 
 struct risk_ctx {
     RiskConfig config;
+    // Cached cycle thresholds (precomputed at create)
+    tick_time_t throttle_cycles;
+    tick_time_t order_timeout_cycles;
+    tick_time_t max_order_latency_cycles;
+    tick_time_t max_data_gap_cycles;
+    tick_time_t max_snap_age_cycles;
+    tick_time_t max_quote_age_cycles;
+    tick_time_t circuit_window_cycles;
 
     // Symbol limits table
     struct {
@@ -82,7 +90,7 @@ struct risk_ctx {
     venue_stream_t *venue;
 
     // Throttle (atomic for thread-safety)
-    std::atomic<uint64_t> last_trade_ns;
+    std::atomic<uint64_t> last_trade_ns;  // cycles
 
     // Atomics (thread-safe counters)
     CacheLineAtomic<int> active_orders;
@@ -143,6 +151,24 @@ risk_ctx* risk_ctx_create(const RiskConfig *cfg)
     } else {
         ctx->config = kDefaultConfig;
     }
+
+    // Precompute cycle thresholds (avoid per-check conversions)
+    uint64_t throttle_ns = ctx->config.throttle_ns;
+    ctx->throttle_cycles = throttle_ns > 0 ? ticks_ns_to_cycles(throttle_ns) : 0;
+    ctx->order_timeout_cycles = ticks_ns_to_cycles(ctx->config.order_timeout_ns);
+    ctx->max_order_latency_cycles = (ctx->config.max_order_latency_ms > 0.0)
+        ? ticks_ns_to_cycles(static_cast<uint64_t>(ctx->config.max_order_latency_ms * params::timing::NS_PER_MS))
+        : 0;
+    ctx->max_data_gap_cycles = (ctx->config.max_data_gap_ms > 0.0)
+        ? ticks_ns_to_cycles(static_cast<uint64_t>(ctx->config.max_data_gap_ms * params::timing::NS_PER_MS))
+        : 0;
+    ctx->max_snap_age_cycles = (ctx->config.max_snap_age_ms > 0.0)
+        ? ticks_ns_to_cycles(static_cast<uint64_t>(ctx->config.max_snap_age_ms * params::timing::NS_PER_MS))
+        : 0;
+    ctx->max_quote_age_cycles = (ctx->max_data_gap_cycles > 0)
+        ? ctx->max_data_gap_cycles
+        : ctx->max_snap_age_cycles;
+    ctx->circuit_window_cycles = ticks_ns_to_cycles(params::risk::CIRCUIT_WINDOW_NS);
 
     // Initialize counters
     ctx->active_orders.store(0, std::memory_order_relaxed);
@@ -358,16 +384,16 @@ void risk_ctx_record_fail(risk_ctx *ctx)
     ctx->consecutive_fails.fetch_add(1, std::memory_order_relaxed);
     ctx->consecutive_slow.store(0, std::memory_order_relaxed);
 
-    uint64_t now_ns = ticks_now_ns();
+    uint64_t now_ns = ticks_now_cycles();
     uint64_t idx = ctx->fail_write_idx.fetch_add(1, std::memory_order_relaxed) % CTX_MAX_FAIL_HISTORY;
     ctx->fail_timestamps[idx].store(now_ns, std::memory_order_relaxed);
 }
 
-void risk_ctx_record_slow(risk_ctx *ctx, double rtt_ms)
+void risk_ctx_record_slow(risk_ctx *ctx, uint64_t rtt_cycles)
 {
     if (!ctx) return;
     // Relaxed: statistics counter, no synchronization needed
-    if (ctx->config.max_order_latency_ms > 0.0 && rtt_ms > ctx->config.max_order_latency_ms) [[unlikely]]
+    if (ctx->max_order_latency_cycles > 0 && rtt_cycles > ctx->max_order_latency_cycles) [[unlikely]]
         ctx->consecutive_slow.fetch_add(1, std::memory_order_relaxed);
     else
         ctx->consecutive_slow.store(0, std::memory_order_relaxed);
@@ -398,8 +424,8 @@ bool risk_ctx_circuit_tripped(risk_ctx *ctx)
     if (!ctx) return true;
     if (ctx->circuit_breaker_disabled.load(std::memory_order_relaxed))
         return false;
-    uint64_t now_ns = ticks_now_ns();
-    int recent_fails = ctx_count_recent_fails(ctx, now_ns, params::risk::CIRCUIT_WINDOW_NS);
+    uint64_t now_ns = ticks_now_cycles();
+    int recent_fails = ctx_count_recent_fails(ctx, now_ns, ctx->circuit_window_cycles);
     return (recent_fails >= params::risk::CIRCUIT_FAIL_COUNT);
 }
 
@@ -457,31 +483,28 @@ arb_error_t risk_ctx_quotes_check(risk_ctx *ctx, int mid_ccy, int end_ccy, int *
 arb_error_t risk_ctx_data_fresh_check(risk_ctx *ctx, int mid_ccy, int end_ccy, int *out_stale_leg)
 {
     if (!ctx) return ARB_ERR_INVALID_ARG;
-    if (ctx->config.max_data_gap_ms <= 0.0)
+    if (ctx->max_data_gap_cycles == 0)
         return ARB_OK;
 
     int start = ctx->exit_start_ccy;
     double bid, ask;
     uint64_t ts;
-    uint64_t now_ns = ticks_now_ns();
+    uint64_t now_ns = ticks_now_cycles();
 
     if (ctx_get_quote(ctx, start, mid_ccy, &bid, &ask, &ts) && ts > 0 && now_ns > ts) {
-        double age_ms = (double)(now_ns - ts) / params::timing::NS_TO_MS_DIVISOR;
-        if (age_ms > ctx->config.max_data_gap_ms) {
+        if ((now_ns - ts) > ctx->max_data_gap_cycles) {
             if (out_stale_leg) *out_stale_leg = 0;
             return ARB_ERR_DATA_STALE;
         }
     }
     if (ctx_get_quote(ctx, mid_ccy, end_ccy, &bid, &ask, &ts) && ts > 0 && now_ns > ts) {
-        double age_ms = (double)(now_ns - ts) / params::timing::NS_TO_MS_DIVISOR;
-        if (age_ms > ctx->config.max_data_gap_ms) {
+        if ((now_ns - ts) > ctx->max_data_gap_cycles) {
             if (out_stale_leg) *out_stale_leg = 1;
             return ARB_ERR_DATA_STALE;
         }
     }
     if (ctx_get_quote(ctx, end_ccy, start, &bid, &ask, &ts) && ts > 0 && now_ns > ts) {
-        double age_ms = (double)(now_ns - ts) / params::timing::NS_TO_MS_DIVISOR;
-        if (age_ms > ctx->config.max_data_gap_ms) {
+        if ((now_ns - ts) > ctx->max_data_gap_cycles) {
             if (out_stale_leg) *out_stale_leg = 2;
             return ARB_ERR_DATA_STALE;
         }
@@ -515,25 +538,22 @@ arb_error_t risk_ctx_validate_triangle_check(risk_ctx *ctx, int mid_ccy, int end
 }
 
 // --- Exit Planning (context-aware) ---
-static double ctx_max_quote_age_ms(const risk_ctx *ctx)
+static tick_time_t ctx_max_quote_age_cycles(const risk_ctx *ctx)
 {
     if (!ctx)
-        return 0.0;
-    if (ctx->config.max_data_gap_ms > 0.0)
-        return ctx->config.max_data_gap_ms;
-    return ctx->config.max_snap_age_ms > 0.0 ? ctx->config.max_snap_age_ms : 0.0;
+        return 0;
+    return ctx->max_quote_age_cycles;
 }
 
 static bool ctx_quote_fresh(const risk_ctx *ctx, uint64_t ts)
 {
-    double max_age_ms = ctx_max_quote_age_ms(ctx);
-    if (max_age_ms <= 0.0 || ts == 0)
+    tick_time_t max_age = ctx_max_quote_age_cycles(ctx);
+    if (max_age == 0 || ts == 0)
         return true;
-    uint64_t now = ticks_now_ns();
+    uint64_t now = ticks_now_cycles();
     if (now < ts)
         return true;
-    double age_ms = (double)(now - ts) / params::timing::NS_TO_MS_DIVISOR;
-    return age_ms <= max_age_ms;
+    return (now - ts) <= max_age;
 }
 
 static double ctx_get_bid(risk_ctx *ctx, int from_ccy, int to_ccy)
@@ -582,7 +602,7 @@ triangle_exits_t risk_ctx_plan_exits(risk_ctx *ctx, int mid_ccy, int end_ccy)
     out.start_ccy = start;
     out.mid_ccy = mid_ccy;
     out.end_ccy = end_ccy;
-    out.computed_ns = ticks_now_ns();
+    out.computed_ns = ticks_now_cycles();
 
     double mid_start_bid = ctx_get_bid(ctx, mid_ccy, start);
     double end_start_bid = ctx_get_bid(ctx, end_ccy, start);
@@ -655,11 +675,10 @@ bool risk_ctx_should_abort(risk_ctx *ctx, const triangle_exits_t *plan, int leg_
 arb_error_t risk_ctx_can_trade_check(risk_ctx *ctx, uint64_t now_ns)
 {
     if (!ctx) return ARB_ERR_INVALID_ARG;
-    uint64_t throttle = ctx->config.throttle_ns > 0 ? ctx->config.throttle_ns : params::timing::NS_PER_MS;
-    if (throttle == 0) return ARB_OK;
+    if (ctx->throttle_cycles == 0) return ARB_OK;
     uint64_t last = ctx->last_trade_ns.load(std::memory_order_acquire);
     if (last == 0) return ARB_OK;
-    if ((now_ns - last) >= throttle) return ARB_OK;
+    if ((now_ns - last) >= ctx->throttle_cycles) return ARB_OK;
     return ARB_ERR_THROTTLE;
 }
 
@@ -726,12 +745,12 @@ bool risk_ctx_pre_execute(risk_ctx *ctx, int mid_ccy, int end_ccy, uint64_t now_
 }
 
 // --- Post-Leg Tracking ---
-void risk_ctx_post_leg(risk_ctx *ctx, int leg_num, double rtt_ms, double slip_bps, bool success)
+void risk_ctx_post_leg(risk_ctx *ctx, int leg_num, uint64_t rtt_cycles, double slip_bps, bool success)
 {
     (void)leg_num;
     (void)slip_bps;
     if (!ctx) return;
-    risk_ctx_record_slow(ctx, rtt_ms);
+    risk_ctx_record_slow(ctx, rtt_cycles);
     if (success)
         risk_ctx_record_success(ctx);
     else

@@ -48,7 +48,7 @@ extern "C"
         double depth_factor;        // conservative depth usage (default 0.7)
 
         // Throttle
-        uint64_t throttle_ns;       // min interval between trades (default 1ms)
+        uint64_t throttle_ns;       // min interval between trades (0 = disabled)
 
         // Order execution
         uint64_t order_timeout_ns;  // max wait for order fill (default 5s)
@@ -112,7 +112,7 @@ extern "C"
         exit_analysis_t from_mid;
         exit_analysis_t from_end;
         double max_exit_cost_bps;
-        uint64_t computed_ns;
+        uint64_t computed_ns;  // cycles
         int valid;
         int start_ccy, mid_ccy, end_ccy;  // stored for execute_exit
     } triangle_exits_t;
@@ -148,7 +148,7 @@ extern "C"
 
     // --- Circuit Breaker ---
     void risk_ctx_record_fail(risk_ctx *ctx);
-    void risk_ctx_record_slow(risk_ctx *ctx, double rtt_ms);
+    void risk_ctx_record_slow(risk_ctx *ctx, uint64_t rtt_cycles);
     void risk_ctx_record_success(risk_ctx *ctx);
     arb_error_t risk_ctx_circuit_check(risk_ctx *ctx);
     bool risk_ctx_circuit_tripped(risk_ctx *ctx);
@@ -164,15 +164,15 @@ extern "C"
     double risk_ctx_exit_cost(risk_ctx *ctx, const triangle_exits_t *plan, int leg_completed);
 
     // --- Throttle ---
-    arb_error_t risk_ctx_can_trade_check(risk_ctx *ctx, uint64_t now_ns);
-    void risk_ctx_mark_traded(risk_ctx *ctx, uint64_t now_ns);
+    arb_error_t risk_ctx_can_trade_check(risk_ctx *ctx, uint64_t now_ns);  // cycles
+    void risk_ctx_mark_traded(risk_ctx *ctx, uint64_t now_ns);             // cycles
 
     // --- Combined Gate ---
-    arb_error_t risk_ctx_pre_execute_check(risk_ctx *ctx, int mid_ccy, int end_ccy, uint64_t now_ns, arb_error_info_t *out_info);
-    bool risk_ctx_pre_execute(risk_ctx *ctx, int mid_ccy, int end_ccy, uint64_t now_ns);
+    arb_error_t risk_ctx_pre_execute_check(risk_ctx *ctx, int mid_ccy, int end_ccy, uint64_t now_ns, arb_error_info_t *out_info);  // cycles
+    bool risk_ctx_pre_execute(risk_ctx *ctx, int mid_ccy, int end_ccy, uint64_t now_ns);  // cycles
 
     // --- Post-Leg Tracking ---
-    void risk_ctx_post_leg(risk_ctx *ctx, int leg_num, double rtt_ms, double slip_bps, bool success);
+    void risk_ctx_post_leg(risk_ctx *ctx, int leg_num, uint64_t rtt_cycles, double slip_bps, bool success);
 
     // ============================================================================
     // EXIT PLANNING (Smart unwind for failed legs)
@@ -234,10 +234,6 @@ extern "C"
         const char **out_side,
         void *user_data
     );
-
-    // Backwards compatibility alias for risk_find_all_exit_paths
-    // Use depth_find_all_exit_paths from depth_simulator.h instead
-    #define risk_find_all_exit_paths depth_find_all_exit_paths
 
 #ifdef __cplusplus
 }
