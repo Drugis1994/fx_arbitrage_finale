@@ -11,9 +11,9 @@ namespace params {
 
 namespace tuning {
     // Spinlock/polling - reduced from 10000 to avoid CPU burn (2024-12-31)
-    constexpr int    PRODUCER_SPIN_LIMIT     = 256;
-    constexpr int    VERSION_SPIN_LIMIT      = 1000;    // Venue book consistency (was 10000)
-    constexpr int    SEQLOCK_MAX_SPINS       = 1000;    // ~2µs at 2ns per pause (was 10000)
+    constexpr int    PRODUCER_SPIN_LIMIT     = 4096;
+    constexpr int    VERSION_SPIN_LIMIT      = 4000;    // Venue book consistency (was 10000)
+    constexpr int    SEQLOCK_MAX_SPINS       = 4000;    // ~8us at 2ns per pause (was 10000)
     constexpr int    SEQLOCK_READ_RETRY_LIMIT = 10;     // Max seqlock read retries for matrix snapshot
     constexpr int    ATOMIC_BACKOFF_SPINS    = 16;
     constexpr int    BALANCE_READ_SPINS      = 100;     // Max read spins for balance cache
@@ -33,9 +33,9 @@ namespace tuning {
 
     // Adaptive CPU Backoff (Main Event Loop)
     // Multi-tier backoff for CPU efficiency during idle periods
-    constexpr uint32_t ADAPTIVE_BACKOFF_TIER1    = 64;     // 0-63: aggressive spin with pause
-    constexpr uint32_t ADAPTIVE_BACKOFF_TIER2    = 256;    // 64-255: sched_yield()
-    constexpr uint32_t ADAPTIVE_BACKOFF_MAX      = 1024;   // 256+: nanosleep (cap counter)
+    constexpr uint32_t ADAPTIVE_BACKOFF_TIER1    = 1024;   // 0-1023: aggressive spin with pause
+    constexpr uint32_t ADAPTIVE_BACKOFF_TIER2    = 4096;   // 1024-4095: sched_yield()
+    constexpr uint32_t ADAPTIVE_BACKOFF_MAX      = 4096;   // Cap counter (no sleep in HFT mode)
 
     // Batch processing
     constexpr int    POLL_CHUNK_SIZE         = 512;
@@ -43,6 +43,11 @@ namespace tuning {
     // Backlog coalescing (capacity / divisor)
     constexpr size_t TICK_COALESCE_DIVISOR   = 4;
     constexpr size_t RESULT_COALESCE_DIVISOR = 2;
+    // Depth resubscribe health (adapter_state)
+    constexpr uint32_t DEPTH_MISS_RESUBSCRIBE_AFTER = 3;   // Consecutive misses before resubscribe
+    constexpr uint32_t DEPTH_MISS_RESUBSCRIBE_STRIDE = 5;  // Resubscribe every N misses after threshold
+    constexpr uint32_t DEPTH_RESUBSCRIBE_MAX_ATTEMPTS = 3; // Max resubscribe attempts per instrument
+    constexpr uint32_t DEPTH_MISS_PRUNE_AFTER = 50;        // Total misses before pruning depth
     // SIMD batch size: 8 for AVX2/AVX-512/NEON (2024-12-31)
 #if defined(__AVX512F__)
     constexpr int    SIMD_BATCH_SIZE         = 8;       // AVX-512: 8 doubles
@@ -63,10 +68,10 @@ namespace tuning {
     constexpr int    RESULT_HIGHWATER_MASK   = 31;      // Result highwater sampling every 32 results
 
     // Logging thresholds
-    constexpr int    WS_MESSAGE_LOG_THRESHOLD= 100;     // Log every N messages
+    constexpr int    WS_MESSAGE_LOG_THRESHOLD= 10000;   // Log every N messages
     constexpr int    WS_MESSAGE_LOG_FIRST_N  = 5;       // Always log first N messages
     constexpr int    WS_SUB_PROGRESS_LOG_EVERY = 5;     // Log subscription progress every N messages
-    constexpr int    ATOMIC_BATCH_SIZE       = 1024;    // Batch atomic operations every N messages
+    constexpr int    ATOMIC_BATCH_SIZE       = 256;     // Batch atomic operations every N messages
 
     // Bitmap operations (for 64-bit word-based bitmaps)
     constexpr int      BITMAP_WORD_SHIFT     = 6;       // log2(64) for word index calculation
@@ -88,7 +93,7 @@ namespace tuning {
     constexpr int    PREFETCH_8X_DISTANCE    = 16;      // k+16 ahead for 8x batches (2 * SIMD_BATCH_SIZE)
 
     // Idle backoff
-    constexpr int    IDLE_BACKOFF_SLEEP_NS   = 10000;   // 10μs nanosleep for tier 3 idle
+    constexpr int    IDLE_BACKOFF_SLEEP_NS   = 0;       // Disable nanosleep in hot loop
 
     // Thread warmup iterations
     constexpr int    CACHE_WARMUP_ITERATIONS = 1000;    // Iterations to warm CPU caches at thread start; LEGACY / UNUSED (async/burst only)

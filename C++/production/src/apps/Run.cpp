@@ -64,6 +64,7 @@
 #include "config/config.h"
 #include "venue/venue_symbol_normalizer.h"
 #include "venue/venue_stream.h"
+#include "core/venue/instrument_id_cache.h"
 #include "binance_adapter.h"
 #include "kraken_adapter.h"
 #include "coinbase_adapter.h"
@@ -165,8 +166,8 @@ using namespace stats;  // Import stats namespace for convenient access to count
 // Utility Functions
 // =============================================================================
 
-static uint64_t now_ns() {
-    return timer::mono_ns();
+static uint64_t now_cycles() {
+    return ticks_now_cycles();
 }
 
 // Wrapper for connect_venue_stream that passes g_ctx
@@ -236,12 +237,15 @@ int main(int argc, char *argv[]) {
     }
     g_max_edge_bps = cfg.max_edge_bps;
     if (cfg.max_route_age_ms > 0.0) {
-        g_max_route_age_ns = static_cast<uint64_t>(cfg.max_route_age_ms * params::timing::NS_PER_MS);
+        g_max_route_age_ns = ticks_ns_to_cycles(
+            static_cast<uint64_t>(cfg.max_route_age_ms * params::timing::NS_PER_MS));
     } else if (cfg.max_snap_age_ms > 0.0) {
-        g_max_route_age_ns = static_cast<uint64_t>(cfg.max_snap_age_ms * params::timing::NS_PER_MS);
+        g_max_route_age_ns = ticks_ns_to_cycles(
+            static_cast<uint64_t>(cfg.max_snap_age_ms * params::timing::NS_PER_MS));
     }
 
     bootstrap::init_trade_logging();
+    venue::instrument_id_cache_init();
 
     // ==========================================================================
     // TRADING MODE BANNER AND SAFETY CHECK
@@ -265,7 +269,7 @@ int main(int argc, char *argv[]) {
     // HFT BALANCE CACHE + HEALTH & METRICS
     // ==========================================================================
     bootstrap::init_balance_infrastructure(cfg);
-    bootstrap::init_health_metrics(cfg.venues.size());
+    bootstrap::init_health_metrics(cfg);
 
     if (cfg.instruments.empty()) {
         fprintf(stderr, "No instruments found after union of venue lists\n");
@@ -444,8 +448,10 @@ int main(int argc, char *argv[]) {
                 connect_venue(venues[stage]);
 
                 StageSnapshot start = capture_stage_snapshot();
-                uint64_t end_ns = start.ts_ns + static_cast<uint64_t>(step_sec) * params::timing::NS_PER_SEC;
-                while (!g_shutdown_requested.load(std::memory_order_relaxed) && now_ns() < end_ns) {
+                uint64_t step_cycles = ticks_ns_to_cycles(
+                    static_cast<uint64_t>(step_sec) * params::timing::NS_PER_SEC);
+                uint64_t end_cycles = start.ts_ns + step_cycles;
+                while (!g_shutdown_requested.load(std::memory_order_relaxed) && now_cycles() < end_cycles) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(params::timing::BALANCE_POLLER_INTERVAL_MS));
                 }
                 StageSnapshot end = capture_stage_snapshot();
@@ -530,8 +536,9 @@ int main(int argc, char *argv[]) {
     bootstrap::start_metrics_server();
 
     // Main loop - poll for results and print stats
-    uint64_t last_stats_print = now_ns();
-    const uint64_t stats_interval_ns = params::timing::STATS_PRINT_INTERVAL_NS;
+    uint64_t last_stats_print_cycles = now_cycles();
+    const uint64_t stats_interval_cycles =
+        ticks_ns_to_cycles(params::timing::STATS_PRINT_INTERVAL_NS);
     uint64_t last_order_events_dropped = 0;
     uint64_t last_pair_arb_signals_dropped = 0;
 
@@ -567,7 +574,7 @@ int main(int argc, char *argv[]) {
         pair_exec_cfg.min_edge_bps = params::risk::PAIR_MIN_EDGE_BPS;      // Min edge after depth verification
         pair_exec_cfg.max_slip_bps = params::risk::PAIR_MAX_SLIP_BPS;     // Max slippage per leg
         pair_exec_cfg.max_notional_usd = params::risk::PAIR_MAX_NOTIONAL_USD;  // Max trade size
-        pair_exec_cfg.print_decisions = true;
+        pair_exec_cfg.print_decisions = params::apps::PAIR_ARB_PRINT_DECISIONS;
 
         if (pair_arb_coordinator_init(&pair_coord, g_ctx, ireg, &pair_exec_cfg) == 0) {
             // Register all venues with coordinator
@@ -675,12 +682,13 @@ int main(int argc, char *argv[]) {
     // Background balance poller (REST) - keeps balance_cache fresh for risk gates
     // Uses event-driven wakeup: immediate fetch on order fills, else 200ms timeout
     balance_thread = std::thread([&venues]() {
-        std::unordered_map<int, uint64_t> last_fail_ns;
-        const uint64_t log_interval_ns = params::timing::BALANCE_LOG_INTERVAL_NS;
+        std::unordered_map<int, uint64_t> last_fail_cycles;
+        const uint64_t log_interval_cycles =
+            ticks_ns_to_cycles(params::timing::BALANCE_LOG_INTERVAL_NS);
         std::array<venue_balance_t, BALANCE_CACHE_MAX_CURRENCIES> balances{};
 
         while (!g_shutdown_requested.load(std::memory_order_relaxed)) {
-            uint64_t now = now_ns();
+            uint64_t now = now_cycles();
 
             for (auto &v : venues) {
                 if (!v.stream || !v.stream->get_balances)
@@ -695,7 +703,7 @@ int main(int argc, char *argv[]) {
                 if (rc == 0) {
                     for (size_t i = 0; i < n_out; ++i) {
                         const auto &bal = balances[i];
-                        uint64_t ts = bal.ts_local ? tsc_to_ns_fast(bal.ts_local) : now;
+                        uint64_t ts = bal.ts_local ? static_cast<uint64_t>(bal.ts_local) : now;
                         balance_cache_update(v.id, bal.currency, bal.free, bal.locked, ts);
                         double total = bal.total > 0.0 ? bal.total : (bal.free + bal.locked);
                         inventory_ledger_on_balance(v.id, bal.currency, total, ts);
@@ -703,8 +711,8 @@ int main(int argc, char *argv[]) {
                     balance_cache_fetch_done(v.id, 0);
                 } else {
                     balance_cache_fetch_done(v.id, 1);
-                    uint64_t &last = last_fail_ns[v.id];
-                    if (now - last > log_interval_ns) {
+                    uint64_t &last = last_fail_cycles[v.id];
+                    if (now - last > log_interval_cycles) {
                         fprintf(stderr, "⚠️  balance fetch failed: %s (id=%d)\n",
                                 v.name.c_str(), v.id);
                         last = now;
@@ -721,11 +729,12 @@ int main(int argc, char *argv[]) {
 
     // Deduplication for pair arb printing (only print changes)
     static std::string last_pair_arb_key;
-    static uint64_t last_pair_arb_print_ns = 0;
-    const uint64_t pair_arb_print_cooldown_ns = params::timing::PAIR_ARB_LOG_COOLDOWN_NS;
+    static uint64_t last_pair_arb_print_cycles = 0;
+    const uint64_t pair_arb_print_cooldown_cycles =
+        ticks_ns_to_cycles(params::timing::PAIR_ARB_LOG_COOLDOWN_NS);
 
     while (!g_shutdown_requested.load(std::memory_order_acquire)) {
-        uint64_t loop_start = now_ns();
+        uint64_t loop_start = now_cycles();
         bool had_activity = false;
 
         if (risk_kill_switch_active()) {
@@ -738,27 +747,27 @@ int main(int argc, char *argv[]) {
         }
 
         // Drain order events on trading thread (bounded to avoid stalls).
-        uint64_t t0_poll = now_ns();
+        uint64_t t0_poll = now_cycles();
         size_t events_drained = order_bus::drain_all(params::apps::ORDER_EVENT_DRAIN_LIMIT);
-        uint64_t poll_elapsed = now_ns() - t0_poll;
+        uint64_t poll_elapsed = now_cycles() - t0_poll;
         g_loop_poll_ns.fetch_add(poll_elapsed, std::memory_order_relaxed);
         if (events_drained > 0) had_activity = true;
 
         // Cleanup orphaned order states (TTL-based, runs every 5s)
         // Prevents unbounded map growth on network partition
-        cleanup_expired_orders(static_cast<int64_t>(now_ns()));
+        cleanup_expired_orders(static_cast<int64_t>(now_cycles()));
 
         // Arb coordinator step
-        uint64_t t0_coord = now_ns();
+        uint64_t t0_coord = now_cycles();
         arb_coordinator_step(&coord);
-        uint64_t coord_elapsed = now_ns() - t0_coord;
+        uint64_t coord_elapsed = now_cycles() - t0_coord;
         g_loop_coordinator_ns.fetch_add(coord_elapsed, std::memory_order_relaxed);
 
         // Poll cross-venue pair arbitrage opportunities
         // T3 Fast Path: Use pair_arb_verify_step (SIMD depth verification ~16ns)
         // Fallback: Use runtime_poll_pair_arb (polling-based ~78ns)
         if (pair_arb_enabled) {
-            uint64_t t0_pair = now_ns();
+            uint64_t t0_pair = now_cycles();
             pair_arb_result pair_results[params::buffers::PAIR_ARB_SIGNAL_QUEUE];
             size_t n_pair = 0;
 
@@ -768,7 +777,7 @@ int main(int argc, char *argv[]) {
                 n_pair = pair_arb_verify_step(&t3_depth_verifier, pair_results, params::buffers::PAIR_ARB_SIGNAL_QUEUE);
             }
 
-            uint64_t pair_elapsed = now_ns() - t0_pair;
+            uint64_t pair_elapsed = now_cycles() - t0_pair;
             g_loop_pair_arb_ns.fetch_add(pair_elapsed, std::memory_order_relaxed);
 
             if (n_pair > 0) {
@@ -779,15 +788,15 @@ int main(int argc, char *argv[]) {
                 const auto &best = pair_results[0];  // Sorted by net_spread_bps descending
                 char key[params::buffers::TEMP_FORMAT_BUFFER_MEDIUM];
                 snprintf(key, sizeof(key), "%s|%d|%d|%.0f", best.pair, best.buy_venue_id, best.sell_venue_id, best.net_spread_bps);
-                uint64_t now_print = now_ns();
+                uint64_t now_print = now_cycles();
 
-                if (key != last_pair_arb_key || (now_print - last_pair_arb_print_ns) > pair_arb_print_cooldown_ns) {
+                if (key != last_pair_arb_key || (now_print - last_pair_arb_print_cycles) > pair_arb_print_cooldown_cycles) {
                     fprintf(stderr, "💹 PAIR ARB: %s | buy@v%d %.4f → sell@v%d %.4f | net=%.2f bps | pnl=$%.2f\n",
                             best.pair, best.buy_venue_id, best.buy_price,
                             best.sell_venue_id, best.sell_price,
                             best.net_spread_bps, best.pnl);
                     last_pair_arb_key = key;
-                    last_pair_arb_print_ns = now_print;
+                    last_pair_arb_print_cycles = now_print;
                 }
                 // Execute pair arb trades via HFT executor (if running) or fallback coordinator
                 bool submitted = false;
@@ -842,7 +851,7 @@ int main(int argc, char *argv[]) {
         }
 
         // Record loop timing
-        uint64_t loop_elapsed = now_ns() - loop_start;
+        uint64_t loop_elapsed = now_cycles() - loop_start;
         g_loop_count.fetch_add(1, std::memory_order_relaxed);
         g_loop_total_ns.fetch_add(loop_elapsed, std::memory_order_relaxed);
         if (had_activity) {
@@ -856,8 +865,8 @@ int main(int argc, char *argv[]) {
         }
 
         // Print HFT statistics periodically
-        uint64_t now = now_ns();
-        if (now - last_stats_print >= stats_interval_ns) {
+        uint64_t now = now_cycles();
+        if (now - last_stats_print_cycles >= stats_interval_cycles) {
             uint64_t evals = g_sync_eval_count.load(std::memory_order_relaxed);
             uint64_t opps = g_opportunities_found.load(std::memory_order_relaxed);
             uint64_t opps_raw = g_opportunities_raw.load(std::memory_order_relaxed);
@@ -928,7 +937,10 @@ int main(int argc, char *argv[]) {
             uint64_t lat_sum = g_latency_sum_ns.load(std::memory_order_relaxed);
             uint64_t lat_min = g_latency_min_ns.load(std::memory_order_relaxed);
             uint64_t lat_max = g_latency_max_ns.load(std::memory_order_relaxed);
-            double lat_avg = lat_count > 0 ? (double)lat_sum / lat_count : 0.0;
+            uint64_t lat_avg_cycles = lat_count > 0 ? (lat_sum / lat_count) : 0;
+            double lat_avg_ns = lat_count > 0 ? static_cast<double>(ticks_cycles_to_ns(lat_avg_cycles)) : 0.0;
+            uint64_t lat_min_ns = (lat_min == UINT64_MAX) ? 0 : ticks_cycles_to_ns(lat_min);
+            uint64_t lat_max_ns = ticks_cycles_to_ns(lat_max);
 
             uint64_t edge_buckets[EDGE_BUCKETS];
             for (int b = 0; b < EDGE_BUCKETS; ++b) {
@@ -976,7 +988,7 @@ int main(int argc, char *argv[]) {
                     (unsigned long long)drop_edge,
                     (unsigned long long)drop_nan,
                     g_max_edge_bps,
-                    (unsigned long long)(g_max_route_age_ns / NS_PER_MS));
+                    (unsigned long long)(tsc_to_ns(g_max_route_age_ns) / NS_PER_MS));
 
             engine_stats_t eng_stats{};
             runtime_engine_stats(g_ctx, &eng_stats);
@@ -1007,13 +1019,17 @@ int main(int argc, char *argv[]) {
             uint64_t hb_count = g_ioc_heartbeat.load(std::memory_order_relaxed);
             uint64_t hb_last = g_ioc_last_heartbeat_ns.load(std::memory_order_relaxed);
             // Safe subtraction: avoid underflow when last > now (clock drift, NTP adjustment)
-            uint64_t hb_age_ms = (hb_last > 0 && now >= hb_last) ? (now - hb_last) / NS_PER_MS : params::timing::MAX_SENTINEL_AGE_MS;
+            uint64_t hb_age_ms = (hb_last > 0 && now >= hb_last)
+                ? tsc_to_ns(now - hb_last) / NS_PER_MS
+                : params::timing::MAX_SENTINEL_AGE_MS;
 
             // Calculate age since last quote per venue (in ms)
             // Safe subtraction: avoid underflow when last > now
             auto quote_age_ms = [now](int venue_id) -> uint64_t {
                 uint64_t last = g_last_quote_time[venue_id].load(std::memory_order_relaxed);
-                return (last > 0 && now >= last) ? (now - last) / NS_PER_MS : params::timing::MAX_SENTINEL_AGE_MS;
+                return (last > 0 && now >= last)
+                    ? tsc_to_ns(now - last) / NS_PER_MS
+                    : params::timing::MAX_SENTINEL_AGE_MS;
             };
 
             fprintf(stderr, "🔧 IO heartbeat: count=%llu age=%llums | quote_age:",
@@ -1048,11 +1064,11 @@ int main(int argc, char *argv[]) {
                     (unsigned long long)order_journal_drop);
 
             fprintf(stderr, "⏱️  Latency: avg=%.0fns p50<=%lluns p99<=%lluns | min=%lluns max=%lluns\n",
-                    lat_avg,
+                    lat_avg_ns,
                     (unsigned long long)p50_ns,
                     (unsigned long long)p99_ns,
-                    (unsigned long long)(lat_min == UINT64_MAX ? 0 : lat_min),
-                    (unsigned long long)lat_max);
+                    (unsigned long long)lat_min_ns,
+                    (unsigned long long)lat_max_ns);
             fprintf(stderr, "🧮 Edge buckets (bps): <0=%llu 0-1=%llu 1-5=%llu 5-10=%llu 10-25=%llu 25-50=%llu 50-100=%llu 100-500=%llu >=500=%llu\n",
                     (unsigned long long)edge_buckets[0],
                     (unsigned long long)edge_buckets[1],
@@ -1074,14 +1090,19 @@ int main(int argc, char *argv[]) {
             uint64_t loop_active = g_loop_active_count.load(std::memory_order_relaxed);
 
             if (loop_cnt > 0) {
-                double avg_loop_us = (double)loop_total / (double)loop_cnt / params::timing::NS_TO_US_DIVISOR;
-                double avg_poll_us = (double)loop_poll / (double)loop_cnt / params::timing::NS_TO_US_DIVISOR;
-                double avg_coord_us = (double)loop_coord / (double)loop_cnt / params::timing::NS_TO_US_DIVISOR;
-                double avg_pair_us = (double)loop_pair / (double)loop_cnt / params::timing::NS_TO_US_DIVISOR;
+                uint64_t avg_loop_cycles = loop_total / loop_cnt;
+                uint64_t avg_poll_cycles = loop_poll / loop_cnt;
+                uint64_t avg_coord_cycles = loop_coord / loop_cnt;
+                uint64_t avg_pair_cycles = loop_pair / loop_cnt;
+                double avg_loop_us = static_cast<double>(ticks_cycles_to_ns(avg_loop_cycles)) / params::timing::NS_TO_US_DIVISOR;
+                double avg_poll_us = static_cast<double>(ticks_cycles_to_ns(avg_poll_cycles)) / params::timing::NS_TO_US_DIVISOR;
+                double avg_coord_us = static_cast<double>(ticks_cycles_to_ns(avg_coord_cycles)) / params::timing::NS_TO_US_DIVISOR;
+                double avg_pair_us = static_cast<double>(ticks_cycles_to_ns(avg_pair_cycles)) / params::timing::NS_TO_US_DIVISOR;
+                double max_loop_us = static_cast<double>(ticks_cycles_to_ns(loop_max)) / params::timing::NS_TO_US_DIVISOR;
                 double active_pct = params::tuning::PERCENTAGE_SCALE * (double)loop_active / (double)loop_cnt;
                 fprintf(stderr, "🔄 Main loop: avg=%.1fμs max=%.1fμs | poll=%.1fμs coord=%.1fμs pair=%.1fμs | active=%.1f%%\n",
                         avg_loop_us,
-                        (double)loop_max / params::timing::NS_TO_US_DIVISOR,
+                        max_loop_us,
                         avg_poll_us,
                         avg_coord_us,
                         avg_pair_us,
@@ -1099,14 +1120,21 @@ int main(int argc, char *argv[]) {
                 uint64_t t3_verify_cnt = g_t3_verify_latency_count.load(std::memory_order_relaxed);
                 uint64_t t3_queue_max = g_t3_queue_depth_max.load(std::memory_order_relaxed);
 
-                double avg_queue_lat_us = t3_queue_lat_cnt > 0 ? (double)t3_queue_lat_sum / (double)t3_queue_lat_cnt / params::timing::NS_TO_US_DIVISOR : 0.0;
-                double avg_verify_ns = t3_verify_cnt > 0 ? (double)t3_verify_sum / (double)t3_verify_cnt : 0.0;
+                uint64_t avg_queue_cycles = t3_queue_lat_cnt > 0 ? (t3_queue_lat_sum / t3_queue_lat_cnt) : 0;
+                uint64_t avg_verify_cycles = t3_verify_cnt > 0 ? (t3_verify_sum / t3_verify_cnt) : 0;
+                double avg_queue_lat_us = t3_queue_lat_cnt > 0
+                    ? static_cast<double>(ticks_cycles_to_ns(avg_queue_cycles)) / params::timing::NS_TO_US_DIVISOR
+                    : 0.0;
+                double avg_verify_ns = t3_verify_cnt > 0
+                    ? static_cast<double>(ticks_cycles_to_ns(avg_verify_cycles))
+                    : 0.0;
+                double max_queue_ms = static_cast<double>(ticks_cycles_to_ns(t3_queue_lat_max)) / params::timing::NS_TO_MS_DIVISOR;
 
                 fprintf(stderr, "⚡ T3 PairArb: verified=%llu rejected=%llu | queue_lat=%.1fμs (max=%.1fms) | verify=%.0fns | q_depth_max=%llu\n",
                         (unsigned long long)t3_verified,
                         (unsigned long long)t3_rejected,
                         avg_queue_lat_us,
-                        (double)t3_queue_lat_max / params::timing::NS_TO_MS_DIVISOR,
+                        max_queue_ms,
                         avg_verify_ns,
                         (unsigned long long)t3_queue_max);
             }
@@ -1166,7 +1194,7 @@ int main(int argc, char *argv[]) {
                 }
             }
 
-            last_stats_print = now;
+            last_stats_print_cycles = now;
         }
 
         // Adaptive backoff: sub-microsecond when active, CPU-friendly when idle
@@ -1195,9 +1223,13 @@ int main(int argc, char *argv[]) {
             // Tier 2: Yield to other threads but stay runnable
             sched_yield();
         } else {
-            // Tier 3: Sleep briefly to reduce CPU usage during extended idle
-            struct timespec ts = {0, params::tuning::IDLE_BACKOFF_SLEEP_NS};
-            nanosleep(&ts, nullptr);
+            // Tier 3: Avoid nanosleep in hot loop for deterministic latency
+            if (params::tuning::IDLE_BACKOFF_SLEEP_NS > 0) {
+                struct timespec ts = {0, params::tuning::IDLE_BACKOFF_SLEEP_NS};
+                nanosleep(&ts, nullptr);
+            } else {
+                sched_yield();
+            }
         }
     }
 

@@ -20,9 +20,11 @@
 #include "coinbase_adapter.h"
 #include "okx_adapter.h"
 #include "pair_arb/pair_eval.h"
+#include "utils/ticks.h"
 #include "../loop/statistics.h"
 #include "../events/hft_eval.h"
 #include "config/params.h"
+#include "apps/events/venue_id_mapper.h"
 #include "utils/logger.h"
 #include <cstdio>
 #include <cstdlib>
@@ -41,22 +43,21 @@ namespace bootstrap {
 
 void init_trade_logging() {
     const char *trade_log_env = getenv("TRADE_LOG_CSV");
-    const char *trade_log_path = (trade_log_env && *trade_log_env) ? trade_log_env : "data/trade_log.csv";
-    if (trade_log_env && (strcmp(trade_log_env, "off") == 0 || strcmp(trade_log_env, "0") == 0)) {
-        fprintf(stderr, "🧾 Trade log: disabled (TRADE_LOG_CSV=%s)\n", trade_log_env);
+    if (!trade_log_env || !*trade_log_env ||
+        strcmp(trade_log_env, "off") == 0 || strcmp(trade_log_env, "0") == 0) {
+        fprintf(stderr, "🧾 Trade log: disabled\n");
     } else {
-        trade_log_init(trade_log_path);
-        fprintf(stderr, "🧾 Trade log: %s\n", trade_log_path);
+        trade_log_init(trade_log_env);
+        fprintf(stderr, "🧾 Trade log: %s\n", trade_log_env);
     }
 
     const char *order_journal_env = getenv("ORDER_JOURNAL_CSV");
-    const char *order_journal_path = (order_journal_env && *order_journal_env)
-        ? order_journal_env : "data/order_journal.csv";
-    if (order_journal_env && (strcmp(order_journal_env, "off") == 0 || strcmp(order_journal_env, "0") == 0)) {
-        fprintf(stderr, "📘 Order journal: disabled (ORDER_JOURNAL_CSV=%s)\n", order_journal_env);
+    if (!order_journal_env || !*order_journal_env ||
+        strcmp(order_journal_env, "off") == 0 || strcmp(order_journal_env, "0") == 0) {
+        fprintf(stderr, "📘 Order journal: disabled\n");
     } else {
-        order_journal_init(order_journal_path);
-        fprintf(stderr, "📘 Order journal: %s\n", order_journal_path);
+        order_journal_init(order_journal_env);
+        fprintf(stderr, "📘 Order journal: %s\n", order_journal_env);
     }
 }
 
@@ -93,11 +94,14 @@ bool init_balance_infrastructure(const AppConfig& cfg) {
     uint64_t ledger_interval_ns = (ledger_persist_enabled && ledger_secs > 0.0)
                                   ? (uint64_t)(ledger_secs * params::timing::NS_PER_SEC)
                                   : 0;
+    uint64_t ledger_interval_cycles = ledger_interval_ns > 0
+                                      ? ticks_ns_to_cycles(ledger_interval_ns)
+                                      : 0;
     inventory_ledger_config_t inv_cfg = {
         .max_abs_diff = params::risk::MAX_ABS_DIFF,
         .max_rel_diff = params::risk::MAX_REL_DIFF,
         .persist_path = ledger_path,
-        .persist_interval_ns = ledger_interval_ns
+        .persist_interval_ns = ledger_interval_cycles
     };
     inventory_ledger_init(&inv_cfg);
 
@@ -116,14 +120,21 @@ bool init_balance_infrastructure(const AppConfig& cfg) {
 // Health & Metrics
 // =============================================================================
 
-void init_health_metrics(size_t n_venues) {
+void init_health_metrics(const AppConfig& cfg) {
     metrics_init();  // Initialize global metric singletons
 
     // Configure health checker for our venue count
     health_checker_config_t health_cfg = health_checker_config_default();
-    health_cfg.n_venues = n_venues;
+    health_cfg.n_venues = cfg.venues.size();
     health_cfg.min_venues_connected = params::health::MIN_VENUES_CONNECTED;
     health_cfg.quote_stale_threshold_ns = params::timing::QUOTE_STALE_NS;
+    static std::vector<const char*> venue_names;
+    venue_names.clear();
+    venue_names.reserve(cfg.venues.size());
+    for (const auto& v : cfg.venues) {
+        venue_names.push_back(v.name.c_str());
+    }
+    health_cfg.venue_names = venue_names.empty() ? nullptr : venue_names.data();
     g_health_checker = new health::HealthChecker(&health_cfg);
 
     // Configure metrics exporter for Prometheus scraping
@@ -202,8 +213,13 @@ std::vector<VenueCtx> create_venues(
     const std::vector<std::string>& uniq_instr)
 {
     std::vector<VenueCtx> venues;
+    order_handler::VenueIdMapper::instance().reset();
 
     for (const auto &v : cfg.venues) {
+        if (!order_handler::VenueIdMapper::instance().register_venue(v.name, v.id)) {
+            fprintf(stderr, "⚠️  Venue ID mapping failed for %s (id=%d)\n",
+                    v.name.c_str(), v.id);
+        }
         venue_config_t vcfg = {};
         vcfg.venue_id = v.id;
         vcfg.rest_url = v.rest_url.empty() ? nullptr : v.rest_url.c_str();
