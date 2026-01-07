@@ -10,7 +10,7 @@ namespace params {
 
 namespace timing {
     // Stale data thresholds
-    constexpr uint64_t QUOTE_STALE_NS        = 5'000'000'000ULL;  // 5 sekunder
+    constexpr uint64_t QUOTE_STALE_NS        = 200'000'000ULL;  // 200 ms
     constexpr uint64_t ORDER_TIMEOUT_NS      = 5'000'000'000ULL;  // 5 sekunder
     constexpr uint64_t BALANCE_STALE_NS      = 10'000'000'000ULL; // 10 sekunder; LEGACY / UNUSED
     constexpr uint64_t HEARTBEAT_STALE_NS    = 30'000'000'000ULL; // 30 sekunder
@@ -23,7 +23,7 @@ namespace timing {
 
     // Throttling
     constexpr uint64_t TRADE_THROTTLE_NS     = 1'000'000ULL;      // 1 ms mellom trades; LEGACY / UNUSED
-    constexpr uint64_t DECISION_MIN_NS       = 1'000'000ULL;      // 1 ms min interval
+    constexpr uint64_t DECISION_MIN_NS       = 0ULL;              // 0 = no throttle
     constexpr uint64_t MIN_INTERVAL_NS       = 1'000'000'000ULL;  // 1s min interval for certain ops; LEGACY / UNUSED
     constexpr uint64_t MD_RESYNC_THROTTLE_NS = 1'000'000'000ULL;  // 1s min between book resync requests
     constexpr uint64_t TSC_CALIBRATION_NS    = 100'000'000ULL;    // 100ms TSC frequency calibration
@@ -31,9 +31,9 @@ namespace timing {
     // Quote freshness (milliseconds)
     constexpr double MAX_SNAP_AGE_MS         = 100.0;   // Max alder på snapshot
     constexpr double MAX_SNAP_AGE_DEFAULT_MS = 1000.0;  // Conservative default for risk controller
-    constexpr double MAX_QUOTE_AGE_MS        = 100.0;   // Max alder på quote
-    constexpr double MAX_SKEW_MS             = 200.0;   // Max klokke-skew mellom venues
-    constexpr double MAX_DATA_GAP_MS         = 5000.0;  // Max gap i data
+    constexpr double MAX_QUOTE_AGE_MS        = 20.0;    // Max alder på quote
+    constexpr double MAX_SKEW_MS             = 10.0;    // Max klokke-skew mellom venues
+    constexpr double MAX_DATA_GAP_MS         = 100.0;   // Max gap i data
     constexpr double MAX_INGEST_TO_DECISION_MS_UNSET = 0.0; // 0 = disabled
     constexpr double MAX_ORDER_LATENCY_MS_UNSET      = 0.0; // 0 = disabled
     constexpr double MAX_DATA_GAP_MS_UNSET           = 0.0; // 0 = disabled
@@ -77,7 +77,7 @@ namespace timing {
     constexpr uint64_t SIGNAL_MAX_STALENESS_NS   = 50'000ULL;          // 50μs max signal staleness
 
     // Sync result age (drop stale results before execution)
-    constexpr uint64_t RESULT_MAX_AGE_NS         = 1'000'000ULL;       // 1ms max age for sync results
+    constexpr uint64_t RESULT_MAX_AGE_NS         = 200'000ULL;         // 200us max age for sync results
 
     // Engine stats staleness
     constexpr uint64_t ENGINE_STALE_THRESHOLD_NS = 1'000'000ULL;       // Default: 1ms for stale tick stats

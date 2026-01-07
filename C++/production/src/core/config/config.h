@@ -105,7 +105,7 @@ struct RecoveryConfig {
 // Health check configuration
 struct HealthCheckConfig {
     size_t min_venues_connected{params::health::MIN_VENUES_CONNECTED};  // Min venues for healthy status
-    uint64_t quote_stale_threshold_ns{params::timing::QUOTE_STALE_NS}; // 5 seconds
+    uint64_t quote_stale_threshold_ns{params::timing::QUOTE_STALE_NS};
     uint64_t max_circuit_breaker_trips{params::health::MAX_CIRCUIT_TRIPS};  // Max trips before unhealthy
     size_t max_memory_bytes{0};                       // 0 = don't check
 };
@@ -162,8 +162,8 @@ struct AppConfig
     double max_ingest_to_decision_ms{0.0};
     double max_order_latency_ms{0.0};
     double max_data_gap_ms{0.0};
-    uint64_t decision_min_interval_ns{NS_PER_MS};
-    bool print_decisions{true};
+    uint64_t decision_min_interval_ns{0};
+    bool print_decisions{false};
     bool print_leg_details{params::apps::TRI_PRINT_LEG_DETAILS};
     double daily_loss_limit{params::risk::DAILY_LOSS_LIMIT_USD};
     int max_consecutive_fails{params::risk::MAX_CONSECUTIVE_FAILS};
