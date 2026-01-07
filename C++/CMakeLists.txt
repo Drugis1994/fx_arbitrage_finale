@@ -32,7 +32,7 @@ option(GENERATE_ASM "Generate assembly output for all source files" OFF)
 
 # Profile-specific configuration
 if(BUILD_PROFILE STREQUAL "PRODUCTION")
-    add_compile_definitions(LOG_LEVEL=2 NDEBUG)
+    add_compile_definitions(LOG_LEVEL=4 NDEBUG)
     set(ENABLE_LTO ON)
     set(ENABLE_FRAME_POINTERS OFF)
     message(STATUS "Build Profile: PRODUCTION (LTO enabled, NDEBUG defined)")
@@ -40,6 +40,7 @@ elseif(BUILD_PROFILE STREQUAL "PROFILE")
     add_compile_definitions(LOG_LEVEL=1)
     set(ENABLE_LTO OFF)
     set(ENABLE_FRAME_POINTERS ON)
+    add_compile_options(-g)
     message(STATUS "Build Profile: PROFILE (Frame pointers enabled for samply/Instruments)")
 else()  # DEV
     add_compile_definitions(LOG_LEVEL=0)
