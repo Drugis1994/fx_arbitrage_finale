@@ -2,6 +2,7 @@
 #include "utils/logger.h"
 #include "infra/cpu_affinity.h"
 #include "core/config/params.h"
+#include "core/utils/thread_utils.h"
 
 namespace adapter {
 
@@ -27,6 +28,7 @@ void KrakenWsOut::ensure_ioc() {
     work_ = std::make_unique<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>>(
         ioc_->get_executor());
     io_thread_ = std::thread([this]() {
+        thread_utils::set_thread_name("krk_wsout");
         // Best-effort CPU pinning: IO threads use roles 3+ (E-cores on Apple Silicon)
         int role = s_io_thread_role.fetch_add(1, std::memory_order_relaxed);
         cpu_pin_latency_critical(role);

@@ -59,9 +59,8 @@ enum class UpdateResult {
 // Orderbook Update Handler
 // =============================================================================
 // Handles the common pattern across all adapters:
-//   1. Lock books_mtx
-//   2. Get or create book for symbol
-//   3. Check sequence numbers (from front buffer)
+//   1. Get book by instrument_id (no lock)
+//   2. Check sequence numbers (from front buffer)
 //   4. If gap detected, clear book and request resync
 //   5. Otherwise, apply updates to back buffer
 //   6. Swap buffers (end_write)
@@ -70,7 +69,7 @@ enum class UpdateResult {
 template<typename Adapter>
 struct OrderBookUpdater {
     Adapter& adapter_;
-    std::string symbol_;
+    std::string_view symbol_;
     const SymbolEntry* entry_;
     bool is_snapshot_;
     uint64_t update_id_;
@@ -137,9 +136,11 @@ struct OrderBookUpdater {
 
 #if USE_SLOT_ORDERBOOK
         // Slot-based: get tick info and convert prices to ticks
-        const char* canonical = entry_ ? entry_->canonical : symbol_.c_str();
+        std::string sym_copy(symbol_);
+        const char* canonical = entry_ ? entry_->canonical : sym_copy.c_str();
+        const char* venue_sym = sym_copy.c_str();
         tick::TickInfo info = tick::get_info(canonical);
-        if (!info.supported) info = tick::get_info(symbol_.c_str());
+        if (!info.supported) info = tick::get_info(venue_sym);
         if (info.supported) {
             back.set_tick_info(info);
             book.set_tick_info(info);
@@ -161,17 +162,17 @@ struct OrderBookUpdater {
         for (auto& lvl : bids) {
             auto [px, qty] = parse_level(lvl);
             if (is_snapshot_) [[unlikely]] {
-                if (qty > 0.0) back.update_bid(px, qty);
+                if (qty > 0.0) back.set_bid(px, qty);
             } else {
-                back.update_bid(px, qty);  // qty=0 means delete
+                back.set_bid(px, qty);  // qty=0 means delete
             }
         }
         for (auto& lvl : asks) {
             auto [px, qty] = parse_level(lvl);
             if (is_snapshot_) [[unlikely]] {
-                if (qty > 0.0) back.update_ask(px, qty);
+                if (qty > 0.0) back.set_ask(px, qty);
             } else {
-                back.update_ask(px, qty);  // qty=0 means delete
+                back.set_ask(px, qty);  // qty=0 means delete
             }
         }
 #endif
@@ -195,7 +196,7 @@ struct OrderBookUpdater {
             quote_.bid_size = updated.best_bid_size();
             quote_.ask = updated.best_ask_price();
             quote_.ask_size = updated.best_ask_size();
-            quote_.ts_local = tsc_cycles();
+            quote_.ts_local_cycles = tsc_cycles();
             emit_quote_ = true;
         }
     }
@@ -203,7 +204,8 @@ struct OrderBookUpdater {
     // Call after releasing lock to emit quote or trigger resync
     void finalize(const char* resync_reason) {
         if (need_resync_) {
-            adapter_.request_book_resync(resync_reason, symbol_.c_str());
+            std::string sym_copy(symbol_);
+            adapter_.request_book_resync(resync_reason, sym_copy.c_str());
         } else if (emit_quote_) [[likely]] {
             adapter_.state_.cb_quote(&quote_, adapter_.state_.cb_quote_user);
         }
@@ -240,9 +242,7 @@ UpdateResult handle_update(
         book_ptr = adapter.state_.get_book_fast(entry->instrument_id);
     }
     if (!book_ptr) [[unlikely]] {
-        std::lock_guard<std::mutex> lock(adapter.state_.books_mtx);
-        std::string sym(symbol);
-        book_ptr = &adapter.state_.get_or_create_book(sym);
+        return UpdateResult::SKIPPED;
     }
     auto& book = *book_ptr;
 

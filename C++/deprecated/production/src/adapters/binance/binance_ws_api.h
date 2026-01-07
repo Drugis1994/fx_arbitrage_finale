@@ -1,4 +1,5 @@
 #pragma once
+#error "binance_ws_api disabled; OrderSocketExecutor is the only execution path"
 /**
  * Binance WebSocket API for Low-Latency Order Entry
  *
@@ -28,10 +29,9 @@
 #include <vector>
 #include <boost/asio/io_context.hpp>
 #include "../adapters/common/auth/ed25519_sign.h"
+#include "Websocket/ws_client_async.h"
 #include "core/config/params.h"
 #include "../adapters/common/auth/hmac_ultra.h"
-
-class WsClientAsync;
 
 class BinanceWsApi {
 public:
@@ -94,12 +94,7 @@ public:
 private:
     void on_message(std::string_view msg);
     void on_error(std::string_view err);
-    std::string sign_request(const std::string& params, uint64_t timestamp);
     std::string generate_request_id();
-    void send_request(const std::string& method,
-                     const std::string& params_json,
-                     bool needs_signature,
-                     OrderCallback cb);
 
     boost::asio::io_context& ioc_;
     std::string api_key_;

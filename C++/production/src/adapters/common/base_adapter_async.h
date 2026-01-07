@@ -25,37 +25,13 @@ public:
      */
     async_order_t* place_market_async_impl(const char* symbol, const char* side,
                                             double size, on_async_order_cb cb, void* user) {
-        if (!symbol || !side || !(size > 0.0)) {
-            log_event(Traits::name, "place_market_async", "invalid args");
-            return nullptr;
-        }
-        start_rest_async_worker();
-
-        static std::atomic<uint64_t> s_order_id{1};
-        // Use object pool (falls back to heap if exhausted)
-        async_order_t* order = order_pool_.acquire();
-        if (!order) order = new async_order_t{};
-        order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
-        order->venue_id = state_.venue_id;
-        async_order_status_store(order, ASYNC_ORDER_PENDING);
-        order->submit_time_ns = tsc_cycles();
-        order->user_data = user;
-
-        RestAsyncTask task;
-        task.type = RestAsyncType::Market;
-        task.symbol = symbol;
-        task.side = side;
-        task.size = size;
-        task.order = order;
-        task.callback = cb;
-        task.user = user;
-
-        {
-            std::lock_guard<std::mutex> lock(rest_async_mtx_);
-            rest_async_queue_.push_back(std::move(task));
-        }
-        rest_async_cv_.notify_one();
-        return order;
+        (void)symbol;
+        (void)side;
+        (void)size;
+        (void)cb;
+        (void)user;
+        log_event(Traits::name, "async_disabled", "OrderSocketExecutor only");
+        return nullptr;
     }
 
     /**
@@ -65,38 +41,14 @@ public:
     async_order_t* place_ioc_async_impl(const char* symbol, const char* side,
                                          double size, double price,
                                          on_async_order_cb cb, void* user) {
-        if (!symbol || !side || !(size > 0.0) || !(price > 0.0)) {
-            log_event(Traits::name, "place_ioc_async", "invalid args");
-            return nullptr;
-        }
-        start_rest_async_worker();
-
-        static std::atomic<uint64_t> s_order_id{1};
-        // Use object pool (falls back to heap if exhausted)
-        async_order_t* order = order_pool_.acquire();
-        if (!order) order = new async_order_t{};
-        order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
-        order->venue_id = state_.venue_id;
-        async_order_status_store(order, ASYNC_ORDER_PENDING);
-        order->submit_time_ns = tsc_cycles();
-        order->user_data = user;
-
-        RestAsyncTask task;
-        task.type = RestAsyncType::Ioc;
-        task.symbol = symbol;
-        task.side = side;
-        task.size = size;
-        task.price = price;
-        task.order = order;
-        task.callback = cb;
-        task.user = user;
-
-        {
-            std::lock_guard<std::mutex> lock(rest_async_mtx_);
-            rest_async_queue_.push_back(std::move(task));
-        }
-        rest_async_cv_.notify_one();
-        return order;
+        (void)symbol;
+        (void)side;
+        (void)size;
+        (void)price;
+        (void)cb;
+        (void)user;
+        log_event(Traits::name, "async_disabled", "OrderSocketExecutor only");
+        return nullptr;
     }
 
     /**

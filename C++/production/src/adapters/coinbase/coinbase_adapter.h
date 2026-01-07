@@ -45,16 +45,17 @@ public:
                                         on_async_order_cb cb, void* user);
     int poll_async_order_impl(async_order_t* order);
     void free_async_order_impl(async_order_t* order);
-
 private:
     friend class CoinbaseWsIn;
-    friend class CoinbaseWsOut;
 
     // REST Safety Contract: mutex for all REST methods (see venue_types.h)
     mutable std::mutex rest_mutex_;
 
     // CDP Advanced Trade API
     EVP_PKEY* ec_key_{nullptr};
+    bool ws_debug_enabled_{false};
+    int ws_debug_frames_left_{0};
+    int ws_debug_frames_total_{0};
 
     // CDP JWT creation
     std::string create_jwt(const std::string& method, const std::string& path);
@@ -102,7 +103,7 @@ private:
         std::string side;
         double ref_price{0.0};
         double qty{0.0};
-        uint64_t deadline_ns{0};
+        uint64_t deadline_cycles{0};
     };
 
     struct RestOrderResponse {
@@ -131,7 +132,7 @@ private:
 
     std::mutex pending_orders_mtx_;
     std::unordered_map<std::string, PendingAsyncOrder> pending_orders_;
-    uint64_t pending_order_timeout_ns_{params::timing::ORDER_TIMEOUT_NS};
+    uint64_t pending_order_timeout_cycles_{0};  // cycles (initialized in init_extra_state)
 };
 
 template<>

@@ -49,7 +49,7 @@ common/
 ├── base_adapter_async.h        Async order execution (116 lines)
 ├── auth/                       Authentication (HMAC, Ed25519)
 ├── http/                       HTTP client utilities
-├── websocket/                  WebSocket client (ws_client_async)
+├── Websocket/                  WebSocket client (ws_client_async)
 └── orderbook/                  Orderbook data structures
 ```
 
@@ -347,7 +347,7 @@ if (resp.status_code == 429) {
 - [BaseAdapter API Documentation](common/base_adapter.h)
 - [simdjson Parsing Guide](https://github.com/simdjson/simdjson)
 - [HMAC Authentication](common/auth/README.md)
-- [WebSocket Client](common/websocket/ws_client_async.h)
+- [WebSocket Client](common/Websocket/ws_client_async.h)
 
 ---
 
@@ -355,5 +355,5 @@ if (resp.status_code == 429) {
 
 For questions about adding a new exchange, consult the existing implementations:
 - **Simple adapter:** Gate.io (minimal features)
-- **Full-featured adapter:** Binance (all features including WebSocket orders)
-- **FIX protocol:** binance_fix/ (advanced)
+- **Full-featured adapter:** Binance (REST + market data ingest)
+- **Legacy FIX path:** Deprecated (do not use)

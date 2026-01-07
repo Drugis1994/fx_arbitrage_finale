@@ -6,6 +6,7 @@
 #include "config/params.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
+#include "utils/ticks.h"
 
 namespace adapter {
 
@@ -38,7 +39,9 @@ async_order_t* OkxAdapter::place_market_async_impl(const char* symbol, const cha
         return nullptr;
     }
 
-    if (feed_stale(params::venues::okx::STALE_TIMEOUT_MS)) {
+    static const uint64_t kStaleTimeoutCycles =
+        ticks_ms_to_cycles(params::venues::okx::STALE_TIMEOUT_MS);
+    if (feed_stale_cycles(kStaleTimeoutCycles)) {
         emit_error("async order rejected: stale feed");
         return nullptr;
     }
@@ -57,7 +60,7 @@ async_order_t* OkxAdapter::place_market_async_impl(const char* symbol, const cha
     order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
     order->venue_id = state_.venue_id;
     async_order_status_store(order, ASYNC_ORDER_PENDING);
-    order->submit_time_ns = tsc_cycles();
+    order->submit_time_cycles = tsc_cycles();
     order->user_data = user;
 
     // Create context (pool-allocated to avoid hot path heap allocation)
@@ -73,12 +76,12 @@ async_order_t* OkxAdapter::place_market_async_impl(const char* symbol, const cha
 
     ws_out_->place_market_order(okx_sym.c_str(), side, adj_qty,
         [this, ctx](const adapter::OrderResult& result) {
-            const int64_t ts_local = mono_ns_fast();
-            ctx->order->complete_time_ns = ts_local;
+            const int64_t ts_local = ticks_now_cycles();
+            ctx->order->complete_time_cycles = ts_local;
 
             OrderEvent ev{};
             ev.venue_id = state_.venue_id;
-            ev.ts_ns_local = ts_local;
+            ev.ts_local_cycles = ts_local;
             ev.symbol = ctx->okx_sym;
             ev.side = (ctx->side[0] == 'b' || ctx->side[0] == 'B') ? 1 :
                       (ctx->side[0] == 's' || ctx->side[0] == 'S') ? -1 : 0;

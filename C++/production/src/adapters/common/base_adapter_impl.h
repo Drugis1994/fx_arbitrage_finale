@@ -7,6 +7,13 @@
 
 namespace adapter {
 
+constexpr bool kOrderSocketExecutorOnly =
+#if defined(ORDER_SOCKET_EXECUTOR_ONLY)
+    true;
+#else
+    false;
+#endif
+
 // =============================================================================
 // C Interface Trampolines Macro
 // =============================================================================
@@ -92,8 +99,8 @@ namespace adapter {
     static venue_conn_status_t prefix##_get_status(venue_stream_t *self) { \
         return static_cast<AdapterClass*>(self->state)->get_status(); \
     } \
-    static uint64_t prefix##_last_activity_ns(venue_stream_t *self) { \
-        return static_cast<AdapterClass*>(self->state)->last_activity_ns(); \
+    static uint64_t prefix##_last_activity_cycles(venue_stream_t *self) { \
+        return static_cast<AdapterClass*>(self->state)->last_activity_cycles(); \
     } \
     static double prefix##_messages_per_sec(venue_stream_t *self) { \
         return static_cast<AdapterClass*>(self->state)->messages_per_sec(); \
@@ -210,7 +217,7 @@ namespace adapter {
         stream->disconnect = prefix##_disconnect; \
         stream->is_connected = prefix##_is_connected; \
         stream->get_status = prefix##_get_status; \
-        stream->last_activity_ns = prefix##_last_activity_ns; \
+        stream->last_activity_cycles = prefix##_last_activity_cycles; \
         stream->messages_per_sec = prefix##_messages_per_sec; \
         stream->get_taker_fee_bps = prefix##_get_taker_fee_bps; \
         stream->get_maker_fee_bps = prefix##_get_maker_fee_bps; \
@@ -219,14 +226,25 @@ namespace adapter {
         stream->sync_clock = prefix##_sync_clock; \
         stream->get_balances = prefix##_get_balances; \
         stream->get_balance = prefix##_get_balance; \
-        stream->place_market = prefix##_place_market; \
-        stream->place_limit = prefix##_place_limit; \
-        stream->place_ioc = prefix##_place_ioc; \
-        stream->place_fok = prefix##_place_fok; \
-        stream->place_market_async = prefix##_place_market_async; \
-        stream->place_ioc_async = prefix##_place_ioc_async; \
-        stream->poll_async_order = prefix##_poll_async_order; \
-        stream->free_async_order = prefix##_free_async_order; \
+        if constexpr (kOrderSocketExecutorOnly) { \
+            stream->place_market = nullptr; \
+            stream->place_limit = nullptr; \
+            stream->place_ioc = nullptr; \
+            stream->place_fok = nullptr; \
+            stream->place_market_async = nullptr; \
+            stream->place_ioc_async = nullptr; \
+            stream->poll_async_order = nullptr; \
+            stream->free_async_order = nullptr; \
+        } else { \
+            stream->place_market = prefix##_place_market; \
+            stream->place_limit = prefix##_place_limit; \
+            stream->place_ioc = prefix##_place_ioc; \
+            stream->place_fok = prefix##_place_fok; \
+            stream->place_market_async = prefix##_place_market_async; \
+            stream->place_ioc_async = prefix##_place_ioc_async; \
+            stream->poll_async_order = prefix##_poll_async_order; \
+            stream->free_async_order = prefix##_free_async_order; \
+        } \
         stream->cancel_order = prefix##_cancel_order; \
         stream->get_open_orders = prefix##_get_open_orders; \
         stream->submit_depth_image = prefix##_submit_depth_image; \

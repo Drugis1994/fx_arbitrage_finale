@@ -276,21 +276,44 @@ set(COMMON_INCLUDES
     ${CMAKE_CURRENT_SOURCE_DIR}/production/src/adapters/common/auth
     ${CMAKE_CURRENT_SOURCE_DIR}/production/src/adapters/common/parsing
     ${CMAKE_CURRENT_SOURCE_DIR}/production/src/adapters/common/orderbook
-    ${CMAKE_CURRENT_SOURCE_DIR}/production/src/adapters/common/websocket
+    ${CMAKE_CURRENT_SOURCE_DIR}/production/src/adapters/common/Websocket
     ${CMAKE_CURRENT_SOURCE_DIR}/production/src/adapters/common/ticks
     ${CMAKE_CURRENT_SOURCE_DIR}/production/src/adapters/common/http
     ${CMAKE_CURRENT_SOURCE_DIR}/production/src/adapters/common/utilities
     ${CMAKE_CURRENT_SOURCE_DIR}/production/src/adapters/binance
+    ${CMAKE_CURRENT_SOURCE_DIR}/production/src/adapters/bybit
     ${CMAKE_CURRENT_SOURCE_DIR}/production/src/adapters/coinbase
+    ${CMAKE_CURRENT_SOURCE_DIR}/production/src/adapters/gateio
     ${CMAKE_CURRENT_SOURCE_DIR}/production/src/adapters/kraken
+    ${CMAKE_CURRENT_SOURCE_DIR}/production/src/adapters/kucoin
     ${CMAKE_CURRENT_SOURCE_DIR}/production/src/adapters/okx
     ${CMAKE_CURRENT_SOURCE_DIR}/production/src/health
     ${CMAKE_CURRENT_SOURCE_DIR}/production/src/strategies
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/common
+    ${CMAKE_CURRENT_SOURCE_DIR}/uWebSockets-master/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/uWebSockets-master/uSockets
+    ${CMAKE_CURRENT_SOURCE_DIR}/uWebSockets-master/uSockets/src
 )
 
 set(COMMON_LIBS nlohmann_json::nlohmann_json simdjson fast_float
     CURL::libcurl OpenSSL::SSL OpenSSL::Crypto Boost::headers)
+
+# =============================================================================
+# uSockets (ASIO + OpenSSL)
+# =============================================================================
+add_library(usockets STATIC
+    uWebSockets-master/uSockets/src/bsd.c
+    uWebSockets-master/uSockets/src/context.c
+    uWebSockets-master/uSockets/src/loop.c
+    uWebSockets-master/uSockets/src/socket.c
+    uWebSockets-master/uSockets/src/udp.c
+    uWebSockets-master/uSockets/src/eventing/asio.cpp
+    uWebSockets-master/uSockets/src/crypto/openssl.c
+    uWebSockets-master/uSockets/src/crypto/sni_tree.cpp
+)
+target_compile_definitions(usockets PRIVATE LIBUS_USE_ASIO LIBUS_USE_OPENSSL)
+target_include_directories(usockets PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/uWebSockets-master/uSockets/src)
+target_link_libraries(usockets PRIVATE OpenSSL::SSL OpenSSL::Crypto Boost::headers)
 
 # =============================================================================
 # Core Engine Library
@@ -303,8 +326,8 @@ add_library(engine_v4 STATIC
     production/src/core/utils/error_codes.cpp production/src/core/utils/order_payload_log.cpp production/src/core/utils/async_logger.cpp
     production/src/trading/risk/risk_controller.cpp production/src/trading/execution/depth_simulator.cpp
     production/src/trading/planning/pair_arb_coordinator.cpp production/src/trading/planning/pair_arb_depth_verifier.cpp
-    production/src/trading/execution/pair_arb_executor.cpp
-    production/src/trading/execution/order_send_wrappers.cpp
+    production/src/trading/execution/order_socket_executor.cpp
+    production/src/trading/execution/order_executor_usockets_adapter.cpp
     production/src/strategies/pair_arb/pair_eval.cpp
     production/src/trading/risk/balance_cache.cpp production/src/trading/risk/inventory_ledger.cpp production/src/trading/risk/balance_poller.cpp production/src/trading/logging/trade_log.cpp
     production/src/trading/logging/order_journal.cpp production/src/trading/registry/symbol_limits_registry.cpp
@@ -312,19 +335,41 @@ add_library(engine_v4 STATIC
     production/src/infra/seqlock.cpp
     production/src/infra/cpu_affinity.cpp production/src/infra/tsc_timer.cpp
     production/src/infra/numa_allocator.cpp
-    production/src/adapters/binance/binance_ws_api.cpp
-    production/src/adapters/kraken/kraken_ws_api.cpp
-    production/src/adapters/common/websocket/ws_client_async.cpp production/src/adapters/common/http/http_client.cpp
+    uWebSockets-master/uSockets/hft/hft_ws_client.cpp production/src/adapters/common/http/http_client.cpp
     production/src/adapters/order_event_bus/order_event_bus_core.cpp
     production/src/health/metrics.cpp production/src/health/metrics_exporter.cpp
     production/src/health/health_check.cpp
 )
 target_include_directories(engine_v4 PUBLIC ${COMMON_INCLUDES})
-target_link_libraries(engine_v4 PRIVATE ${COMMON_LIBS})
+target_compile_definitions(engine_v4 PRIVATE LIBUS_USE_ASIO LIBUS_USE_OPENSSL)
+target_link_libraries(engine_v4 PRIVATE ${COMMON_LIBS} usockets)
 
 # Apply HFT optimizations ONLY to our code, not dependencies
 hft_apply_optimization_flags(engine_v4)
 hft_apply_pgo_flags(engine_v4)
+
+# =============================================================================
+# Market-Data Only Core Library (no execution / order backends)
+# =============================================================================
+add_library(marketdata_core STATIC
+    production/src/core/engine/engine.cpp production/src/core/engine/engine_eval.cpp production/src/core/engine/routes.cpp production/src/core/engine/matrix.cpp
+    production/src/core/infra/engine_lifecycle.cpp
+    production/src/core/runtime/runtime.cpp production/src/core/runtime/runtime_helpers.cpp production/src/core/runtime/runtime_tick.cpp
+    production/src/core/venue/venue_symbol_normalizer.cpp production/src/core/config/config.cpp production/src/core/config/config_dotenv.cpp
+    production/src/core/utils/error_codes.cpp production/src/core/utils/order_payload_log.cpp production/src/core/utils/async_logger.cpp
+    production/src/apps/loop/statistics.cpp
+    production/src/infra/seqlock.cpp
+    production/src/infra/cpu_affinity.cpp production/src/infra/tsc_timer.cpp production/src/infra/numa_allocator.cpp
+    uWebSockets-master/uSockets/hft/hft_ws_client.cpp production/src/adapters/common/http/http_client.cpp
+    production/src/adapters/order_event_bus/order_event_bus_core.cpp
+    production/src/trading/registry/symbol_limits_registry.cpp
+    production/src/health/metrics.cpp production/src/health/metrics_exporter.cpp
+    production/src/health/health_check.cpp
+)
+target_include_directories(marketdata_core PUBLIC ${COMMON_INCLUDES})
+target_compile_definitions(marketdata_core PRIVATE LIBUS_USE_ASIO LIBUS_USE_OPENSSL)
+target_link_libraries(marketdata_core PRIVATE ${COMMON_LIBS} usockets)
+hft_apply_optimization_flags(marketdata_core)
 
 # =============================================================================
 # Run Bot
@@ -336,30 +381,38 @@ if(BUILD_RUN_BOT)
         production/src/apps/events/order_handler.cpp
         production/src/apps/events/hft_eval.cpp
         production/src/apps/init/venue_init.cpp production/src/apps/init/startup_reconcile.cpp production/src/apps/init/bootstrap.cpp
+        production/src/apps/init/venue_supervisor.cpp
         production/src/trading/bot/tri_audit.cpp
         production/src/trading/bot/trading_bot.cpp production/src/trading/bot/trading_bot_helpers.cpp production/src/trading/bot/trading_bot_async.cpp
         production/src/trading/planning/arb_coordinator.cpp
         production/src/trading/registry/instrument_registry.cpp production/src/trading/execution/order_executor.cpp
-        production/src/adapters/common/websocket/ws_client.cpp
         production/src/adapters/binance/binance_adapter.cpp production/src/adapters/binance/binance_book_snapshot.cpp
         production/src/adapters/binance/binance_user_stream.cpp production/src/adapters/binance/binance_rest_orders.cpp
         production/src/adapters/binance/prebuilt_order.cpp
         production/src/adapters/kraken/kraken_adapter.cpp production/src/adapters/kraken/kraken_book_snapshot.cpp
         production/src/adapters/kraken/kraken_rest_orders.cpp production/src/adapters/kraken/kraken_exchange_info.cpp
-        production/src/adapters/kraken/kraken_async_orders.cpp
         production/src/adapters/coinbase/coinbase_adapter.cpp production/src/adapters/coinbase/coinbase_exchange_info.cpp
         production/src/adapters/coinbase/coinbase_adapter_trading.cpp
+        production/src/adapters/bybit/bybit_adapter.cpp
+        production/src/adapters/bybit/bybit_rest_orders.cpp
+        production/src/adapters/bybit/bybit_prebuilt.cpp
         production/src/adapters/okx/okx_adapter.cpp production/src/adapters/okx/okx_rest_orders.cpp
-        production/src/adapters/okx/okx_async_orders.cpp production/src/adapters/okx/okx_prebuilt.cpp
+        production/src/adapters/okx/okx_prebuilt.cpp
+        production/src/adapters/gateio/gateio_adapter.cpp
+        production/src/adapters/gateio/gateio_rest_orders.cpp
+        production/src/adapters/kucoin/kucoin_adapter.cpp
+        production/src/adapters/kucoin/kucoin_exchange_info.cpp
+        production/src/adapters/kucoin/kucoin_rest_orders.cpp
         production/src/adapters/okx/okx_ws_input.cpp
-        production/src/adapters/okx/okx_ws_output.cpp
         production/src/adapters/coinbase/coinbase_ws_input.cpp
-        production/src/adapters/coinbase/coinbase_ws_output.cpp
         production/src/adapters/kraken/kraken_ws_input.cpp
-        production/src/adapters/kraken/kraken_ws_output.cpp
+        production/src/adapters/bybit/bybit_ws_input.cpp
+        production/src/adapters/gateio/gateio_ws_input.cpp
+        production/src/adapters/kucoin/kucoin_ws_input.cpp
     )
     target_include_directories(run_bot PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(run_bot PRIVATE engine_v4 ${COMMON_LIBS})
+    target_compile_definitions(run_bot PRIVATE ORDER_SOCKET_EXECUTOR_ONLY)
 
     hft_apply_optimization_flags(run_bot)
     hft_apply_pgo_flags(run_bot)
@@ -433,11 +486,15 @@ if(BUILD_BENCHMARKS)
     target_link_libraries(json_benchmark PRIVATE ${COMMON_LIBS})
     hft_apply_optimization_flags(json_benchmark)
 
+    add_executable(ws_parse_bench bench/adapters/ws_parse_bench.cpp production/src/infra/tsc_timer.cpp)
+    target_include_directories(ws_parse_bench PRIVATE ${COMMON_INCLUDES})
+    target_link_libraries(ws_parse_bench PRIVATE ${COMMON_LIBS})
+    hft_apply_optimization_flags(ws_parse_bench)
+
     add_executable(adapter_benchmark bench/adapters/adapter_benchmark.cpp
         production/src/adapters/binance/binance_adapter.cpp production/src/adapters/binance/binance_book_snapshot.cpp
         production/src/adapters/binance/binance_user_stream.cpp production/src/adapters/binance/binance_rest_orders.cpp
-        production/src/adapters/binance/prebuilt_order.cpp
-        production/src/adapters/common/websocket/ws_client.cpp)
+        production/src/adapters/binance/prebuilt_order.cpp)
     target_include_directories(adapter_benchmark PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(adapter_benchmark PRIVATE engine_v4 ${COMMON_LIBS} pthread)
     hft_apply_optimization_flags(adapter_benchmark)
@@ -467,6 +524,12 @@ if(BUILD_BENCHMARKS)
     target_include_directories(flat_orderbook_bench PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(flat_orderbook_bench PRIVATE pthread)
     hft_apply_optimization_flags(flat_orderbook_bench)
+
+    add_executable(orderbook_core_bench bench/core/orderbook_core_bench.cpp)
+    target_include_directories(orderbook_core_bench PRIVATE ${COMMON_INCLUDES})
+    target_link_libraries(orderbook_core_bench PRIVATE engine_v4 pthread Boost::headers)
+    hft_apply_optimization_flags(orderbook_core_bench)
+    hft_apply_pgo_flags(orderbook_core_bench)
 endif()
 
 # =============================================================================
@@ -493,6 +556,8 @@ if(BUILD_TESTS)
     add_trading_test(depth_simulation_test)
     add_trading_test(depth_fee_bench)
     add_trading_test(exit_logic_test)
+    add_trading_test(order_socket_executor_harness)
+    target_sources(order_socket_executor_harness PRIVATE production/src/trading/execution/order_executor.cpp)
 
     # Infra tests
     add_infra_test(instrument_id_registry_test)
@@ -516,109 +581,32 @@ if(BUILD_TESTS)
     target_include_directories(fast_math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/production/src ${CMAKE_CURRENT_SOURCE_DIR}/production/src/core)
     hft_apply_optimization_flags(fast_math_test)
 
-    # WebSocket tests
-    add_executable(ws_client_test tests/adapters/ws_client_test.cpp production/src/adapters/common/websocket/ws_client.cpp)
-    target_include_directories(ws_client_test PRIVATE ${COMMON_INCLUDES})
-    target_link_libraries(ws_client_test PRIVATE engine_v4 OpenSSL::SSL OpenSSL::Crypto Boost::headers pthread)
-    hft_apply_optimization_flags(ws_client_test)
-
-    add_executable(ws_client_async_test tests/adapters/ws_client_async_test.cpp)
-    target_include_directories(ws_client_async_test PRIVATE ${COMMON_INCLUDES})
-    target_link_libraries(ws_client_async_test PRIVATE engine_v4 OpenSSL::SSL OpenSSL::Crypto Boost::headers pthread)
-    hft_apply_optimization_flags(ws_client_async_test)
-
     # Coinbase fee test
     add_executable(coinbase_fee_test tests/adapters/coinbase_fee_test.cpp)
     target_include_directories(coinbase_fee_test PRIVATE ${COMMON_INCLUDES})
     target_link_libraries(coinbase_fee_test PRIVATE engine_v4 CURL::libcurl OpenSSL::SSL OpenSSL::Crypto pthread)
     hft_apply_optimization_flags(coinbase_fee_test)
 
-    # Individual stream test (tests each exchange separately for freeze debugging)
-    add_executable(individual_stream_test tests/adapters/individual_stream_test.cpp
+    # Connect-all venue test (market data only)
+    add_executable(connect_all_venues_test tests/adapters/connect_all_venues_test.cpp
+        tests/adapters/marketdata_only_stubs.cpp
+        production/src/apps/init/venue_supervisor.cpp
         production/src/adapters/binance/binance_adapter.cpp production/src/adapters/binance/binance_book_snapshot.cpp
-        production/src/adapters/binance/binance_user_stream.cpp production/src/adapters/binance/binance_rest_orders.cpp
+        production/src/adapters/binance/binance_user_stream.cpp
         production/src/adapters/binance/prebuilt_order.cpp
         production/src/adapters/kraken/kraken_adapter.cpp production/src/adapters/kraken/kraken_book_snapshot.cpp
-        production/src/adapters/kraken/kraken_rest_orders.cpp production/src/adapters/kraken/kraken_exchange_info.cpp
-        production/src/adapters/kraken/kraken_async_orders.cpp
+        production/src/adapters/kraken/kraken_exchange_info.cpp
         production/src/adapters/coinbase/coinbase_adapter.cpp production/src/adapters/coinbase/coinbase_exchange_info.cpp
-        production/src/adapters/coinbase/coinbase_adapter_trading.cpp
-        production/src/adapters/bybit/bybit_adapter.cpp
-        production/src/adapters/bybit/bybit_rest_orders.cpp production/src/adapters/bybit/bybit_async_orders.cpp
-        production/src/adapters/bybit/bybit_prebuilt.cpp
-        production/src/adapters/okx/okx_adapter.cpp production/src/adapters/okx/okx_rest_orders.cpp
-        production/src/adapters/okx/okx_async_orders.cpp production/src/adapters/okx/okx_prebuilt.cpp
-        production/src/adapters/gateio/gateio_adapter.cpp
-        production/src/adapters/gateio/gateio_rest_orders.cpp
-        production/src/adapters/kucoin/kucoin_adapter.cpp
-        production/src/adapters/kucoin/kucoin_exchange_info.cpp
-        production/src/adapters/kucoin/kucoin_rest_orders.cpp
+        production/src/adapters/okx/okx_adapter.cpp
+        production/src/adapters/okx/okx_prebuilt.cpp
         production/src/adapters/okx/okx_ws_input.cpp
-        production/src/adapters/okx/okx_ws_output.cpp
         production/src/adapters/coinbase/coinbase_ws_input.cpp
-        production/src/adapters/coinbase/coinbase_ws_output.cpp
         production/src/adapters/kraken/kraken_ws_input.cpp
-        production/src/adapters/kraken/kraken_ws_output.cpp
-        production/src/adapters/bybit/bybit_ws_input.cpp
-        production/src/adapters/bybit/bybit_ws_output.cpp
-        production/src/adapters/gateio/gateio_ws_input.cpp
-        production/src/adapters/gateio/gateio_ws_output.cpp
-        production/src/adapters/kucoin/kucoin_ws_input.cpp
-        production/src/adapters/kucoin/kucoin_ws_output.cpp)
-    target_include_directories(individual_stream_test PRIVATE ${COMMON_INCLUDES})
-    target_link_libraries(individual_stream_test PRIVATE engine_v4 ${COMMON_LIBS} pthread)
-    hft_apply_optimization_flags(individual_stream_test)
-
-    # Multi-stream test (tests multiple exchanges simultaneously for freeze debugging)
-    add_executable(multi_stream_test tests/adapters/multi_stream_test.cpp
-        production/src/adapters/binance/binance_adapter.cpp production/src/adapters/binance/binance_book_snapshot.cpp
-        production/src/adapters/binance/binance_user_stream.cpp production/src/adapters/binance/binance_rest_orders.cpp
-        production/src/adapters/binance/prebuilt_order.cpp
-        production/src/adapters/kraken/kraken_adapter.cpp production/src/adapters/kraken/kraken_book_snapshot.cpp
-        production/src/adapters/kraken/kraken_rest_orders.cpp production/src/adapters/kraken/kraken_exchange_info.cpp
-        production/src/adapters/kraken/kraken_async_orders.cpp
-        production/src/adapters/coinbase/coinbase_adapter.cpp production/src/adapters/coinbase/coinbase_exchange_info.cpp
-        production/src/adapters/coinbase/coinbase_adapter_trading.cpp
-        production/src/adapters/bybit/bybit_adapter.cpp
-        production/src/adapters/bybit/bybit_rest_orders.cpp production/src/adapters/bybit/bybit_async_orders.cpp
-        production/src/adapters/bybit/bybit_prebuilt.cpp
-        production/src/adapters/okx/okx_adapter.cpp production/src/adapters/okx/okx_rest_orders.cpp
-        production/src/adapters/okx/okx_async_orders.cpp production/src/adapters/okx/okx_prebuilt.cpp
-        production/src/adapters/gateio/gateio_adapter.cpp
-        production/src/adapters/gateio/gateio_rest_orders.cpp
-        production/src/adapters/kucoin/kucoin_adapter.cpp
-        production/src/adapters/kucoin/kucoin_exchange_info.cpp
-        production/src/adapters/kucoin/kucoin_rest_orders.cpp
-        production/src/adapters/okx/okx_ws_input.cpp
-        production/src/adapters/okx/okx_ws_output.cpp
-        production/src/adapters/coinbase/coinbase_ws_input.cpp
-        production/src/adapters/coinbase/coinbase_ws_output.cpp
-        production/src/adapters/kraken/kraken_ws_input.cpp
-        production/src/adapters/kraken/kraken_ws_output.cpp
-        production/src/adapters/bybit/bybit_ws_input.cpp
-        production/src/adapters/bybit/bybit_ws_output.cpp
-        production/src/adapters/gateio/gateio_ws_input.cpp
-        production/src/adapters/gateio/gateio_ws_output.cpp
-        production/src/adapters/kucoin/kucoin_ws_input.cpp
-        production/src/adapters/kucoin/kucoin_ws_output.cpp)
-    target_include_directories(multi_stream_test PRIVATE ${COMMON_INCLUDES})
-    target_link_libraries(multi_stream_test PRIVATE engine_v4 ${COMMON_LIBS} pthread)
-    hft_apply_optimization_flags(multi_stream_test)
-
-    # New websocket test (tests adapters/ folder directly)
-    add_executable(new_websocket_test tests/adapters/new_websocket_test.cpp
-        production/src/adapters/coinbase/coinbase_adapter.cpp production/src/adapters/coinbase/coinbase_exchange_info.cpp
-        production/src/adapters/coinbase/coinbase_adapter_trading.cpp
-        production/src/adapters/okx/okx_adapter.cpp production/src/adapters/okx/okx_rest_orders.cpp
-        production/src/adapters/okx/okx_async_orders.cpp production/src/adapters/okx/okx_prebuilt.cpp
-        tests/adapters/binance/binance_ws_input.cpp
-        production/src/adapters/okx/okx_ws_input.cpp
-        production/src/adapters/okx/okx_ws_output.cpp
-        production/src/adapters/coinbase/coinbase_ws_input.cpp
-        production/src/adapters/coinbase/coinbase_ws_output.cpp)
-    target_include_directories(new_websocket_test PRIVATE ${COMMON_INCLUDES})
-    target_link_libraries(new_websocket_test PRIVATE engine_v4 ${COMMON_LIBS} pthread)
-    hft_apply_optimization_flags(new_websocket_test)
+        )
+    target_include_directories(connect_all_venues_test PRIVATE ${COMMON_INCLUDES})
+    target_link_libraries(connect_all_venues_test PRIVATE marketdata_core ${COMMON_LIBS} pthread)
+    target_compile_definitions(connect_all_venues_test PRIVATE MARKETDATA_ONLY)
+    hft_apply_optimization_flags(connect_all_venues_test)
 
     # Simdjson parsing tests (all venues)
     foreach(VENUE kraken bybit okx coinbase gateio kucoin)

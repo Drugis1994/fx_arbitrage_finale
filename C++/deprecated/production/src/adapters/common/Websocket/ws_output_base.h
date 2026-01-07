@@ -1,4 +1,5 @@
 #pragma once
+#error "ws_output_base disabled; OrderSocketExecutor is the only execution path"
 /**
  * ws_output_base.h - CRTP Base for Order Execution Output Handlers
  *
@@ -11,12 +12,14 @@
  * - place_*() thread-safe, responses on io_context thread
  */
 
-#include "websocket/ws_types.h"
+#include "Websocket/ws_types.h"
 #include "core/config/params.h"
+#include "core/utils/thread_utils.h"
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <atomic>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -88,6 +91,13 @@ public:
                 boost::asio::io_context::executor_type>>(ioc_->get_executor());
 
             io_thread_ = std::thread([this]() {
+                if (!config_.thread_name.empty()) {
+                    thread_utils::set_thread_name(config_.thread_name.c_str());
+                } else {
+                    char name[16];
+                    std::snprintf(name, sizeof(name), "wsout_%d", config_.venue_id);
+                    thread_utils::set_thread_name(name);
+                }
                 ioc_->run();
             });
         }
@@ -212,7 +222,7 @@ protected:
         std::string symbol;
         std::string side;
         OrderCallback callback;
-        uint64_t submit_time_ns{0};
+        uint64_t submit_time_cycles{0};
     };
 
     // Optimized 2024-12-31: Uses shared_mutex for better concurrent read performance
@@ -243,7 +253,7 @@ protected:
     // Generate unique request ID
     std::string generate_request_id() {
         uint64_t id = request_counter_.fetch_add(1, std::memory_order_relaxed);
-        return std::to_string(mono_ns_fast()) + "_" + std::to_string(id);
+        return std::to_string(ticks_now_cycles()) + "_" + std::to_string(id);
     }
 
 private:

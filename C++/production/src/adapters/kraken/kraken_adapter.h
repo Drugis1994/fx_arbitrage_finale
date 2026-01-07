@@ -6,15 +6,42 @@
 #include "base_adapter.h"
 #include "auth/hmac_sha512.h"
 #include <simdjson.h>
+#include <vector>
 #include <mutex>
 #include <memory>
 #include <atomic>
-#include "kraken_ws_output.h"
 
 namespace adapter {
 
+constexpr size_t KRAKEN_CHECKSUM_STR_MAX = 32;
+
+struct KrakenChecksumLevel {
+    double price{0.0};
+    double qty{0.0};
+    uint8_t price_len{0};
+    uint8_t qty_len{0};
+    char price_digits[KRAKEN_CHECKSUM_STR_MAX]{};
+    char qty_digits[KRAKEN_CHECKSUM_STR_MAX]{};
+};
+
+struct KrakenChecksumSide {
+    KrakenChecksumLevel levels[params::buffers::ORDERBOOK_CAPACITY]{};
+    uint32_t count{0};
+};
+
+struct KrakenChecksumBook {
+    KrakenChecksumSide bids;
+    KrakenChecksumSide asks;
+    bool have_snapshot{false};
+    bool checksum_verified{false};
+    bool publish_snapshot{false};
+    uint32_t updates_since_checksum{0};
+    uint64_t last_checksum_cycles{0};
+};
+
 class KrakenAdapter : public BaseAdapter<KrakenAdapter> {
 public:
+    int connect_impl(const char** symbols, size_t n_symbols, int channels);
     std::string build_subscribe_payload(const std::vector<std::string>& symbols, int channels);
     int64_t fetch_server_time_ms();
     void handle_ws_message(std::string_view msg);
@@ -32,12 +59,6 @@ public:
     int cancel_order_impl(const char* order_id);
     int get_open_orders_impl(venue_order_t* out, size_t max, size_t* n);
 
-    async_order_t* place_market_async_impl(const char* sym, const char* side, double size,
-                                            on_async_order_cb cb, void* user);
-    async_order_t* place_ioc_async_impl(const char* sym, const char* side, double size, double price,
-                                         on_async_order_cb cb, void* user);
-
-    void init_ws_order_api();
     void on_disconnect();
 
     friend class KrakenWsIn;
@@ -45,18 +66,13 @@ public:
 private:
     mutable std::mutex rest_mutex_;
     int depth_levels_{params::venues::kraken::DEPTH_LEVELS};
+    std::vector<KrakenChecksumBook> checksum_books_;
 
     std::string sign_request(const std::string& uri, const std::string& nonce,
                              const std::string& postdata);
 
     void apply_book_side_bid(flat_book::bids_t& book, simdjson::dom::array arr);
     void apply_book_side_ask(flat_book::asks_t& book, simdjson::dom::array arr);
-
-    // WebSocket Order API (dedicated io_context thread)
-    std::unique_ptr<KrakenWsOut> ws_out_;
-    std::atomic<bool> ws_out_enabled_{false};
-    std::atomic<uint64_t> ws_orders_sent_{0};
-    // ws_orders_fallback now in CommonState (state_.ws_orders_fallback)
 
     bool parse_ws_fill(const std::string& response, const std::string& kr_sym,
                        const char* side, venue_fill_t* out);

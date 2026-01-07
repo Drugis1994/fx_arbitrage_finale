@@ -1,10 +1,12 @@
 #include "binance_ws_api.h"
-#include "../adapters/common/websocket/ws_client_async.h"
+#include "../adapters/common/Websocket/ws_client_async.h"
 #include "../adapters/common/http/http_client.h"
 #include "../adapters/common/parsing/fast_format.h"
 #include "../adapters/common/parsing/fast_parser.h"
+#include "../adapters/common/order_builder.h"
+#include "../adapters/common/utilities/nonce_utils.h"
 #include "config/params.h"
-#include <nlohmann/json.hpp>
+#include "utils/logger.h"
 #include <simdjson.h>
 #include <chrono>
 #include <cmath>
@@ -13,7 +15,6 @@
 #include <unordered_set>
 #include <cctype>
 
-using json = nlohmann::json;
 using namespace simdjson;
 
 // Thread-local simdjson parser for hot path response parsing
@@ -124,89 +125,8 @@ std::string BinanceWsApi::generate_request_id() {
     return std::string(buf, len);
 }
 
-std::string BinanceWsApi::sign_request(const std::string& params, uint64_t timestamp) {
-    // Build query string for signing
-    char ts_buf[params::buffers::TEMP_FORMAT_BUFFER_SMALL];
-    int ts_len = snprintf(ts_buf, sizeof(ts_buf), "timestamp=%llu", (unsigned long long)timestamp);
-    std::string to_sign = params;
-    if (!to_sign.empty()) to_sign += "&";
-    to_sign.append(ts_buf, ts_len);
-    // Use ultra-fast HMAC with IPAD/OPAD pre-computation (~70ns vs ~500ns)
-    return std::string(hmac_signer_.sign_hex(to_sign));
-}
-
-void BinanceWsApi::send_request(const std::string& method,
-                                const std::string& params_json,
-                                bool needs_signature,
-                                OrderCallback cb) {
-    if (!is_connected()) {
-        if (cb) cb(false, "Not connected");
-        return;
-    }
-
-    std::string req_id = generate_request_id();
-    uint64_t ts = now_ms();
-
-    // Build request JSON
-    json req;
-    req["id"] = req_id;
-    req["method"] = method;
-
-    // Parse params and add signature if needed
-    json params = params_json.empty() ? json::object() : json::parse(params_json);
-    params["apiKey"] = api_key_;
-    params["timestamp"] = ts;
-
-    if (needs_signature) {
-        // Build signature string from params
-        std::string sig_str;
-        char num_buf[params::buffers::TEMP_FORMAT_BUFFER_SMALL];
-        for (auto& [key, val] : params.items()) {
-            if (!sig_str.empty()) sig_str += "&";
-            if (val.is_string()) {
-                sig_str += key + "=" + val.get<std::string>();
-            } else if (val.is_number_integer()) {
-                int len = snprintf(num_buf, sizeof(num_buf), "%lld", (long long)val.get<int64_t>());
-                sig_str += key + "=";
-                sig_str.append(num_buf, len);
-            } else if (val.is_number_float()) {
-                sig_str += key + "=" + double_to_string(val.get<double>());
-            }
-        }
-        // Use Ed25519 if available (fastest), otherwise use ultra-fast HMAC
-        std::string signature;
-        if (ed25519_signer_ && ed25519_signer_->is_valid()) {
-            signature = ed25519_signer_->sign(sig_str);
-        } else {
-            signature = std::string(hmac_signer_.sign_hex(sig_str));
-        }
-        params["signature"] = signature;
-    }
-
-    req["params"] = params;
-
-    std::string req_str = req.dump();
-
-    // Track request
-    {
-        std::lock_guard<std::mutex> lock(pending_mtx_);
-        pending_requests_[req_id] = PendingRequest{cb, now_us()};
-    }
-
-    orders_sent_.fetch_add(1, std::memory_order_relaxed);
-
-    // Send via WebSocket
-    ws_client_->send_async(req_str, [this, req_id, cb](bool success) {
-        if (!success) {
-            std::lock_guard<std::mutex> lock(pending_mtx_);
-            pending_requests_.erase(req_id);
-            orders_failed_.fetch_add(1, std::memory_order_relaxed);
-            if (cb) cb(false, "Send failed");
-        }
-    });
-}
-
 void BinanceWsApi::on_message(std::string_view msg) {
+    TRACE_ONCE("ws_api_on_message", "adapter=binance");
     // Use simdjson for fast hot-path parsing (zero-allocation via thread-local buffer)
     auto& parser = get_simdjson_parser();
     auto& ws_buf = fast_json::get_ws_buffer();
@@ -271,6 +191,11 @@ void BinanceWsApi::place_market_order(const std::string& symbol,
                                       const std::string& side,
                                       double quantity,
                                       OrderCallback cb) {
+    if (!is_connected()) {
+        if (cb) cb(false, "Not connected");
+        return;
+    }
+
     // Format quantity according to MARKET_LOT_SIZE filter (or LOT_SIZE as fallback)
     double formatted_qty = format_quantity(symbol, quantity);
 
@@ -290,21 +215,51 @@ void BinanceWsApi::place_market_order(const std::string& symbol,
         }
     }
 
-    json params;
-    params["symbol"] = symbol;
-    params["side"] = side;
-    params["type"] = "MARKET";
-
     // Use appropriate precision
     int precision = (meta && meta->qty_precision > 0)
                         ? meta->qty_precision
                         : params::buffers::DEFAULT_QTY_PRECISION;
-    params["quantity"] = double_to_string(formatted_qty, precision);
+    std::string qty_str = double_to_string(formatted_qty, precision);
 
     fprintf(stderr, "BinanceWsApi: MARKET %s %s qty=%.8f (formatted=%.8f, precision=%d)\n",
             side.c_str(), symbol.c_str(), quantity, formatted_qty, precision);
 
-    send_request("order.place", params.dump(), true, cb);
+    char client_id[17];
+    adapter::generate_client_order_id(client_id);
+
+    uint64_t ts = now_ms();
+    char prehash_buf[params::buffers::SIGN_BUFFER_SIZE];
+    auto prehash = order_build::binance::market_order_prehash(
+        prehash_buf, sizeof(prehash_buf),
+        api_key_, client_id, qty_str, side, symbol, ts);
+
+    std::string signature;
+    if (ed25519_signer_ && ed25519_signer_->is_valid()) {
+        signature = ed25519_signer_->sign(std::string(prehash));
+    } else {
+        signature = std::string(hmac_signer_.sign_hex(prehash));
+    }
+
+    std::string req_id = generate_request_id();
+    std::string_view req_sv = order_build::binance::market_order(
+        req_id, symbol, side, qty_str, api_key_, client_id, ts, signature);
+    std::string req_str(req_sv);
+
+    {
+        std::lock_guard<std::mutex> lock(pending_mtx_);
+        pending_requests_[req_id] = PendingRequest{cb, now_us()};
+    }
+
+    orders_sent_.fetch_add(1, std::memory_order_relaxed);
+
+    ws_client_->send_async(req_str, [this, req_id, cb](bool success) {
+        if (!success) {
+            std::lock_guard<std::mutex> lock(pending_mtx_);
+            pending_requests_.erase(req_id);
+            orders_failed_.fetch_add(1, std::memory_order_relaxed);
+            if (cb) cb(false, "Send failed");
+        }
+    });
 }
 
 // =============================================================================
@@ -340,72 +295,72 @@ bool BinanceWsApi::load_exchange_info(const std::vector<std::string>& symbols) {
         std::chrono::steady_clock::now() - start).count();
     fprintf(stderr, "BinanceWsApi: HTTP request completed in %lldms\n", (long long)elapsed);
 
-    try {
-        auto j = json::parse(resp.body);
-        if (!j.contains("symbols")) {
-            fprintf(stderr, "BinanceWsApi: exchangeInfo missing 'symbols'\n");
-            return false;
-        }
-
-        // Build set of wanted symbols (uppercase, no slash)
-        std::unordered_set<std::string> wanted;
-        for (const auto& sym : symbols) {
-            std::string upper;
-            for (char c : sym) {
-                if (c != '/') upper += (char)std::toupper(c);
-            }
-            wanted.insert(upper);
-        }
-
-        std::lock_guard<std::mutex> lock(meta_mtx_);
-        size_t loaded = 0;
-
-        for (const auto& sym_info : j["symbols"]) {
-            if (!sym_info.contains("symbol")) continue;
-            std::string sym = sym_info["symbol"].get<std::string>();
-
-            // If specific symbols requested, filter
-            if (!wanted.empty() && wanted.find(sym) == wanted.end()) continue;
-
-            SymbolMeta meta;
-
-            // Parse filters
-            if (sym_info.contains("filters")) {
-                for (const auto& f : sym_info["filters"]) {
-                    if (!f.contains("filterType")) continue;
-                    std::string ft = f["filterType"].get<std::string>();
-
-                    if (ft == "LOT_SIZE") {
-                        meta.min_qty = std::stod(f["minQty"].get<std::string>());
-                        meta.max_qty = std::stod(f["maxQty"].get<std::string>());
-                        meta.step_size = std::stod(f["stepSize"].get<std::string>());
-                        meta.qty_precision = count_decimals(meta.step_size);
-                    } else if (ft == "MARKET_LOT_SIZE") {
-                        meta.market_min_qty = std::stod(f["minQty"].get<std::string>());
-                        meta.market_max_qty = std::stod(f["maxQty"].get<std::string>());
-                        meta.market_step_size = std::stod(f["stepSize"].get<std::string>());
-                    } else if (ft == "PRICE_FILTER") {
-                        meta.price_tick = std::stod(f["tickSize"].get<std::string>());
-                        meta.price_precision = count_decimals(meta.price_tick);
-                    } else if (ft == "NOTIONAL" || ft == "MIN_NOTIONAL") {
-                        if (f.contains("minNotional")) {
-                            meta.min_notional = std::stod(f["minNotional"].get<std::string>());
-                        }
-                    }
-                }
-            }
-
-            symbol_meta_[sym] = meta;
-            loaded++;
-        }
-
-        fprintf(stderr, "BinanceWsApi: loaded metadata for %zu symbols\n", loaded);
-        return true;
-
-    } catch (const std::exception& e) {
-        fprintf(stderr, "BinanceWsApi: exchangeInfo parse error: %s\n", e.what());
+    auto& parser = fast_json::get_dom_parser();
+    simdjson::padded_string padded(resp.body);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc)) {
+        fprintf(stderr, "BinanceWsApi: exchangeInfo parse error\n");
         return false;
     }
+
+    simdjson::dom::array symbols_arr;
+    if (doc["symbols"].get_array().get(symbols_arr)) {
+        fprintf(stderr, "BinanceWsApi: exchangeInfo missing 'symbols'\n");
+        return false;
+    }
+
+    // Build set of wanted symbols (uppercase, no slash)
+    std::unordered_set<std::string> wanted;
+    for (const auto& sym : symbols) {
+        std::string upper;
+        for (char c : sym) {
+            if (c != '/') upper += (char)std::toupper(c);
+        }
+        wanted.insert(upper);
+    }
+
+    std::lock_guard<std::mutex> lock(meta_mtx_);
+    size_t loaded = 0;
+
+    for (simdjson::dom::element sym_info : symbols_arr) {
+        std::string_view sym_sv;
+        if (sym_info["symbol"].get_string().get(sym_sv)) continue;
+        std::string sym(sym_sv);
+
+        if (!wanted.empty() && wanted.find(sym) == wanted.end()) continue;
+
+        SymbolMeta meta;
+
+        simdjson::dom::array filters;
+        if (!sym_info["filters"].get_array().get(filters)) {
+            for (simdjson::dom::element f : filters) {
+                std::string_view ft_sv;
+                if (f["filterType"].get_string().get(ft_sv)) continue;
+
+                if (ft_sv == "LOT_SIZE") {
+                    meta.min_qty = fast_json::dom_get_double_str(f, "minQty");
+                    meta.max_qty = fast_json::dom_get_double_str(f, "maxQty");
+                    meta.step_size = fast_json::dom_get_double_str(f, "stepSize");
+                    meta.qty_precision = count_decimals(meta.step_size);
+                } else if (ft_sv == "MARKET_LOT_SIZE") {
+                    meta.market_min_qty = fast_json::dom_get_double_str(f, "minQty");
+                    meta.market_max_qty = fast_json::dom_get_double_str(f, "maxQty");
+                    meta.market_step_size = fast_json::dom_get_double_str(f, "stepSize");
+                } else if (ft_sv == "PRICE_FILTER") {
+                    meta.price_tick = fast_json::dom_get_double_str(f, "tickSize");
+                    meta.price_precision = count_decimals(meta.price_tick);
+                } else if (ft_sv == "NOTIONAL" || ft_sv == "MIN_NOTIONAL") {
+                    meta.min_notional = fast_json::dom_get_double_str(f, "minNotional");
+                }
+            }
+        }
+
+        symbol_meta_[sym] = meta;
+        loaded++;
+    }
+
+    fprintf(stderr, "BinanceWsApi: loaded metadata for %zu symbols\n", loaded);
+    return true;
 }
 
 const BinanceWsApi::SymbolMeta* BinanceWsApi::get_symbol_meta(const std::string& symbol) const {

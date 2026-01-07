@@ -1,15 +1,13 @@
 #include "kraken_ws_api.h"
-#include "../adapters/common/websocket/ws_client_async.h"
+#include "../adapters/common/Websocket/ws_client_async.h"
 #include "../adapters/common/http/http_client.h"
 #include "../adapters/common/auth/hmac_sha512.h"
 #include "../adapters/common/parsing/fast_parser.h"
 #include "utils/logger.h"
 #include "config/params.h"
-#include <nlohmann/json.hpp>
 #include <simdjson.h>
 #include <chrono>
 
-using json = nlohmann::json;
 using namespace simdjson;
 
 // Thread-local simdjson parser for hot path response parsing
@@ -87,26 +85,47 @@ bool KrakenWsApi::fetch_ws_token() {
         return false;
     }
 
-    try {
-        auto j = json::parse(resp.body);
-        if (j.contains("error") && !j["error"].empty()) {
-            std::string err = j["error"][0].get<std::string>();
-            log_event("kraken_ws_api", "token_error", "%s", err.c_str());
-            return false;
-        }
-        if (j.contains("result") && j["result"].contains("token")) {
-            std::lock_guard<std::mutex> lock(token_mtx_);
-            ws_token_ = j["result"]["token"].get<std::string>();
-            // Token valid for 15 minutes
-            token_expire_time_ms_ = now_ms() + params::venues::kraken::TOKEN_EXPIRE_SEC * params::timing::MS_PER_SEC;
-            log_event("kraken_ws_api", "token_fetched", "expires_in=%ds", params::venues::kraken::TOKEN_EXPIRE_SEC);
-            return true;
-        }
-    } catch (const std::exception& e) {
-        log_event("kraken_ws_api", "token_parse_error", "%s", e.what());
+    auto& parser = fast_json::get_dom_parser();
+    simdjson::padded_string padded(resp.body);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc)) {
+        log_event("kraken_ws_api", "token_parse_error", "invalid JSON");
+        return false;
     }
 
-    return false;
+    simdjson::dom::array err_arr;
+    if (!doc["error"].get_array().get(err_arr)) {
+        auto it = err_arr.begin();
+        if (it != err_arr.end()) {
+            std::string_view err_sv;
+            if (!(*it).get_string().get(err_sv)) {
+                log_event("kraken_ws_api", "token_error", "%.*s", (int)err_sv.size(), err_sv.data());
+            } else {
+                log_event("kraken_ws_api", "token_error", "unknown error");
+            }
+            return false;
+        }
+    }
+
+    simdjson::dom::element result;
+    if (doc["result"].get(result)) {
+        log_event("kraken_ws_api", "token_parse_error", "missing result");
+        return false;
+    }
+
+    std::string_view token;
+    if (result["token"].get_string().get(token)) {
+        log_event("kraken_ws_api", "token_parse_error", "missing token");
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(token_mtx_);
+        ws_token_.assign(token.data(), token.size());
+        token_expire_time_ms_ = now_ms() + params::venues::kraken::TOKEN_EXPIRE_SEC * params::timing::MS_PER_SEC;
+    }
+    log_event("kraken_ws_api", "token_fetched", "expires_in=%ds", params::venues::kraken::TOKEN_EXPIRE_SEC);
+    return true;
 }
 
 void KrakenWsApi::schedule_token_refresh() {
@@ -169,6 +188,8 @@ void KrakenWsApi::connect() {
     ws_client_->set_venue_id(venue_id_);
     ws_client_->set_ping_interval(params::venues::kraken::WS_PING_SEC);
     ws_client_->set_max_retries(params::venues::kraken::WS_API_MAX_RETRIES);  // Infinite retries
+    ws_client_->set_origin_header("https://www.kraken.com");
+    ws_client_->set_host_header("ws-auth.kraken.com");
     ws_client_->start();
     connected_.store(true, std::memory_order_relaxed);
     authenticated_.store(true, std::memory_order_relaxed);  // Token-based auth, no WS handshake needed
@@ -251,27 +272,41 @@ void KrakenWsApi::send_order_request(const std::string& order_type,
     std::string req_id = generate_request_id();
 
     // Build Kraken v2 add_order request
-    json req;
-    req["method"] = "add_order";
-    req["req_id"] = std::stoull(req_id);
-
-    json params;
-    params["order_type"] = order_type;  // "limit" for IOC
-    params["side"] = side;              // "buy" or "sell"
-    params["order_qty"] = double_to_string(quantity);
-    params["symbol"] = symbol;          // "BTC/USD" format
-    params["token"] = token;
-
+    std::string qty_str = double_to_string(quantity);
+    std::string price_str;
     if (price > 0.0) {
-        params["limit_price"] = double_to_string(price);
+        price_str = double_to_string(price);
+    }
+
+    std::string req_str;
+    req_str.reserve(192 + token.size() + symbol.size() + qty_str.size() + price_str.size());
+    req_str += R"({"method":"add_order","req_id":)";
+    req_str += req_id;
+    req_str += R"(,"params":{"order_type":")";
+    req_str += order_type;
+    req_str += R"(","side":")";
+    req_str += side;
+    req_str += R"(","order_qty":")";
+    req_str += qty_str;
+    req_str += R"(","symbol":")";
+    req_str += symbol;
+    req_str += R"(","token":")";
+    req_str += token;
+    req_str += '"';
+
+    if (!price_str.empty()) {
+        req_str += R"(,"limit_price":")";
+        req_str += price_str;
+        req_str += '"';
     }
 
     if (!time_in_force.empty()) {
-        params["time_in_force"] = time_in_force;  // "ioc"
+        req_str += R"(,"time_in_force":")";
+        req_str += time_in_force;
+        req_str += '"';
     }
 
-    req["params"] = params;
-    std::string req_str = req.dump();
+    req_str += "}}";
 
     // Track request
     {
@@ -311,6 +346,7 @@ void KrakenWsApi::place_market_order(const std::string& symbol,
 }
 
 void KrakenWsApi::on_message(std::string_view msg) {
+    TRACE_ONCE("ws_api_on_message", "adapter=kraken");
     // Parse response with simdjson (zero-allocation via thread-local buffer)
     auto& parser = get_simdjson_parser();
     auto& ws_buf = fast_json::get_ws_buffer();

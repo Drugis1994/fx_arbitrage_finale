@@ -7,21 +7,18 @@
 #include "http/http_client.h"
 #include "parsing/fast_parser.h"
 #include "parsing/fast_format.h"
-#include "parsing/json_helpers.h"
+#include "parsing/simdjson_helpers.h"
 #include "http/http_helpers.h"
 #include "http/rest_helpers.h"
 #include "order_event_bus.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
+#include "utils/ticks.h"
 #include "utils/units.h"
+#include "core/utils/thread_utils.h"
 #include "core/config/params.h"
 #include "./coinbase_ws_input.h"
-#include "./coinbase_ws_output.h"
-#include <nlohmann/json.hpp>
-#include <random>
 #include <unordered_set>
-
-using json = nlohmann::json;
 
 namespace adapter {
 
@@ -45,39 +42,24 @@ DEFINE_ADAPTER_TRAMPOLINES(CoinbaseAdapter, coinbase)
 // Helper Functions
 // =============================================================================
 
-static std::string generate_nonce() {
-    static constexpr char kHexChars[] = "0123456789abcdef";
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    constexpr size_t kHexCharsLen = sizeof(kHexChars) - 1;
-    std::uniform_int_distribution<size_t> dis(0, kHexCharsLen - 1);
-    constexpr size_t kNonceLen = params::buffers::UUID_HEX_LENGTH;
-    char buf[params::buffers::UUID_BUFFER_SIZE];
-    for (size_t i = 0; i < kNonceLen; ++i) {
-        buf[i] = kHexChars[dis(gen)];
-    }
-    buf[kNonceLen] = '\0';
-    return std::string(buf, kNonceLen);
-}
-
 static bool url_matches_prefix(const std::string& url, const char* expected_prefix) {
     return !url.empty() && url.rfind(expected_prefix, 0) == 0;
 }
 
-static bool parse_json_double_field(const json& obj, const char* key, double* out) {
-    if (!obj.contains(key)) return false;
-    const auto& val = obj.at(key);
-    try {
-        if (val.is_string()) {
-            *out = std::stod(val.get<std::string>());
+static bool parse_json_double_field(simdjson::dom::element& obj, const char* key, double* out) {
+    simdjson::dom::element field;
+    if (obj[key].get(field)) return false;
+    double val = 0.0;
+    if (!field.get_double().get(val)) {
+        *out = val;
+        return true;
+    }
+    std::string_view sv;
+    if (!field.get_string().get(sv)) {
+        if (fast_parse::parse_double(sv, val)) {
+            *out = val;
             return true;
         }
-        if (val.is_number_float() || val.is_number_integer()) {
-            *out = val.get<double>();
-            return true;
-        }
-    } catch (...) {
-        return false;
     }
     return false;
 }
@@ -133,6 +115,8 @@ void CoinbaseAdapter::init_extra_state(const venue_config_t* cfg) {
     constexpr const char* kCdpWs = "wss://advanced-trade-ws.coinbase.com";
     constexpr const char* kCdpWsUser = "wss://advanced-trade-ws-user.coinbase.com";
 
+    pending_order_timeout_cycles_ = ticks_ns_to_cycles(params::timing::ORDER_TIMEOUT_NS);
+
     auto apply_urls = [&](const char* rest, const char* ws, const char* mode) {
         bool rest_mismatch = !url_matches_prefix(state_.rest_url, rest);
         bool ws_mismatch = !url_matches_prefix(state_.ws_url, ws);
@@ -177,38 +161,39 @@ void CoinbaseAdapter::init_extra_state(const venue_config_t* cfg) {
 void CoinbaseAdapter::configure_ws_client(WsClientAsync& client) {
     // Coinbase unauth WS messages are limited to 8/sec per IP
     client.set_sub_delay_ms(params::network::COINBASE_SUB_DELAY_MS);
+
+    const char* dbg = std::getenv("COINBASE_WS_DEBUG");
+    if (dbg && *dbg && std::strcmp(dbg, "0") != 0) {
+        int frames = 3;
+        if (const char* env_frames = std::getenv("COINBASE_WS_DEBUG_FRAMES")) {
+            int parsed = std::atoi(env_frames);
+            if (parsed > 0) frames = parsed;
+        }
+        ws_debug_enabled_ = true;
+        ws_debug_frames_left_ = frames;
+        ws_debug_frames_total_ = frames;
+        client.set_debug_subscribe(true);
+        client.set_debug_frames(frames);
+        fprintf(stderr, "coinbase ws_debug: enabled frames=%d\n", frames);
+    } else {
+        ws_debug_enabled_ = false;
+        ws_debug_frames_left_ = 0;
+        ws_debug_frames_total_ = 0;
+    }
 }
 
 int CoinbaseAdapter::connect_impl(const char** symbols, size_t n_symbols, int channels) {
     int rc = BaseAdapter<CoinbaseAdapter>::connect_impl(symbols, n_symbols, channels);
     if (rc != 0) return rc;
 
-    if (ec_key_) {
-        start_rest_order_worker();
+    if ((channels & CHANNEL_ORDERS) != 0) {
+        log_event("coinbase", "user_ws_skip", "user channel disabled");
     }
-
-    if ((channels & CHANNEL_ORDERS) == 0) {
-        log_event("coinbase", "user_ws_skip", "CHANNEL_ORDERS not set");
-        return rc;
-    }
-    if (state_.api_key.empty() || !ec_key_) {
-        log_event("coinbase", "user_ws_skip", "missing CDP credentials");
-        return rc;
-    }
-
-    std::vector<std::string> sym_list;
-    sym_list.reserve(n_symbols);
-    for (size_t i = 0; i < n_symbols; ++i) {
-        sym_list.push_back(symbols[i]);
-    }
-
-    start_user_ws(sym_list);
     return rc;
 }
 
 void CoinbaseAdapter::on_disconnect() {
     stop_user_ws();
-    stop_rest_order_worker();
 }
 
 // =============================================================================
@@ -218,6 +203,24 @@ void CoinbaseAdapter::on_disconnect() {
 std::string CoinbaseAdapter::create_jwt(const std::string& method, const std::string& path) {
     if (!ec_key_) return "";
     return auth::create_cdp_jwt(ec_key_, state_.api_key, state_.rest_url, method, path);
+}
+
+static std::string build_json_array(const std::vector<std::string>& items) {
+    size_t total = 2;  // []
+    for (const auto& item : items) {
+        total += item.size() + 3;  // quotes + comma
+    }
+    std::string out;
+    out.reserve(total);
+    out.push_back('[');
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out.push_back('"');
+        out.append(items[i]);
+        out.push_back('"');
+    }
+    out.push_back(']');
+    return out;
 }
 
 // =============================================================================
@@ -230,34 +233,57 @@ std::string CoinbaseAdapter::build_subscribe_payload(const std::vector<std::stri
         product_ids.push_back(symbol_to_venue(sym));
     }
 
-    const size_t kMaxProductsPerMsg = params::buffers::COINBASE_BATCH_SIZE;
-    std::vector<std::vector<std::string>> chunks;
-    for (size_t i = 0; i < product_ids.size(); i += kMaxProductsPerMsg) {
-        size_t end = i + kMaxProductsPerMsg;
-        if (end > product_ids.size()) end = product_ids.size();
-        chunks.emplace_back(product_ids.begin() + i, product_ids.begin() + end);
-    }
+    auto make_chunks = [&](size_t batch_size) {
+        std::vector<std::vector<std::string>> chunks;
+        if (batch_size == 0) return chunks;
+        for (size_t i = 0; i < product_ids.size(); i += batch_size) {
+            size_t end = i + batch_size;
+            if (end > product_ids.size()) end = product_ids.size();
+            chunks.emplace_back(product_ids.begin() + i, product_ids.begin() + end);
+        }
+        return chunks;
+    };
+
+    auto chunks = make_chunks(params::venues::coinbase::SUBSCRIBE_BATCH);
+    auto depth_chunks = make_chunks(params::venues::coinbase::DEPTH_SUBSCRIBE_BATCH);
 
     // CDP Advanced Trade subscription - need multiple subscribe messages
     // First: heartbeats channel (REQUIRED to keep connection alive!)
-    auto make_sub = [&](const char* channel, const std::vector<std::string>& ids) {
-        json sub;
-        sub["type"] = "subscribe";
-        sub["product_ids"] = ids;
-        sub["channel"] = channel;
+    auto make_sub = [&](const char* channel, const std::string& ids_json) {
         std::string jwt = create_jwt("", "");
+        std::string msg;
+        msg.reserve(64 + ids_json.size() + (jwt.empty() ? 0 : jwt.size()));
+        msg += R"({"type":"subscribe","product_ids":)";
+        msg += ids_json;
+        msg += R"(,"channel":")";
+        msg += channel;
+        msg += '"';
         if (!jwt.empty()) {
-            sub["jwt"] = jwt;
+            msg += R"(,"jwt":")";
+            msg += jwt;
+            msg += '"';
         }
-        return sub.dump();
+        msg += '}';
+        return msg;
     };
 
     std::vector<std::string> messages;
+    bool non_depth = (channels & (CHANNEL_QUOTES | CHANNEL_TRADES)) != 0;
     for (const auto& ids : chunks) {
-        messages.push_back(make_sub("heartbeats", ids));
-        if (channels & CHANNEL_QUOTES) messages.push_back(make_sub("ticker", ids));
-        if (channels & CHANNEL_TRADES) messages.push_back(make_sub("market_trades", ids));
-        if (channels & CHANNEL_DEPTH) messages.push_back(make_sub("l2_data", ids));
+        std::string ids_json = build_json_array(ids);
+        messages.push_back(make_sub("heartbeats", ids_json));
+        if (channels & CHANNEL_QUOTES) messages.push_back(make_sub("ticker", ids_json));
+        if (channels & CHANNEL_TRADES) messages.push_back(make_sub("market_trades", ids_json));
+    }
+    if (channels & CHANNEL_DEPTH) {
+        const auto& depth_ids = depth_chunks.empty() ? chunks : depth_chunks;
+        for (const auto& ids : depth_ids) {
+            std::string ids_json = build_json_array(ids);
+            if (!non_depth) {
+                messages.push_back(make_sub("heartbeats", ids_json));
+            }
+            messages.push_back(make_sub("l2_data", ids_json));
+        }
     }
 
     std::string result;
@@ -281,31 +307,40 @@ std::string CoinbaseAdapter::build_user_subscribe_payload(const std::vector<std:
         product_ids.push_back(symbol_to_venue(sym));
     }
 
-    json hb;
-    hb["type"] = "subscribe";
-    hb["channel"] = "heartbeats";
-    hb["jwt"] = jwt;
+    std::string hb;
+    hb.reserve(64 + jwt.size());
+    hb += R"({"type":"subscribe","channel":"heartbeats","jwt":")";
+    hb += jwt;
+    hb += "\"}";
 
-    json user;
-    user["type"] = "subscribe";
-    user["channel"] = "user";
+    std::string user;
+    user.reserve(64 + jwt.size() + (product_ids.empty() ? 0 : 32));
+    user += R"({"type":"subscribe","channel":"user")";
     if (!product_ids.empty()) {
-        user["product_ids"] = product_ids;
+        user += R"(,"product_ids":)";
+        user += build_json_array(product_ids);
     }
-    user["jwt"] = jwt;
+    user += R"(,"jwt":")";
+    user += jwt;
+    user += "\"}";
 
-    std::string result = hb.dump();
+    std::string result = hb;
     result += '\n';
-    result += user.dump();
+    result += user;
     return result;
 }
 
 void CoinbaseAdapter::start_user_ws(const std::vector<std::string>& symbols) {
-    CoinbaseWsOut::start(*this, symbols);
+    (void)symbols;
+    user_ws_running_.store(false, std::memory_order_relaxed);
+    user_ws_connected_.store(false, std::memory_order_relaxed);
+    user_ws_ever_connected_.store(false, std::memory_order_relaxed);
+    log_event("coinbase", "user_ws_disabled", "user channel disabled");
 }
 
 void CoinbaseAdapter::stop_user_ws() {
-    CoinbaseWsOut::stop(*this);
+    user_ws_running_.store(false, std::memory_order_relaxed);
+    user_ws_connected_.store(false, std::memory_order_relaxed);
 }
 
 // =============================================================================
@@ -346,7 +381,7 @@ void CoinbaseAdapter::stop_rest_order_worker() {
             }
         }
         if (!found || !pending.order) continue;
-        pending.order->complete_time_ns = tsc_cycles();
+        pending.order->complete_time_cycles = tsc_cycles();
         pending.order->error_msg = "Order queue stopped";
         async_order_status_update(pending.order, ASYNC_ORDER_REJECTED);
         if (pending.callback) {
@@ -406,58 +441,72 @@ CoinbaseAdapter::RestOrderResponse CoinbaseAdapter::submit_cdp_order(RestOrderTy
         return result;
     }
 
-    auto j = json_helpers::try_parse(resp.body);
-    if (!j) {
+    auto& parser = fast_json::get_dom_parser();
+    simdjson::padded_string padded(resp.body);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc)) {
         result.error_msg = "order response parse failed";
         return result;
     }
 
-    if (j->contains("error_response")) {
-        auto& err = (*j)["error_response"];
-        if (err.contains("message")) {
-            result.error_msg = err["message"].get<std::string>();
+    simdjson::dom::element err;
+    if (!doc["error_response"].get(err)) {
+        std::string_view msg_sv;
+        if (!err["message"].get_string().get(msg_sv)) {
+            result.error_msg = std::string(msg_sv);
         } else {
             result.error_msg = "order error_response";
         }
         return result;
     }
 
-    const json* payload = nullptr;
-    if (j->contains("success_response")) {
-        payload = &(*j)["success_response"];
-    } else if (j->contains("order")) {
-        payload = &(*j)["order"];
-    } else {
-        payload = &(*j);
+    simdjson::dom::element payload = doc;
+    simdjson::dom::element temp;
+    if (!doc["success_response"].get(temp)) {
+        payload = temp;
+    } else if (!doc["order"].get(temp)) {
+        payload = temp;
     }
 
-    if (payload->contains("order_id")) {
-        const auto& oid = (*payload)["order_id"];
-        if (oid.is_string()) {
-            result.order_id = oid.get<std::string>();
-        } else if (oid.is_number_integer()) {
-            result.order_id = std::string(fast_fmt::i64(oid.get<int64_t>()));
-        }
-    } else if (payload->contains("orderId")) {
-        const auto& oid = (*payload)["orderId"];
-        if (oid.is_string()) {
-            result.order_id = oid.get<std::string>();
-        } else if (oid.is_number_integer()) {
-            result.order_id = std::string(fast_fmt::i64(oid.get<int64_t>()));
+    {
+        auto oid = payload["order_id"];
+        if (!oid.error()) {
+            std::string_view sv;
+            if (!oid.get_string().get(sv)) {
+                result.order_id = std::string(sv);
+            } else {
+                int64_t id = 0;
+                if (!oid.get_int64().get(id)) {
+                    result.order_id = std::string(fast_fmt::i64(id));
+                }
+            }
+        } else {
+            oid = payload["orderId"];
+            if (!oid.error()) {
+                std::string_view sv;
+                if (!oid.get_string().get(sv)) {
+                    result.order_id = std::string(sv);
+                } else {
+                    int64_t id = 0;
+                    if (!oid.get_int64().get(id)) {
+                        result.order_id = std::string(fast_fmt::i64(id));
+                    }
+                }
+            }
         }
     }
 
     double filled_size = 0.0;
     double avg_price = 0.0;
     double filled_value = 0.0;
-    bool have_filled_size = parse_json_double_field(*payload, "filled_size", &filled_size) ||
-                            parse_json_double_field(*payload, "total_filled_size", &filled_size) ||
-                            parse_json_double_field(*payload, "cumulative_quantity", &filled_size);
-    bool have_avg_price = parse_json_double_field(*payload, "average_filled_price", &avg_price) ||
-                          parse_json_double_field(*payload, "avg_price", &avg_price) ||
-                          parse_json_double_field(*payload, "average_price", &avg_price);
-    bool have_filled_value = parse_json_double_field(*payload, "filled_value", &filled_value) ||
-                             parse_json_double_field(*payload, "filled_notional", &filled_value);
+    bool have_filled_size = parse_json_double_field(payload, "filled_size", &filled_size) ||
+                            parse_json_double_field(payload, "total_filled_size", &filled_size) ||
+                            parse_json_double_field(payload, "cumulative_quantity", &filled_size);
+    bool have_avg_price = parse_json_double_field(payload, "average_filled_price", &avg_price) ||
+                          parse_json_double_field(payload, "avg_price", &avg_price) ||
+                          parse_json_double_field(payload, "average_price", &avg_price);
+    bool have_filled_value = parse_json_double_field(payload, "filled_value", &filled_value) ||
+                             parse_json_double_field(payload, "filled_notional", &filled_value);
 
     if (have_filled_size) {
         result.filled_size = filled_size;
@@ -474,6 +523,7 @@ CoinbaseAdapter::RestOrderResponse CoinbaseAdapter::submit_cdp_order(RestOrderTy
 }
 
 void CoinbaseAdapter::rest_order_worker() {
+    thread_utils::set_thread_name("cb_rest");
     for (;;) {
         RestOrderTask task;
         {
@@ -514,7 +564,7 @@ void CoinbaseAdapter::rest_order_worker() {
         }
 
         if (!resp.ok) {
-            pending.order->complete_time_ns = tsc_cycles();
+            pending.order->complete_time_cycles = tsc_cycles();
             pending.order->error_msg = "REST order failed";
             async_order_status_update(pending.order, ASYNC_ORDER_REJECTED);
             log_event("coinbase", "async_reject", "client_id=%s err=%s",
@@ -524,7 +574,7 @@ void CoinbaseAdapter::rest_order_worker() {
         }
 
         if (resp.have_fill) {
-            pending.order->complete_time_ns = tsc_cycles();
+            pending.order->complete_time_cycles = tsc_cycles();
             pending.order->fill.venue_id = state_.venue_id;
             if (!resp.order_id.empty()) {
                 rest_helpers::safe_strcpy(pending.order->fill.order_id, resp.order_id);
@@ -533,14 +583,14 @@ void CoinbaseAdapter::rest_order_worker() {
             rest_helpers::safe_strcpy(pending.order->fill.side, pending.side);
             pending.order->fill.size = resp.filled_size > 0.0 ? resp.filled_size : pending.qty;
             pending.order->fill.price = resp.avg_price > 0.0 ? resp.avg_price : pending.ref_price;
-            pending.order->fill.ts_local = tsc_cycles();
+            pending.order->fill.ts_local_cycles = tsc_cycles();
             async_order_status_update(pending.order, ASYNC_ORDER_FILLED);
             if (pending.callback) pending.callback(pending.order, pending.user);
             continue;
         }
 
         if (!user_ws_connected_.load(std::memory_order_relaxed)) {
-            pending.order->complete_time_ns = tsc_cycles();
+            pending.order->complete_time_cycles = tsc_cycles();
             pending.order->error_msg = "No user WS for fill confirmation";
             async_order_status_update(pending.order, ASYNC_ORDER_REJECTED);
             log_event("coinbase", "async_reject", "client_id=%s no user ws", task.client_order_id.c_str());
@@ -573,6 +623,7 @@ void CoinbaseAdapter::handle_ws_message(std::string_view msg) {
 venue_stream_t* coinbase_stream_create(const venue_config_t* cfg) {
     using namespace adapter;
 
+    TRACE_ONCE("adapter_create", "adapter=coinbase");
     auto* stream = create_adapter_stream<CoinbaseAdapter>(cfg, "coinbase");
     WIRE_ADAPTER_INTERFACE(stream, CoinbaseAdapter, coinbase);
 

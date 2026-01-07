@@ -1,17 +1,31 @@
 #include "coinbase_ws_input.h"
-#include "coinbase_ws_output.h"
 #include "coinbase_adapter.h"
 #include "parsing/fast_parser.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 
+#include <cstdio>
 #include <simdjson.h>
 
 using namespace simdjson;
 
 namespace adapter {
 
+namespace {
+
+std::string truncate_one_line(std::string_view s, size_t max_len) {
+    if (s.size() <= max_len) return std::string(s);
+    std::string out(s.substr(0, max_len));
+    for (char& c : out) {
+        if (c == '\n' || c == '\r') c = ' ';
+    }
+    return out;
+}
+
+} // namespace
+
 void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& doc) {
+    const uint64_t now_cycles = tsc_cycles();
     std::string_view type_sv;
     auto type_result = doc["type"];
     if (!type_result.error() && type_result.is_string()) [[likely]] {
@@ -32,15 +46,29 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
                     }
                 }
             }
-            log_event("coinbase", "sub_ack", "type=subscriptions channels=%zu products=%zu",
-                      channel_count, product_count);
+            if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+                log_event("coinbase", "sub_ack", "type=subscriptions channels=%zu products=%zu",
+                          channel_count, product_count);
+            }
+            if (adapter.ws_debug_enabled_) {
+                std::fprintf(stderr,
+                             "[coinbase-ws-debug] sub_ack channels=%zu products=%zu\n",
+                             channel_count, product_count);
+            }
             return;
         }
         if (type_sv == "error") [[unlikely]] {
             std::string_view msg_sv;
             if (doc["message"].get_string().get(msg_sv)) msg_sv = std::string_view{};
-            log_event("coinbase", "sub_error", "msg=%.*s",
-                      (int)msg_sv.size(), msg_sv.data());
+            if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+                log_event("coinbase", "sub_error", "msg=%.*s",
+                          (int)msg_sv.size(), msg_sv.data());
+            }
+            if (adapter.ws_debug_enabled_) {
+                std::fprintf(stderr,
+                             "[coinbase-ws-debug] sub_error msg=%.*s\n",
+                             (int)msg_sv.size(), msg_sv.data());
+            }
             return;
         }
     }
@@ -52,7 +80,9 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
     }
 
     if (channel_sv == "subscriptions") [[unlikely]] {
-        log_event("coinbase", "sub_ack", "channel=subscriptions");
+        if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+            log_event("coinbase", "sub_ack", "channel=subscriptions");
+        }
         return;
     }
 
@@ -104,7 +134,8 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
                     if (!ticker["best_bid_quantity"].get_string().get(sv)) fast_parse::parse_double(sv, quote.bid_size);
                     if (!ticker["best_ask_quantity"].get_string().get(sv)) fast_parse::parse_double(sv, quote.ask_size);
 
-                    quote.ts_local = tsc_cycles();
+                    if (quote.bid <= 0.0 || quote.ask <= 0.0) continue;
+                    quote.ts_local_cycles = now_cycles;
                     adapter.state_.cb_quote(&quote, adapter.state_.cb_quote_user);
                 }
             }
@@ -138,7 +169,7 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
                         fast_parse::copy_to_buffer(sv, t.trade_id, sizeof(t.trade_id));
                     }
 
-                    t.ts_local = tsc_cycles();
+                    t.ts_local_cycles = now_cycles;
                     adapter.state_.cb_trade(&t, adapter.state_.cb_trade_user);
                 }
             }
@@ -184,8 +215,7 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
                     book_ptr = adapter.state_.get_book_fast(entry->instrument_id);
                 }
                 if (!book_ptr) [[unlikely]] {
-                    std::lock_guard<std::mutex> lock(adapter.state_.books_mtx);
-                    book_ptr = &adapter.state_.get_or_create_book(product_id_sv);
+                    continue;
                 }
                 auto& book = *book_ptr;
 
@@ -194,6 +224,9 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
                     if (is_snapshot) [[unlikely]] {
                         back.clear();
                     }
+
+                    hft::ob::ScratchBook scratch;
+                    scratch.reset();
 
                     std::string_view side_sv;
                     auto side_result = update["side"];
@@ -207,15 +240,39 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
                     if (!update["new_quantity"].get_string().get(sv)) fast_parse::parse_double(sv, qty);
 
                     if (side_sv == "bid") {
-                        back.set_bid(px, qty);  // SoA: handles qty=0 as erase
+                        scratch.bids.push(px, qty);
                     } else if (side_sv == "offer" || side_sv == "ask") {
-                        back.set_ask(px, qty);  // SoA: handles qty=0 as erase
+                        scratch.asks.push(px, qty);
                     }
 
                     if (is_snapshot) {
-                        back.ready = true;
+                        back.apply_snapshot(scratch);
+                        back.ready = (scratch.bids.count > 0 && scratch.asks.count > 0);
+                    } else {
+                        back.apply_delta(scratch);
+                    }
+                    if (seq_num >= 0) {
+                        back.update_id = static_cast<uint64_t>(seq_num);
+                    } else {
+                        back.update_id++;
                     }
                     book.end_write();
+                    if (is_snapshot) {
+                        book.mark_snapshot(seq_num >= 0 ? static_cast<uint64_t>(seq_num) : 0, now_cycles);
+                    } else if (seq_num >= 0) {
+                        book.mark_delta(static_cast<uint64_t>(seq_num), now_cycles);
+                    }
+
+                    if (adapter.state_.cb_depth) [[likely]] {
+                        venue_depth_t depth{};
+                        adapter.init_depth(depth, product_id_sv, entry);
+                        depth.is_snapshot = is_snapshot ? 1 : 0;
+                        depth.update_id = seq_num >= 0 ? static_cast<uint64_t>(seq_num) : 0;
+                        depth.ts_local_cycles = now_cycles;
+                        depth.n_bids = (side_sv == "bid") ? 1 : 0;
+                        depth.n_asks = (side_sv == "offer" || side_sv == "ask") ? 1 : 0;
+                        adapter.state_.cb_depth(&depth, adapter.state_.cb_depth_user);
+                    }
 
                     const auto& updated = book.front();
                     if (adapter.state_.cb_quote && updated.ready &&
@@ -226,8 +283,10 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
                         quote.bid_size = updated.best_bid_size();
                         quote.ask = updated.best_ask();
                         quote.ask_size = updated.best_ask_size();
-                        quote.ts_local = tsc_cycles();
-                        emit_quote = true;
+                        quote.ts_local_cycles = now_cycles;
+                        if (quote.bid > 0.0 && quote.ask > 0.0) {
+                            emit_quote = true;
+                        }
                     }
                 }
 
@@ -238,17 +297,17 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
         }
     }
     else if (channel_sv == "user") {
-        CoinbaseWsOut::handle_user_channel(adapter, doc);
+        // User channel disabled (OrderSocketExecutor-only execution path).
     }
 }
 
 void CoinbaseWsIn::handle_message(CoinbaseAdapter& adapter, std::string_view msg) {
     adapter.record_activity();
-
-    if (adapter.state_.cb_message) [[unlikely]] {
-        std::string msg_copy(msg);
-        adapter.state_.cb_message(adapter.state_.venue_id, msg_copy.c_str(), adapter.state_.cb_message_user);
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        TRACE_ONCE("ws_handle_message", "adapter=coinbase");
     }
+
+    adapter.emit_ws_message(msg);
 
     auto& parser = fast_json::get_dom_parser();
     auto& ws_buf = fast_json::get_ws_buffer();
@@ -259,6 +318,28 @@ void CoinbaseWsIn::handle_message(CoinbaseAdapter& adapter, std::string_view msg
     doc = parse_result.value();
 
     if (!doc.is_object()) [[unlikely]] return;
+
+    if (adapter.ws_debug_enabled_ && adapter.ws_debug_frames_left_ > 0) {
+        std::string_view type_sv;
+        std::string_view channel_sv;
+        auto type_result = doc["type"];
+        if (!type_result.error() && type_result.is_string()) {
+            type_sv = type_result.get_string().value();
+        }
+        auto channel_result = doc["channel"];
+        if (!channel_result.error() && channel_result.is_string()) {
+            channel_sv = channel_result.get_string().value();
+        }
+        std::string_view tag = !channel_sv.empty() ? channel_sv : type_sv;
+        int idx = adapter.ws_debug_frames_total_ - adapter.ws_debug_frames_left_ + 1;
+        std::string trunc = truncate_one_line(msg, 200);
+        std::fprintf(stderr,
+                     "[coinbase-ws-debug] frame idx=%d opcode=text channel=%.*s payload=%s\n",
+                     idx,
+                     (int)tag.size(), tag.data(),
+                     trunc.c_str());
+        --adapter.ws_debug_frames_left_;
+    }
 
     CoinbaseWsIn::handle_cdp_message(adapter, doc);
 }

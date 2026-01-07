@@ -77,7 +77,7 @@ int BinanceAdapter::place_market_rest(const std::string& bn_sym, const char* sid
         fast_parse::parse_double(cum_quote_sv, cum_quote);
         out->price = (out->size > 0) ? cum_quote / out->size : 0.0;
     }
-    out->ts_local = tsc_cycles();
+    out->ts_local_cycles = tsc_cycles();
     return 0;
 }
 
@@ -146,38 +146,8 @@ int BinanceAdapter::place_market_prebuilt(PrebuiltOrder* order, double qty,
         fast_parse::parse_double(cum_quote_sv, cum_quote);
         out->price = (out->size > 0) ? cum_quote / out->size : 0.0;
     }
-    out->ts_local = tsc_cycles();
+    out->ts_local_cycles = tsc_cycles();
     return 0;
-}
-
-bool BinanceAdapter::parse_ws_fill(const std::string& response, const std::string& bn_sym,
-                                    const char* side, venue_fill_t* out) {
-    auto& parser = fast_json::get_dom_parser();
-    padded_string padded(response);
-    dom::element doc;
-    if (parser.parse(padded).get(doc)) return false;
-
-    dom::element result;
-    if (doc["result"].get(result)) return false;
-
-    out->venue_id = state_.venue_id;
-    int64_t order_id = 0;
-    if (!result["orderId"].get_int64().get(order_id))
-        snprintf(out->order_id, sizeof(out->order_id), "%lld", (long long)order_id);
-    rest_helpers::safe_strcpy(out->symbol, bn_sym);
-    rest_helpers::safe_strcpy(out->side, side);
-
-    std::string_view exec_qty_sv;
-    if (!result["executedQty"].get_string().get(exec_qty_sv))
-        fast_parse::parse_double(exec_qty_sv, out->size);
-    std::string_view cum_quote_sv;
-    if (!result["cummulativeQuoteQty"].get_string().get(cum_quote_sv) && out->size > 0) {
-        double cum_quote = 0.0;
-        fast_parse::parse_double(cum_quote_sv, cum_quote);
-        out->price = cum_quote / out->size;
-    }
-    out->ts_local = tsc_cycles();
-    return true;
 }
 
 int BinanceAdapter::place_market_impl(const char* symbol, const char* side,
@@ -195,52 +165,7 @@ int BinanceAdapter::place_market_impl(const char* symbol, const char* side,
 
     const char* side_str = (strcmp(side, "buy") == 0) ? "BUY" : "SELL";
 
-    // Try FIX first (lowest latency)
-#if USE_BINANCE_FIX
-    if (use_fix_.load() && fix_executor_ && fix_executor_->is_connected()) {
-        std::string fix_sym = bn_sym;
-        for (char& c : fix_sym) c = std::toupper(c);
-
-        int rc = fix_executor_->place_market_order(fix_sym, side, adj_qty, out);
-        if (rc == 0) {
-            out->venue_id = state_.venue_id;
-            strncpy(out->symbol, bn_sym.c_str(), sizeof(out->symbol) - 1);
-            strncpy(out->side, side, sizeof(out->side) - 1);
-            out->ts_local = tsc_cycles();
-            log_event("binance", "fix_order_ack", "qty=%.8f px=%.8f", out->size, out->price);
-            return 0;
-        }
-        // FIX failed, fall through to WS API
-        log_warn("binance", "fix_order_fail", "FIX order failed (rc=%d), trying WS API", rc);
-    }
-#endif
-
-    // Try WS API second
-    if (ws_api_enabled_.load() && ws_api_ && ws_api_->is_connected()) {
-        std::string ws_sym = bn_sym;
-        for (char& c : ws_sym) c = std::toupper(c);
-
-        std::promise<std::pair<bool, std::string>> promise;
-        auto future = promise.get_future();
-
-        ws_api_->place_market_order(ws_sym, side_str, adj_qty,
-            [&promise](bool success, const std::string& response) {
-                promise.set_value({success, response});
-            });
-
-        // Timeout: Binance can take 3-10s under high load
-        if (future.wait_for(std::chrono::seconds(params::timing::ORDER_FUTURE_WAIT_SEC)) == std::future_status::ready) {
-            auto [success, response] = future.get();
-            if (success && parse_ws_fill(response, bn_sym, side, out)) {
-                ws_orders_sent_.fetch_add(1);
-                log_event("binance", "ws_order_ack", "id=%s", out->order_id);
-                return 0;
-            }
-        }
-        state_.conn_stats.ws_orders_fallback.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    // REST fallback - try prebuilt first for lower latency (~380ns faster)
+    // REST path - try prebuilt first for lower latency (~380ns faster)
     PrebuiltOrder* prebuilt = get_prebuilt(bn_sym, side_str);
     if (prebuilt) {
         return place_market_prebuilt(prebuilt, adj_qty, out);
@@ -313,7 +238,7 @@ int BinanceAdapter::place_limit_impl(const char* symbol, const char* side,
     out->price = price;
     out->size = adj_qty;
     out->filled = 0;
-    out->ts_local = tsc_cycles();
+    out->ts_local_cycles = tsc_cycles();
     return 0;
 }
 
@@ -387,7 +312,7 @@ int BinanceAdapter::place_limit_tif_rest(const std::string& bn_sym, const char* 
         fast_parse::parse_double(cum_quote_sv, cum_quote);
         out->price = (out->size > 0) ? cum_quote / out->size : 0.0;
     }
-    out->ts_local = tsc_cycles();
+    out->ts_local_cycles = tsc_cycles();
 
     log_event("binance", "order_filled", "tif=%s qty=%.8f avg_px=%.8f",
               tif, out->size, out->price);
@@ -405,25 +330,6 @@ int BinanceAdapter::place_ioc_impl(const char* symbol, const char* side,
         emit_error("ioc rejected: validation failed");
         return -1;
     }
-
-    // Try FIX first (lowest latency)
-#if USE_BINANCE_FIX
-    if (use_fix_.load() && fix_executor_ && fix_executor_->is_connected()) {
-        std::string fix_sym = bn_sym;
-        for (char& c : fix_sym) c = std::toupper(c);
-
-        int rc = fix_executor_->place_ioc_order(fix_sym, side, adj_qty, price, out);
-        if (rc == 0) {
-            out->venue_id = state_.venue_id;
-            strncpy(out->symbol, bn_sym.c_str(), sizeof(out->symbol) - 1);
-            strncpy(out->side, side, sizeof(out->side) - 1);
-            out->ts_local = tsc_cycles();
-            log_event("binance", "fix_ioc_ack", "qty=%.8f px=%.8f", out->size, out->price);
-            return 0;
-        }
-        log_warn("binance", "fix_ioc_fail", "FIX IOC failed (rc=%d), trying REST", rc);
-    }
-#endif
 
     return place_limit_tif_rest(bn_sym, side, adj_qty, price, "IOC", out);
 }
@@ -482,7 +388,7 @@ int BinanceAdapter::get_balances_impl(venue_balance_t* out, size_t max, size_t* 
             out[count].free = free;
             out[count].locked = locked;
             out[count].total = free + locked;
-            out[count].ts_local = tsc_cycles();
+            out[count].ts_local_cycles = tsc_cycles();
             count++;
         }
     }
@@ -570,7 +476,9 @@ int BinanceAdapter::get_open_orders_impl(venue_order_t* out, size_t max, size_t*
         out[count].venue_id = state_.venue_id;
 
         int64_t order_id = 0;
-        o["orderId"].get_int64().get(order_id);
+        if (o["orderId"].get_int64().get(order_id)) {
+            order_id = 0;
+        }
         snprintf(out[count].order_id, sizeof(out[count].order_id), "%lld", (long long)order_id);
 
         std::string_view sv;
@@ -581,172 +489,11 @@ int BinanceAdapter::get_open_orders_impl(venue_order_t* out, size_t max, size_t*
         out[count].price = fast_json::dom_get_double_str(o, "price");
         out[count].size = fast_json::dom_get_double_str(o, "origQty");
         out[count].filled = fast_json::dom_get_double_str(o, "executedQty");
-        out[count].ts_local = tsc_cycles();
+        out[count].ts_local_cycles = tsc_cycles();
         count++;
     }
     *n = count;
     return 0;
-}
-
-// =============================================================================
-// Async Order Implementation (True non-blocking via WS API)
-// =============================================================================
-
-// Context for tracking async order and invoking callback
-// Uses fixed-size buffers to enable lock-free pooling (no std::string allocation)
-struct AsyncOrderContext {
-    async_order_t* order;
-    on_async_order_cb callback;
-    void* user;
-    char bn_sym[params::buffers::PAIR_STR_SIZE];        // Fixed buffer (Binance symbols max ~20 chars)
-    char side[params::buffers::VENUE_SIDE_BUFFER_SIZE]; // "buy" or "sell"
-    bool from_pool;    // Track if allocated from pool (for release)
-};
-
-// DRY: Use consolidated lock-free pool template (replaces ~35 lines of manual pool code)
-static LockFreePool<AsyncOrderContext, params::adapters::ASYNC_ORDER_CONTEXT_POOL_SIZE> g_async_order_pool;
-
-async_order_t* BinanceAdapter::place_market_async_impl(const char* symbol, const char* side,
-                                                        double size, on_async_order_cb cb, void* user) {
-    // Pre-flight checks (synchronous validation)
-#if USE_BINANCE_FIX
-    bool have_fix = use_fix_.load() && fix_executor_ && fix_executor_->is_connected();
-#else
-    bool have_fix = false;
-#endif
-    bool have_ws = ws_api_enabled_.load() && ws_api_ && ws_api_->is_connected();
-
-    if (!have_fix && !have_ws) {
-        log_event("binance", "async_market", "No async API available, use sync path");
-        return nullptr;
-    }
-
-    if (feed_stale(params::venues::binance::STALE_TIMEOUT_MS)) {
-        emit_error("async order rejected: stale feed");
-        return nullptr;
-    }
-
-    if (!check_drift(params::venues::binance::RECV_WINDOW_MS)) {
-        emit_error("async order rejected: clock drift");
-        return nullptr;
-    }
-
-    std::string bn_sym = symbol_to_venue(symbol);
-
-    // Validate and adjust quantity
-    double ref_price = get_book_reference_price(bn_sym, side);
-    double adj_qty = size;
-    if (!validate_order(bn_sym, size, ref_price, &adj_qty)) {
-        emit_error("async order rejected: validation failed");
-        return nullptr;
-    }
-
-    // Create async order handle (from pool or heap)
-    static std::atomic<uint64_t> s_order_id{1};
-    async_order_t* order = order_pool_.acquire();
-    if (!order) order = new async_order_t{};
-    order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
-    order->venue_id = state_.venue_id;
-    async_order_status_store(order, ASYNC_ORDER_PENDING);
-    order->submit_time_ns = tsc_cycles();
-    order->user_data = user;
-
-#if USE_BINANCE_FIX
-    // Try FIX first (lowest latency)
-    if (have_fix) {
-        std::string fix_sym = bn_sym;
-        for (char& c : fix_sym) c = std::toupper(c);
-
-        async_order_t* fix_order = fix_executor_->place_market_order_async(
-            fix_sym, side, adj_qty, cb, user);
-
-        if (fix_order) {
-            fix_order->venue_id = state_.venue_id;
-            log_event("binance", "fix_async_submit", "sym=%s side=%s qty=%.8f",
-                      bn_sym.c_str(), side, adj_qty);
-            return fix_order;
-        }
-        log_warn("binance", "fix_async_fail", "FIX async failed, trying WS API");
-    }
-#endif
-
-    // Fall back to WS API
-    if (!have_ws) {
-        return nullptr;
-    }
-
-    // Create context for callback (pool-allocated to avoid hot path heap allocation)
-    auto [ctx, from_pool] = g_async_order_pool.acquire();
-    ctx->order = order;
-    ctx->callback = cb;
-    ctx->user = user;
-    ctx->from_pool = from_pool;
-    strncpy(ctx->bn_sym, bn_sym.c_str(), sizeof(ctx->bn_sym) - 1);
-    ctx->bn_sym[sizeof(ctx->bn_sym) - 1] = '\0';
-    strncpy(ctx->side, side, sizeof(ctx->side) - 1);
-    ctx->side[sizeof(ctx->side) - 1] = '\0';
-
-    // Submit to WS API (non-blocking)
-    const char* side_str = (strcmp(side, "buy") == 0) ? "BUY" : "SELL";
-    std::string ws_sym = bn_sym;
-    for (char& c : ws_sym) c = std::toupper(c);
-
-    ws_api_->place_market_order(ws_sym, side_str, adj_qty,
-        [this, ctx](bool success, const std::string& response) {
-            // This callback runs on IO thread
-            ctx->order->complete_time_ns = tsc_cycles();
-
-            if (success && parse_ws_fill(response, ctx->bn_sym, ctx->side, &ctx->order->fill)) {
-                async_order_status_update(ctx->order, ASYNC_ORDER_FILLED);
-                ws_orders_sent_.fetch_add(1, std::memory_order_relaxed);
-                log_event("binance", "async_fill", "id=%s price=%.8f size=%.8f",
-                          ctx->order->fill.order_id, ctx->order->fill.price, ctx->order->fill.size);
-            } else {
-                ctx->order->error_msg = "WS API order failed or no fill";
-                async_order_status_update(ctx->order, ASYNC_ORDER_REJECTED);
-                log_event("binance", "async_reject", "response=%s", response.c_str());
-            }
-
-            // Invoke user callback if provided
-            if (ctx->callback) {
-                ctx->callback(ctx->order, ctx->user);
-            }
-
-            g_async_order_pool.release(ctx, ctx->from_pool);
-        });
-
-    log_event("binance", "async_submit", "id=%llu sym=%s side=%s qty=%.8f",
-              (unsigned long long)order->id, bn_sym.c_str(), side, adj_qty);
-
-    return order;
-}
-
-async_order_t* BinanceAdapter::place_ioc_async_impl(const char* symbol, const char* side,
-                                                     double size, double price,
-                                                     on_async_order_cb cb, void* user) {
-#if USE_BINANCE_FIX
-    // Try FIX if available (supports async IOC)
-    if (use_fix_.load() && fix_executor_ && fix_executor_->is_connected()) {
-        std::string bn_sym = symbol_to_venue(symbol);
-        std::string fix_sym = bn_sym;
-        for (char& c : fix_sym) c = std::toupper(c);
-
-        async_order_t* fix_order = fix_executor_->place_ioc_order_async(
-            fix_sym, side, size, price, cb, user);
-
-        if (fix_order) {
-            fix_order->venue_id = state_.venue_id;
-            log_event("binance", "fix_ioc_async_submit", "sym=%s side=%s qty=%.8f px=%.8f",
-                      bn_sym.c_str(), side, size, price);
-            return fix_order;
-        }
-    }
-#endif
-
-    // WS API doesn't support IOC async, fall back to sync
-    log_event("binance", "ioc_async", "No async IOC available - use sync path");
-    (void)cb; (void)user;
-    return nullptr;
 }
 
 }  // namespace adapter

@@ -9,6 +9,7 @@
 
 #include "order_send_wrappers.h"
 #include "core/utils/timer.h"
+#include "core/utils/ticks.h"
 #include "core/utils/cache_line_atomic.h"
 #include "core/config/params.h"
 #include <atomic>
@@ -71,10 +72,10 @@ CacheLineAtomic<uint64_t> g_market_success{0};
 CacheLineAtomic<uint64_t> g_market_failed{0};
 CacheLineAtomic<uint64_t> g_venue_lookup_failed{0};
 
-// Execution latency tracking
-CacheLineAtomic<uint64_t> g_total_order_latency_ns{0};
+// Execution latency tracking (cycles)
+CacheLineAtomic<uint64_t> g_total_order_latency_cycles{0};
 CacheLineAtomic<uint64_t> g_order_count{0};
-CacheLineAtomic<uint64_t> g_max_order_latency_ns{0};
+CacheLineAtomic<uint64_t> g_max_order_latency_cycles{0};
 
 // =============================================================================
 // Helper Functions
@@ -126,22 +127,23 @@ inline venue_stream_t* lookup_venue_fast(int32_t venue_id) {
 [[gnu::always_inline]]
 inline void generate_order_id(char* out, size_t len) {
     uint64_t id = g_next_order_id.fetch_add(1, std::memory_order_relaxed);
-    uint64_t ts = timer::mono_ns_fast();
+    uint64_t ts = ticks_now_cycles();
     // Format: "B{timestamp_hex}{id_hex}" - compact but unique
     std::snprintf(out, len, "B%08llX%08llX",
                   static_cast<unsigned long long>(ts & 0xFFFFFFFF),
                   static_cast<unsigned long long>(id));
 }
 
-inline void record_latency(uint64_t start_ns) {
-    uint64_t elapsed = timer::mono_ns() - start_ns;
-    g_total_order_latency_ns.fetch_add(elapsed, std::memory_order_relaxed);
+inline void record_latency(uint64_t start_cycles) {
+    uint64_t now = ticks_now_cycles();
+    uint64_t elapsed = (now > start_cycles) ? (now - start_cycles) : 0;
+    g_total_order_latency_cycles.fetch_add(elapsed, std::memory_order_relaxed);
     g_order_count.fetch_add(1, std::memory_order_relaxed);
 
     // Update max latency (lock-free)
-    uint64_t old_max = g_max_order_latency_ns.load(std::memory_order_relaxed);
+    uint64_t old_max = g_max_order_latency_cycles.load(std::memory_order_relaxed);
     while (elapsed > old_max) {
-        if (g_max_order_latency_ns.compare_exchange_weak(old_max, elapsed,
+        if (g_max_order_latency_cycles.compare_exchange_weak(old_max, elapsed,
                 std::memory_order_relaxed, std::memory_order_relaxed)) break;
     }
 }
@@ -179,7 +181,7 @@ int order_send_ioc(
     double price,
     char* client_order_id
 ) {
-    uint64_t start_ns = timer::mono_ns();
+    uint64_t start_cycles = ticks_now_cycles();
     tl_stats.ioc_sent++;
 
     // O(1) venue lookup
@@ -209,7 +211,7 @@ int order_send_ioc(
     int rc = venue->place_ioc(venue, symbol, side_str, qty, price, &fill);
 
     // Record execution latency
-    record_latency(start_ns);
+    record_latency(start_cycles);
 
     if (rc == 0) {
         tl_stats.ioc_success++;
@@ -229,7 +231,7 @@ int order_send_market_exit(
     double qty,
     char* client_order_id
 ) {
-    uint64_t start_ns = timer::mono_ns();
+    uint64_t start_cycles = ticks_now_cycles();
     tl_stats.market_sent++;
 
     // O(1) venue lookup
@@ -259,7 +261,7 @@ int order_send_market_exit(
     int rc = venue->place_market(venue, symbol, side_str, qty, &fill);
 
     // Record execution latency
-    record_latency(start_ns);
+    record_latency(start_cycles);
 
     if (rc == 0) {
         tl_stats.market_success++;
@@ -296,16 +298,19 @@ void order_send_reset_stats(void) {
     g_market_success.store(0, std::memory_order_relaxed);
     g_market_failed.store(0, std::memory_order_relaxed);
     g_venue_lookup_failed.store(0, std::memory_order_relaxed);
-    g_total_order_latency_ns.store(0, std::memory_order_relaxed);
+    g_total_order_latency_cycles.store(0, std::memory_order_relaxed);
     g_order_count.store(0, std::memory_order_relaxed);
-    g_max_order_latency_ns.store(0, std::memory_order_relaxed);
+    g_max_order_latency_cycles.store(0, std::memory_order_relaxed);
 }
 
 // Extended stats for execution metrics
 void order_send_get_latency_stats(uint64_t* avg_ns, uint64_t* max_ns, uint64_t* count) {
-    uint64_t total = g_total_order_latency_ns.load(std::memory_order_relaxed);
+    uint64_t total_cycles = g_total_order_latency_cycles.load(std::memory_order_relaxed);
     uint64_t cnt = g_order_count.load(std::memory_order_relaxed);
-    if (avg_ns) *avg_ns = (cnt > 0) ? (total / cnt) : 0;
-    if (max_ns) *max_ns = g_max_order_latency_ns.load(std::memory_order_relaxed);
+    if (avg_ns) {
+        uint64_t avg_cycles = (cnt > 0) ? (total_cycles / cnt) : 0;
+        *avg_ns = (cnt > 0) ? ticks_cycles_to_ns(avg_cycles) : 0;
+    }
+    if (max_ns) *max_ns = ticks_cycles_to_ns(g_max_order_latency_cycles.load(std::memory_order_relaxed));
     if (count) *count = cnt;
 }

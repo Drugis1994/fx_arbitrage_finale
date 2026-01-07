@@ -9,12 +9,8 @@
 #include "auth/ed25519_sign.h"
 #include "prebuilt_order.h"
 #include "venue/venue_symbol_normalizer.h"
-#include "binance_ws_api.h"
-#if USE_BINANCE_FIX
-#include "../binance_fix/binance_fix_order_executor.h"
-#endif
+#include "orderbook/depth_delta_buffer.h"
 #include <simdjson.h>
-#include <nlohmann/json_fwd.hpp>
 #include <future>
 #include <mutex>
 #include <thread>
@@ -54,7 +50,7 @@ public:
     void configure_ws_client(WsClientAsync& client);
     int connect_impl(const char** symbols, size_t n_symbols, int channels);
 
-    // REST trading with WS API fallback
+    // REST trading (order execution path is externalized)
     int get_balances_impl(venue_balance_t* out, size_t max, size_t* n);
     // get_balance_impl: Uses default from BaseAdapter
     int place_market_impl(const char* sym, const char* side, double size, venue_fill_t* out);
@@ -64,13 +60,7 @@ public:
     int cancel_order_impl(const char* order_id);
     int get_open_orders_impl(venue_order_t* out, size_t max, size_t* n);
 
-    // Async order execution (true async via WS API)
-    async_order_t* place_market_async_impl(const char* sym, const char* side, double size,
-                                            on_async_order_cb cb, void* user);
-    async_order_t* place_ioc_async_impl(const char* sym, const char* side, double size, double price,
-                                         on_async_order_cb cb, void* user);
-
-    // Disconnect hook for WS API cleanup
+    // Disconnect hook (no-op override)
     void on_disconnect();
 
 private:
@@ -79,23 +69,16 @@ private:
 
     // Binance-specific state
     std::string api_header_;  // Pre-built header for HFT
-    std::unique_ptr<BinanceWsApi> ws_api_;
-    // Cache-line aligned to prevent false sharing
-    alignas(params::tuning::CACHE_LINE * 2) std::atomic<bool> ws_api_enabled_{false};
-    alignas(params::tuning::CACHE_LINE * 2) std::atomic<uint64_t> ws_orders_sent_{0};
-    // ws_orders_fallback now in CommonState (state_.ws_orders_fallback)
+
+    bool ws_debug_enabled_{false};
+    bool sub_ack_logged_{false};
+    bool first_data_logged_{false};
 
     // Ed25519 signing (faster than HMAC-SHA256)
     std::unique_ptr<auth::Ed25519Signer> ed25519_signer_;
 
     // True IPAD/OPAD pre-computation (~95ns, fastest HMAC)
     auth::TrueIpadOpadHmac hmac_signer_;
-
-    // FIX order execution (lowest latency, requires Ed25519 + whitelist)
-#if USE_BINANCE_FIX
-    std::unique_ptr<binance_fix::BinanceFixOrderExecutor> fix_executor_;
-    std::atomic<bool> use_fix_{false};
-#endif
 
     // Order book snapshot (REST) for depth resync
     std::mutex book_snap_mtx_;
@@ -105,6 +88,18 @@ private:
     void schedule_book_snapshot(const std::string& bn_sym);
     void fetch_book_snapshot(const std::string& bn_sym);
     size_t depth_snapshot_limit() const;
+
+    // Depth delta buffering during snapshot fetch (bounded, fail-closed on overflow)
+    std::unique_ptr<orderbook::DepthDeltaBuffer[]> depth_delta_buffers_;
+    size_t depth_delta_buffers_size_{0};
+
+    orderbook::DepthDeltaBuffer* depth_delta_buffer(int32_t instrument_id) {
+        if (!depth_delta_buffers_ || instrument_id < 0 ||
+            static_cast<size_t>(instrument_id) >= depth_delta_buffers_size_) {
+            return nullptr;
+        }
+        return &depth_delta_buffers_[static_cast<size_t>(instrument_id)];
+    }
 
     // Signing (uses Ed25519 if available, falls back to HMAC)
     std::string sign_query(const std::string& query);
@@ -134,9 +129,6 @@ private:
     int place_limit_tif_rest(const std::string& bn_sym, const char* side, double qty,
                               double price, const char* tif, venue_fill_t* out);
 
-    // WS API result parsing
-    bool parse_ws_fill(const std::string& response, const std::string& bn_sym,
-                       const char* side, venue_fill_t* out);
 
     // User stream handler
     void handle_user_stream(std::string_view event_type, simdjson::dom::element& data);

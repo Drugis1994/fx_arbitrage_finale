@@ -3,13 +3,22 @@
 
 #include "kraken_adapter.h"
 #include "./kraken_ws_output.h"
-#include "parsing/json_helpers.h"
+#include "parsing/fast_parser.h"
 #include "http/rest_helpers.h"
 #include "config/params.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
+#include "utils/ticks.h"
 
 namespace adapter {
+
+namespace {
+[[gnu::always_inline]] inline uint64_t kraken_stale_timeout_cycles() {
+    static const uint64_t kStaleTimeoutCycles =
+        ticks_ms_to_cycles(params::venues::kraken::STALE_TIMEOUT_MS);
+    return kStaleTimeoutCycles;
+}
+}  // namespace
 
 // =============================================================================
 // WebSocket Order API Initialization
@@ -50,23 +59,37 @@ void KrakenAdapter::on_disconnect() {
 
 bool KrakenAdapter::parse_ws_fill(const std::string& response, const std::string& kr_sym,
                                    const char* side, venue_fill_t* out) {
-    auto j = json_helpers::try_parse(response);
-    if (!j || !j->contains("success") || !(*j)["success"].get<bool>()) {
+    auto& parser = fast_json::get_dom_parser();
+    simdjson::padded_string padded(response);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc)) {
         return false;
     }
 
-    if (!j->contains("result")) {
+    simdjson::dom::element success_elem;
+    if (doc["success"].get(success_elem)) {
+        return false;
+    }
+    if (!fast_json::get_bool(success_elem, false)) {
         return false;
     }
 
-    auto& result = (*j)["result"];
+    simdjson::dom::element result;
+    if (doc["result"].get(result)) {
+        return false;
+    }
+
     out->venue_id = state_.venue_id;
-    if (result.contains("order_id")) {
-        rest_helpers::safe_strcpy(out->order_id, result["order_id"].get<std::string>());
+    simdjson::dom::element order_id;
+    if (!result["order_id"].get(order_id)) {
+        std::string_view sv;
+        if (!order_id.get_string().get(sv)) {
+            rest_helpers::safe_strcpy(out->order_id, sv);
+        }
     }
     rest_helpers::safe_strcpy(out->symbol, kr_sym);
     rest_helpers::safe_strcpy(out->side, side);
-    out->ts_local = tsc_cycles();
+    out->ts_local_cycles = tsc_cycles();
 
     // Note: Kraken WS API add_order response doesn't include fill details
     // We assume IOC orders fill immediately at the limit price
@@ -100,7 +123,7 @@ async_order_t* KrakenAdapter::place_market_async_impl(const char* symbol, const 
         return nullptr;
     }
 
-    if (feed_stale(params::venues::kraken::STALE_TIMEOUT_MS)) {
+    if (feed_stale_cycles(kraken_stale_timeout_cycles())) {
         emit_error("async order rejected: stale feed");
         return nullptr;
     }
@@ -109,11 +132,11 @@ async_order_t* KrakenAdapter::place_market_async_impl(const char* symbol, const 
 
     // Get current price from book (needed for IOC order)
     double ref_price = 0.0;
-    {
-        std::lock_guard<std::mutex> lock(state_.books_mtx);
-        auto it = state_.books.find(kr_sym);
-        if (it != state_.books.end() && it->second && it->second->is_ready()) {
-            const auto& book = it->second->front();
+    const auto* entry = state_.sym_cache.lookup(kr_sym);
+    if (entry) {
+        hft::HftOrderBook* book_ptr = state_.get_book_fast(entry->instrument_id);
+        if (book_ptr && book_ptr->is_ready()) {
+            const auto& book = book_ptr->front();
             if (strcmp(side, "buy") == 0 && !book.asks_empty()) {
                 ref_price = book.best_ask();
             } else if (strcmp(side, "sell") == 0 && !book.bids_empty()) {
@@ -134,7 +157,7 @@ async_order_t* KrakenAdapter::place_market_async_impl(const char* symbol, const 
     order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
     order->venue_id = state_.venue_id;
     async_order_status_store(order, ASYNC_ORDER_PENDING);
-    order->submit_time_ns = tsc_cycles();
+    order->submit_time_cycles = tsc_cycles();
     order->user_data = user;
 
     // Create context for callback
@@ -145,15 +168,15 @@ async_order_t* KrakenAdapter::place_market_async_impl(const char* symbol, const 
     ws_out_->place_market_order(kr_sym, side, size, ref_price,
         [this, ctx](bool success, const std::string& response) {
             // This callback runs on IO thread
-            const int64_t ts_local = mono_ns_fast();
-            ctx->order->complete_time_ns = ts_local;
+            const int64_t ts_local = ticks_now_cycles();
+            ctx->order->complete_time_cycles = ts_local;
 
             char client_id[params::buffers::PAIR_STR_SIZE];
             snprintf(client_id, sizeof(client_id), "%llu", (unsigned long long)ctx->order->id);
 
             OrderEvent ev{};
             ev.venue_id = state_.venue_id;
-            ev.ts_ns_local = ts_local;
+            ev.ts_local_cycles = ts_local;
             ev.client_order_id = client_id;
             ev.symbol = ctx->kr_sym;
             ev.side = (ctx->side.size() > 0 && (ctx->side[0] == 'b' || ctx->side[0] == 'B')) ? 1 :
@@ -218,7 +241,7 @@ async_order_t* KrakenAdapter::place_ioc_async_impl(const char* symbol, const cha
         return nullptr;
     }
 
-    if (feed_stale(params::venues::kraken::STALE_TIMEOUT_MS)) {
+    if (feed_stale_cycles(kraken_stale_timeout_cycles())) {
         emit_error("async ioc rejected: stale feed");
         return nullptr;
     }
@@ -232,7 +255,7 @@ async_order_t* KrakenAdapter::place_ioc_async_impl(const char* symbol, const cha
     order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
     order->venue_id = state_.venue_id;
     async_order_status_store(order, ASYNC_ORDER_PENDING);
-    order->submit_time_ns = tsc_cycles();
+    order->submit_time_cycles = tsc_cycles();
     order->user_data = user;
 
     // Create context for callback
@@ -241,15 +264,15 @@ async_order_t* KrakenAdapter::place_ioc_async_impl(const char* symbol, const cha
     // Submit to WS API (non-blocking)
     ws_out_->place_ioc_order(kr_sym, side, size, price,
         [this, ctx](bool success, const std::string& response) {
-            const int64_t ts_local = mono_ns_fast();
-            ctx->order->complete_time_ns = ts_local;
+            const int64_t ts_local = ticks_now_cycles();
+            ctx->order->complete_time_cycles = ts_local;
 
             char client_id[params::buffers::PAIR_STR_SIZE];
             snprintf(client_id, sizeof(client_id), "%llu", (unsigned long long)ctx->order->id);
 
             OrderEvent ev{};
             ev.venue_id = state_.venue_id;
-            ev.ts_ns_local = ts_local;
+            ev.ts_local_cycles = ts_local;
             ev.client_order_id = client_id;
 
             bool have_fill = false;

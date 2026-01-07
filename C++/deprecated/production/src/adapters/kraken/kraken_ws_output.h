@@ -1,4 +1,5 @@
 #pragma once
+#error "kraken_ws_output disabled; OrderSocketExecutor is the only execution path"
 /**
  * kraken_ws_output.h - Kraken Outgoing (Private) WebSocket Wrapper
  *

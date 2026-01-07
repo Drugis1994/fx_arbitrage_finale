@@ -4,17 +4,15 @@
 #include "coinbase_adapter.h"
 #include "http/http_client.h"
 #include "http/http_helpers.h"
-#include "parsing/json_helpers.h"
 #include "http/rest_helpers.h"
 #include "parsing/fast_format.h"
+#include "parsing/fast_parser.h"
 #include "order_event_bus.h"
 #include "utils/logger.h"
 #include "tsc_timer.h"
+#include "utils/ticks.h"
 #include "core/config/params.h"
-#include <nlohmann/json.hpp>
 #include <random>
-
-using json = nlohmann::json;
 
 namespace adapter {
 
@@ -42,6 +40,48 @@ static std::string generate_nonce() {
     return std::string(buf, kNonceLen);
 }
 
+static bool parse_error_response(simdjson::dom::element& doc, std::string& out) {
+    simdjson::dom::element err;
+    if (!doc["error_response"].get(err)) {
+        std::string_view msg_sv;
+        if (!err["message"].get_string().get(msg_sv)) {
+            out.assign(msg_sv.data(), msg_sv.size());
+        } else {
+            out = "order error_response";
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool extract_order_id(simdjson::dom::element& doc, std::string& out) {
+    simdjson::dom::element payload = doc;
+    simdjson::dom::element temp;
+    if (!doc["success_response"].get(temp)) {
+        payload = temp;
+    } else if (!doc["order"].get(temp)) {
+        payload = temp;
+    }
+
+    auto oid = payload["order_id"];
+    if (oid.error()) {
+        oid = payload["orderId"];
+    }
+    if (!oid.error()) {
+        std::string_view sv;
+        if (!oid.get_string().get(sv)) {
+            out.assign(sv.data(), sv.size());
+            return true;
+        }
+        int64_t id = 0;
+        if (!oid.get_int64().get(id)) {
+            out.assign(fast_fmt::i64(id));
+            return true;
+        }
+    }
+    return false;
+}
+
 // =============================================================================
 // REST Trading
 // =============================================================================
@@ -67,27 +107,45 @@ int CoinbaseAdapter::get_balances_impl(venue_balance_t* out, size_t max, size_t*
         return rest_helpers::clear_count_and_fail(n);
     }
 
-    auto j = json_helpers::try_parse(resp.body);
-    if (!j || !j->contains("accounts")) {
+    auto& parser = fast_json::get_dom_parser();
+    simdjson::padded_string padded(resp.body);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc)) {
         return rest_helpers::clear_count_and_fail(n);
     }
 
+    simdjson::dom::array accounts;
+    if (doc["accounts"].get_array().get(accounts)) {
+        return rest_helpers::clear_count_and_fail(n);
+    }
+
+    auto parse_value = [](simdjson::dom::element& parent, const char* key) {
+        double amount = 0.0;
+        simdjson::dom::element node;
+        if (parent[key].get(node)) return amount;
+        auto val = node["value"];
+        if (!val.error()) {
+            if (!val.get_double().get(amount)) return amount;
+            std::string_view sv;
+            if (!val.get_string().get(sv)) {
+                fast_parse::parse_double(sv, amount);
+            }
+        }
+        return amount;
+    };
+
     size_t count = 0;
-    for (const auto& acc : (*j)["accounts"]) {
+    for (simdjson::dom::element acc : accounts) {
         if (count >= max) break;
-        if (!acc.contains("currency") || !acc.contains("available_balance")) continue;
+        std::string_view ccy_sv;
+        if (acc["currency"].get_string().get(ccy_sv)) continue;
 
         out[count].venue_id = state_.venue_id;
-        rest_helpers::safe_strcpy(out[count].currency, acc["currency"].get<std::string>());
-
-        if (acc["available_balance"].contains("value")) {
-            out[count].free = std::stod(acc["available_balance"]["value"].get<std::string>());
-        }
-        if (acc.contains("hold") && acc["hold"].contains("value")) {
-            out[count].locked = std::stod(acc["hold"]["value"].get<std::string>());
-        }
+        rest_helpers::safe_strcpy(out[count].currency, ccy_sv);
+        out[count].free = parse_value(acc, "available_balance");
+        out[count].locked = parse_value(acc, "hold");
         out[count].total = out[count].free + out[count].locked;
-        out[count].ts_local = tsc_cycles();
+        out[count].ts_local_cycles = tsc_cycles();
 
         if (out[count].total > 0.0) {
             count++;
@@ -128,18 +186,28 @@ int CoinbaseAdapter::place_market_impl(const char* sym, const char* side, double
         return rest_helpers::clear_and_fail(out);
     }
 
-    auto j = json_helpers::try_parse(resp.body);
-    if (!j) return rest_helpers::clear_and_fail(out);
+    auto& parser = fast_json::get_dom_parser();
+    simdjson::padded_string padded(resp.body);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc)) {
+        return rest_helpers::clear_and_fail(out);
+    }
+
+    std::string err_msg;
+    if (parse_error_response(doc, err_msg)) {
+        return rest_helpers::clear_and_fail(out);
+    }
 
     if (out) {
         out->venue_id = state_.venue_id;
-        if (j->contains("success_response") && (*j)["success_response"].contains("order_id")) {
-            rest_helpers::safe_strcpy(out->order_id, (*j)["success_response"]["order_id"].get<std::string>());
+        std::string order_id;
+        if (extract_order_id(doc, order_id)) {
+            rest_helpers::safe_strcpy(out->order_id, order_id);
         }
         rest_helpers::safe_strcpy(out->symbol, product_id);
         rest_helpers::safe_strcpy(out->side, side);
         out->size = size;
-        out->ts_local = tsc_cycles();
+        out->ts_local_cycles = tsc_cycles();
     }
     return 0;
 }
@@ -178,13 +246,23 @@ int CoinbaseAdapter::place_limit_impl(const char* sym, const char* side, double 
         return rest_helpers::clear_and_fail(out);
     }
 
-    auto j = json_helpers::try_parse(resp.body);
-    if (!j) return rest_helpers::clear_and_fail(out);
+    auto& parser = fast_json::get_dom_parser();
+    simdjson::padded_string padded(resp.body);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc)) {
+        return rest_helpers::clear_and_fail(out);
+    }
+
+    std::string err_msg;
+    if (parse_error_response(doc, err_msg)) {
+        return rest_helpers::clear_and_fail(out);
+    }
 
     if (out) {
         out->venue_id = state_.venue_id;
-        if (j->contains("success_response") && (*j)["success_response"].contains("order_id")) {
-            rest_helpers::safe_strcpy(out->order_id, (*j)["success_response"]["order_id"].get<std::string>());
+        std::string order_id;
+        if (extract_order_id(doc, order_id)) {
+            rest_helpers::safe_strcpy(out->order_id, order_id);
         }
         rest_helpers::safe_strcpy(out->symbol, product_id);
         rest_helpers::safe_strcpy(out->side, side);
@@ -192,7 +270,7 @@ int CoinbaseAdapter::place_limit_impl(const char* sym, const char* side, double 
         rest_helpers::safe_strcpy(out->status, "new");
         out->price = price;
         out->size = size;
-        out->ts_local = tsc_cycles();
+        out->ts_local_cycles = tsc_cycles();
     }
     return 0;
 }
@@ -203,9 +281,14 @@ int CoinbaseAdapter::cancel_order_impl(const char* order_id) {
 
     std::string path = "/api/v3/brokerage/orders/batch_cancel";
 
-    json body;
-    body["order_ids"] = json::array({order_id});
-    std::string body_str = body.dump();
+    char body_buf[params::buffers::TEMP_FORMAT_BUFFER_MEDIUM];
+    int body_len = snprintf(body_buf, sizeof(body_buf), R"({"order_ids":["%s"]})", order_id);
+    std::string body_str;
+    if (body_len > 0) {
+        body_str.assign(body_buf, static_cast<size_t>(body_len));
+    } else {
+        body_str = "{}";
+    }
 
     std::string jwt = create_jwt("POST", path);
     if (jwt.empty()) return -1;
@@ -244,24 +327,24 @@ int CoinbaseAdapter::get_open_orders_impl(venue_order_t* out, size_t max, size_t
         return rest_helpers::clear_count_and_fail(n);
     }
 
-    auto j = json_helpers::try_parse(resp.body);
-    if (!j) return rest_helpers::clear_count_and_fail(n);
+    auto& parser = fast_json::get_dom_parser();
+    simdjson::padded_string padded(resp.body);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc)) {
+        return rest_helpers::clear_count_and_fail(n);
+    }
 
     size_t count = 0;
-    if (j->contains("orders")) {
-        for (const auto& o : (*j)["orders"]) {
+    simdjson::dom::array orders;
+    if (!doc["orders"].get_array().get(orders)) {
+        for (simdjson::dom::element o : orders) {
             if (count >= max) break;
             out[count].venue_id = state_.venue_id;
-            if (o.contains("order_id")) {
-                rest_helpers::safe_strcpy(out[count].order_id, o["order_id"].get<std::string>());
-            }
-            if (o.contains("product_id")) {
-                rest_helpers::safe_strcpy(out[count].symbol, o["product_id"].get<std::string>());
-            }
-            if (o.contains("side")) {
-                rest_helpers::safe_strcpy(out[count].side, o["side"].get<std::string>());
-            }
-            out[count].ts_local = tsc_cycles();
+            std::string_view sv;
+            if (!o["order_id"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].order_id, sv);
+            if (!o["product_id"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].symbol, sv);
+            if (!o["side"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].side, sv);
+            out[count].ts_local_cycles = tsc_cycles();
             count++;
         }
     }
@@ -313,22 +396,32 @@ int CoinbaseAdapter::place_ioc_impl(const char* sym, const char* side, double si
         return rest_helpers::clear_and_fail(out);
     }
 
-    auto j = json_helpers::try_parse(resp.body);
-    if (!j) {
+    auto& parser = fast_json::get_dom_parser();
+    simdjson::padded_string padded(resp.body);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc)) {
         log_event("coinbase", "place_ioc_parse_error", "invalid json");
+        return rest_helpers::clear_and_fail(out);
+    }
+
+    std::string err_msg;
+    if (parse_error_response(doc, err_msg)) {
+        log_event("coinbase", "place_ioc_rejected", "sym=%s reason=%s",
+                  product_id.c_str(), err_msg.c_str());
         return rest_helpers::clear_and_fail(out);
     }
 
     if (out) {
         out->venue_id = state_.venue_id;
-        if (j->contains("success_response") && (*j)["success_response"].contains("order_id")) {
-            rest_helpers::safe_strcpy(out->order_id, (*j)["success_response"]["order_id"].get<std::string>());
+        std::string order_id;
+        if (extract_order_id(doc, order_id)) {
+            rest_helpers::safe_strcpy(out->order_id, order_id);
         }
         rest_helpers::safe_strcpy(out->symbol, product_id);
         rest_helpers::safe_strcpy(out->side, side);
         out->price = price;
         out->size = size;  // Requested size; actual fill may be partial
-        out->ts_local = tsc_cycles();
+        out->ts_local_cycles = tsc_cycles();
     }
     log_event("coinbase", "place_ioc", "sym=%s side=%s size=%.8f price=%.8f",
               product_id.c_str(), side, size, price);
@@ -375,18 +468,17 @@ int CoinbaseAdapter::place_fok_impl(const char* sym, const char* side, double si
         return rest_helpers::clear_and_fail(out);
     }
 
-    auto j = json_helpers::try_parse(resp.body);
-    if (!j) {
+    auto& parser = fast_json::get_dom_parser();
+    simdjson::padded_string padded(resp.body);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc)) {
         log_event("coinbase", "place_fok_parse_error", "invalid json");
         return rest_helpers::clear_and_fail(out);
     }
 
     // Check if FOK was rejected (order cancelled because it couldn't fill completely)
-    if (j->contains("error_response")) {
-        std::string err_msg;
-        if ((*j)["error_response"].contains("message")) {
-            err_msg = (*j)["error_response"]["message"].get<std::string>();
-        }
+    std::string err_msg;
+    if (parse_error_response(doc, err_msg)) {
         log_event("coinbase", "place_fok_rejected", "sym=%s reason=%s",
                   product_id.c_str(), err_msg.c_str());
         return rest_helpers::clear_and_fail(out);  // FOK rejected - could not fill completely
@@ -394,14 +486,15 @@ int CoinbaseAdapter::place_fok_impl(const char* sym, const char* side, double si
 
     if (out) {
         out->venue_id = state_.venue_id;
-        if (j->contains("success_response") && (*j)["success_response"].contains("order_id")) {
-            rest_helpers::safe_strcpy(out->order_id, (*j)["success_response"]["order_id"].get<std::string>());
+        std::string order_id;
+        if (extract_order_id(doc, order_id)) {
+            rest_helpers::safe_strcpy(out->order_id, order_id);
         }
         rest_helpers::safe_strcpy(out->symbol, product_id);
         rest_helpers::safe_strcpy(out->side, side);
         out->price = price;
         out->size = size;  // FOK fills completely or not at all
-        out->ts_local = tsc_cycles();
+        out->ts_local_cycles = tsc_cycles();
     }
     log_event("coinbase", "place_fok", "sym=%s side=%s size=%.8f price=%.8f",
               product_id.c_str(), side, size, price);
@@ -414,267 +507,40 @@ int CoinbaseAdapter::place_fok_impl(const char* sym, const char* side, double si
 
 async_order_t* CoinbaseAdapter::place_market_async_impl(const char* symbol, const char* side,
                                                         double size, on_async_order_cb cb, void* user) {
-    if (!ec_key_) {
-        log_event("coinbase", "async_market", "CDP credentials missing");
-        return nullptr;
-    }
-
-    start_rest_order_worker();
-
-    std::string product_id = symbol_to_venue(symbol);
-    double ref_price = 0.0;
-    {
-        std::lock_guard<std::mutex> lock(state_.books_mtx);
-        auto it = state_.books.find(product_id);
-        if (it != state_.books.end() && it->second && it->second->is_ready()) {
-            const auto& book = it->second->front();
-            if (strcmp(side, "buy") == 0 && !book.asks_empty()) {
-                ref_price = book.best_ask();
-            } else if (!book.bids_empty()) {
-                ref_price = book.best_bid();
-            }
-        }
-    }
-
-    static std::atomic<uint64_t> s_order_id{1};
-    // Use object pool (falls back to heap if exhausted)
-    async_order_t* order = order_pool_.acquire();
-    if (!order) order = new async_order_t{};
-    order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
-    order->venue_id = state_.venue_id;
-    async_order_status_store(order, ASYNC_ORDER_PENDING);
-    order->submit_time_ns = tsc_cycles();
-    order->user_data = user;
-
-    std::string client_order_id = generate_nonce();
-    PendingAsyncOrder pending;
-    pending.order = order;
-    pending.callback = cb;
-    pending.user = user;
-    pending.client_order_id = client_order_id;
-    pending.symbol = product_id;
-    pending.side = side;
-    pending.ref_price = ref_price;
-    pending.qty = size;
-    pending.deadline_ns = order->submit_time_ns + pending_order_timeout_ns_;
-
-    {
-        std::lock_guard<std::mutex> lock(pending_orders_mtx_);
-        pending_orders_[client_order_id] = pending;
-    }
-
-    RestOrderTask task;
-    task.type = RestOrderType::Market;
-    task.symbol = product_id;
-    task.side = side;
-    task.size = size;
-    task.client_order_id = client_order_id;
-    task.order = order;
-    task.callback = cb;
-    task.user = user;
-    task.ref_price = ref_price;
-
-    {
-        std::lock_guard<std::mutex> lock(rest_order_mtx_);
-        rest_order_queue_.push_back(std::move(task));
-    }
-    rest_order_cv_.notify_one();
-
-    log_event("coinbase", "async_submit", "id=%llu sym=%s side=%s qty=%.8f",
-              (unsigned long long)order->id, product_id.c_str(), side, size);
-    return order;
+    (void)symbol;
+    (void)side;
+    (void)size;
+    (void)cb;
+    (void)user;
+    log_event("coinbase", "async_market_disabled", "OrderSocketExecutor only");
+    return nullptr;
 }
 
 async_order_t* CoinbaseAdapter::place_ioc_async_impl(const char* symbol, const char* side,
                                                      double size, double price,
                                                      on_async_order_cb cb, void* user) {
-    if (!ec_key_) {
-        log_event("coinbase", "ioc_async", "CDP credentials missing");
-        return nullptr;
-    }
-
-    start_rest_order_worker();
-
-    std::string product_id = symbol_to_venue(symbol);
-
-    static std::atomic<uint64_t> s_order_id{1};
-    // Use object pool (falls back to heap if exhausted)
-    async_order_t* order = order_pool_.acquire();
-    if (!order) order = new async_order_t{};
-    order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
-    order->venue_id = state_.venue_id;
-    async_order_status_store(order, ASYNC_ORDER_PENDING);
-    order->submit_time_ns = tsc_cycles();
-    order->user_data = user;
-
-    std::string client_order_id = generate_nonce();
-    PendingAsyncOrder pending;
-    pending.order = order;
-    pending.callback = cb;
-    pending.user = user;
-    pending.client_order_id = client_order_id;
-    pending.symbol = product_id;
-    pending.side = side;
-    pending.ref_price = price;
-    pending.qty = size;
-    pending.deadline_ns = order->submit_time_ns + pending_order_timeout_ns_;
-
-    {
-        std::lock_guard<std::mutex> lock(pending_orders_mtx_);
-        pending_orders_[client_order_id] = pending;
-    }
-
-    RestOrderTask task;
-    task.type = RestOrderType::IOC;
-    task.symbol = product_id;
-    task.side = side;
-    task.size = size;
-    task.price = price;
-    task.client_order_id = client_order_id;
-    task.order = order;
-    task.callback = cb;
-    task.user = user;
-    task.ref_price = price;
-
-    {
-        std::lock_guard<std::mutex> lock(rest_order_mtx_);
-        rest_order_queue_.push_back(std::move(task));
-    }
-    rest_order_cv_.notify_one();
-
-    log_event("coinbase", "ioc_async_submit", "id=%llu sym=%s side=%s qty=%.8f price=%.8f",
-              (unsigned long long)order->id, product_id.c_str(), side, size, price);
-    return order;
+    (void)symbol;
+    (void)side;
+    (void)size;
+    (void)price;
+    (void)cb;
+    (void)user;
+    log_event("coinbase", "async_ioc_disabled", "OrderSocketExecutor only");
+    return nullptr;
 }
 
 int CoinbaseAdapter::poll_async_order_impl(async_order_t* order) {
     if (!order) return ASYNC_ORDER_ERROR;
-    int status = async_order_status_load(order);
-    if (status != ASYNC_ORDER_PENDING) return status;
-
-    uint64_t now = tsc_cycles();
-    if (tsc_to_ns_fast(now - order->submit_time_ns) <= pending_order_timeout_ns_) {
-        return async_order_status_load(order);
-    }
-
-    PendingAsyncOrder pending;
-    bool found = false;
-    {
-        std::lock_guard<std::mutex> lock(pending_orders_mtx_);
-        for (auto it = pending_orders_.begin(); it != pending_orders_.end(); ++it) {
-            if (it->second.order == order) {
-                pending = std::move(it->second);
-                pending_orders_.erase(it);
-                found = true;
-                break;
-            }
-        }
-    }
-
-    order->complete_time_ns = now;
-    order->error_msg = "Async order timeout";
-    async_order_status_update(order, ASYNC_ORDER_TIMEOUT);
-    if (found && pending.callback) {
-        pending.callback(order, pending.user);
-    }
     return async_order_status_load(order);
 }
 
 void CoinbaseAdapter::free_async_order_impl(async_order_t* order) {
     if (!order) return;
-    {
-        std::lock_guard<std::mutex> lock(pending_orders_mtx_);
-        for (auto it = pending_orders_.begin(); it != pending_orders_.end(); ++it) {
-            if (it->second.order == order) {
-                pending_orders_.erase(it);
-                break;
-            }
-        }
-    }
-    order_pool_.release(order);  // Returns to pool or deletes if heap-allocated
+    order_pool_.release(order);
 }
 
 void CoinbaseAdapter::update_pending_async_order(const OrderEvent& ev, double leaves_qty) {
-    if (ev.client_order_id.empty() && ev.venue_order_id.empty()) return;
-
-    PendingAsyncOrder pending;
-    bool finalize = false;
-    async_order_status_t final_status = ASYNC_ORDER_PENDING;
-
-    {
-        std::lock_guard<std::mutex> lock(pending_orders_mtx_);
-        auto it = pending_orders_.find(ev.client_order_id);
-        if (it == pending_orders_.end() && !ev.venue_order_id.empty()) {
-            for (auto iter = pending_orders_.begin(); iter != pending_orders_.end(); ++iter) {
-                if (iter->second.venue_order_id == ev.venue_order_id) {
-                    it = iter;
-                    break;
-                }
-            }
-        }
-        if (it == pending_orders_.end()) return;
-
-        if (!ev.venue_order_id.empty() && it->second.venue_order_id.empty()) {
-            it->second.venue_order_id = ev.venue_order_id;
-        }
-
-        if (ev.type == OrderEventType::ACKED) {
-            return;
-        }
-
-        if (ev.type == OrderEventType::PARTIAL) {
-            if (it->second.order) {
-                it->second.order->fill.venue_id = state_.venue_id;
-                rest_helpers::safe_strcpy(it->second.order->fill.symbol, it->second.symbol);
-                rest_helpers::safe_strcpy(it->second.order->fill.side, it->second.side);
-                if (!ev.venue_order_id.empty()) {
-                    rest_helpers::safe_strcpy(it->second.order->fill.order_id, ev.venue_order_id);
-                }
-                it->second.order->fill.size = ev.filled_qty;
-                it->second.order->fill.price = ev.avg_price > 0.0 ? ev.avg_price : it->second.ref_price;
-                it->second.order->fill.ts_local = tsc_cycles();
-            }
-            return;
-        }
-
-        if (ev.type == OrderEventType::FILLED) {
-            finalize = true;
-            final_status = ASYNC_ORDER_FILLED;
-        } else if (ev.type == OrderEventType::CANCELED || ev.type == OrderEventType::REJECTED) {
-            finalize = true;
-            final_status = ASYNC_ORDER_REJECTED;
-        } else {
-            return;
-        }
-
-        pending = std::move(it->second);
-        pending_orders_.erase(it);
-    }
-
-    if (!finalize || !pending.order) return;
-
-    pending.order->complete_time_ns = tsc_cycles();
-    async_order_status_update(pending.order, final_status);
-
-    if (final_status == ASYNC_ORDER_FILLED) {
-        pending.order->fill.venue_id = state_.venue_id;
-        if (!ev.venue_order_id.empty()) {
-            rest_helpers::safe_strcpy(pending.order->fill.order_id, ev.venue_order_id);
-        } else if (!pending.venue_order_id.empty()) {
-            rest_helpers::safe_strcpy(pending.order->fill.order_id, pending.venue_order_id);
-        }
-        rest_helpers::safe_strcpy(pending.order->fill.symbol, pending.symbol);
-        rest_helpers::safe_strcpy(pending.order->fill.side, pending.side);
-        pending.order->fill.size = ev.filled_qty > 0.0 ? ev.filled_qty : pending.qty;
-        pending.order->fill.price = ev.avg_price > 0.0 ? ev.avg_price : pending.ref_price;
-        pending.order->fill.ts_local = tsc_cycles();
-    } else {
-        pending.order->error_msg = "Order rejected/canceled";
-    }
-
-    if (pending.callback) {
-        pending.callback(pending.order, pending.user);
-    }
+    (void)ev;
     (void)leaves_qty;
 }
 

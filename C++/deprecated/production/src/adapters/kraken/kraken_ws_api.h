@@ -1,4 +1,5 @@
 #pragma once
+#error "kraken_ws_api disabled; OrderSocketExecutor is the only execution path"
 /**
  * Kraken WebSocket v2 API for Low-Latency Order Entry
  *
@@ -27,8 +28,7 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include "core/config/params.h"
-
-class WsClientAsync;
+#include "Websocket/ws_client_async.h"
 
 class KrakenWsApi {
 public:

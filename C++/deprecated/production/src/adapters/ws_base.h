@@ -1,4 +1,5 @@
 #pragma once
+#error "ws_base disabled; OrderSocketExecutor is the only execution path"
 /**
  * ws_base.h - Common Base Classes for Venue WebSocket Handlers
  *
@@ -20,19 +21,19 @@
  */
 
 // Common types, callbacks, configurations, statistics
-#include "common/websocket/ws_types.h"
+#include "common/Websocket/ws_types.h"
 
 // CRTP base for market data input handlers
-#include "common/websocket/ws_input_base.h"
+#include "common/Websocket/ws_input_base.h"
 
 // CRTP base for order execution output handlers
-#include "common/websocket/ws_output_base.h"
+#include "common/Websocket/ws_output_base.h"
 
 // Symbol normalization and parsing utilities
-#include "common/websocket/ws_util.h"
+#include "common/Websocket/ws_util.h"
 
 // Dependencies that were in the original header (for compatibility)
-#include "common/websocket/ws_client_async.h"
+#include "common/Websocket/ws_client_async.h"
 #include "common/symbol_cache.h"
 #include "common/parsing/fast_parser.h"
 #include "venue/venue_stream.h"

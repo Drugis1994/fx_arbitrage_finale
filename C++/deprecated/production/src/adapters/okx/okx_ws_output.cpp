@@ -7,6 +7,7 @@
 
 #include "okx_ws_output.h"
 #include "parsing/fast_parser.h"
+#include "Websocket/ws_client_async.h"
 
 #include <ctime>
 #include <cstdio>
@@ -29,7 +30,6 @@ bool OkxWsOutput::connect_impl() {
 
     ws_->set_venue_id(okx_config_.venue_id);
     ws_->set_ping_interval(okx_config_.ping_interval_sec);
-    ws_->set_compression_enabled(true);  // OKX supports permessage-deflate
     ws_->set_on_connect([this]() { handle_ws_connect(); });
 
     ws_->start();
@@ -72,7 +72,7 @@ std::string OkxWsOutput::place_market_order_impl(const char* symbol, const char*
     pending.symbol = symbol;
     pending.side = side;
     pending.callback = std::move(cb);
-    pending.submit_time_ns = tsc_cycles();
+    pending.submit_time_cycles = tsc_cycles();
     add_pending(client_id, std::move(pending));
 
     // OKX order format - fast snprintf
@@ -108,7 +108,7 @@ std::string OkxWsOutput::place_limit_order_impl(const char* symbol, const char* 
     pending.symbol = symbol;
     pending.side = side;
     pending.callback = std::move(cb);
-    pending.submit_time_ns = tsc_cycles();
+    pending.submit_time_cycles = tsc_cycles();
     add_pending(client_id, std::move(pending));
 
     // Map TIF to OKX ordType
@@ -149,7 +149,7 @@ std::string OkxWsOutput::cancel_order_impl(const char* symbol, const char* order
     pending.request_id = client_id;
     pending.symbol = symbol;
     pending.callback = std::move(cb);
-    pending.submit_time_ns = tsc_cycles();
+    pending.submit_time_cycles = tsc_cycles();
     add_pending(client_id, std::move(pending));
 
     // Fast snprintf
@@ -168,6 +168,7 @@ std::string OkxWsOutput::cancel_order_impl(const char* symbol, const char* order
 
 void OkxWsOutput::parse_response_impl(std::string_view msg) {
     // Called from handle_message after basic parsing
+    (void)msg;
 }
 
 // =============================================================================
@@ -183,6 +184,7 @@ void OkxWsOutput::handle_ws_connect() {
 }
 
 void OkxWsOutput::handle_message(std::string_view msg) {
+    TRACE_ONCE("ws_output_message", "adapter=okx");
     if (msg == "pong") return;
 
     auto& parser = fast_json::get_dom_parser();
@@ -236,7 +238,7 @@ void OkxWsOutput::handle_message(std::string_view msg) {
 std::string OkxWsOutput::build_login_payload() {
     auto now = std::time(nullptr);
     char ts_buf[params::buffers::TIMESTAMP_BUFFER_SIZE];
-    int ts_len = snprintf(ts_buf, sizeof(ts_buf), "%lld", (long long)now);
+    snprintf(ts_buf, sizeof(ts_buf), "%lld", (long long)now);
 
     char sign_str[params::buffers::SIGNATURE_BUFFER_SIZE];
     int sign_len = snprintf(sign_str, sizeof(sign_str), "%sGET/users/self/verify", ts_buf);
@@ -287,10 +289,10 @@ void OkxWsOutput::parse_order_response(dom::element& doc) {
     if (!get_pending(std::string(request_id), pending)) return;
 
     adapter::OrderResult result{};
-    result.ts_local = tsc_cycles();
+    result.ts_local_cycles = tsc_cycles();
 
     // Calculate latency using WsOutputBase helper
-    add_latency(tsc_to_ns_fast(result.ts_local - pending.submit_time_ns));
+    add_latency(ticks_cycles_to_ns(result.ts_local_cycles - pending.submit_time_cycles));
 
     std::string_view code;
     if (!doc["code"].get_string().get(code) && code == "0") {

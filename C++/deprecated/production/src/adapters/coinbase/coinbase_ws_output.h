@@ -1,4 +1,5 @@
 #pragma once
+#error "coinbase_ws_output disabled; OrderSocketExecutor is the only execution path"
 /**
  * coinbase_ws_output.h - Coinbase Outgoing (Private/User) WebSocket Handler
  *

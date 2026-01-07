@@ -1,8 +1,10 @@
 #include "coinbase_ws_output.h"
 #include "coinbase_adapter.h"
+#include "utils/logger.h"
 #include "parsing/fast_parser.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
+#include "utils/ticks.h"
 #include "core/config/params.h"
 
 #include <simdjson.h>
@@ -74,7 +76,7 @@ void CoinbaseWsOut::start(CoinbaseAdapter& adapter, const std::vector<std::strin
                 OrderEvent ev{};
                 ev.venue_id = adapter.state_.venue_id;
                 ev.type = OrderEventType::DISCONNECT;
-                ev.ts_ns_local = mono_ns_fast();
+                ev.ts_local_cycles = ticks_now_cycles();
                 adapter.submit_order_event(ev);
             }
         }
@@ -82,7 +84,6 @@ void CoinbaseWsOut::start(CoinbaseAdapter& adapter, const std::vector<std::strin
 
     adapter.user_ws_client_->set_venue_id(adapter.state_.venue_id);
     adapter.user_ws_client_->set_ping_interval(adapter.state_.ws_ping_sec);
-    adapter.user_ws_client_->set_compression_enabled(true);  // Coinbase recommends permessage-deflate
     adapter.user_ws_client_->set_sub_delay_ms(params::network::COINBASE_SUB_DELAY_MS);
     adapter.user_ws_client_->set_on_connect([&adapter]() {
         bool was_ever = adapter.user_ws_ever_connected_.exchange(true, std::memory_order_relaxed);
@@ -91,7 +92,7 @@ void CoinbaseWsOut::start(CoinbaseAdapter& adapter, const std::vector<std::strin
             OrderEvent ev{};
             ev.venue_id = adapter.state_.venue_id;
             ev.type = OrderEventType::RECONNECT;
-            ev.ts_ns_local = mono_ns_fast();
+            ev.ts_local_cycles = ticks_now_cycles();
             adapter.submit_order_event(ev);
             // Note: RESYNC_BEGIN events are handled internally by adapter.start_resync()
             // but not published to the new per-venue order_bus (no EventType for it)
@@ -148,6 +149,7 @@ void CoinbaseWsOut::stop(CoinbaseAdapter& adapter) {
 }
 
 void CoinbaseWsOut::handle_message(CoinbaseAdapter& adapter, std::string_view msg) {
+    TRACE_ONCE("ws_output_message", "adapter=coinbase");
     auto& parser = fast_json::get_dom_parser();
     auto& ws_buf = fast_json::get_ws_buffer();
     const char* buf = ws_buf.prepare(msg);
@@ -274,29 +276,29 @@ void CoinbaseWsOut::handle_user_channel(CoinbaseAdapter& adapter, simdjson::dom:
                 if (status == "FILLED") {
                     ev.type = OrderEventType::FILLED;
                     adapter.update_pending_async_order(ev, leaves_qty);
-                    ev.ts_ns_local = mono_ns_fast();
+                    ev.ts_local_cycles = ticks_now_cycles();
                     adapter.submit_order_event(ev);
                 } else if (status == "CANCELLED" || status == "EXPIRED" || status == "CANCEL_QUEUED") {
                     ev.type = OrderEventType::CANCELED;
                     adapter.update_pending_async_order(ev, leaves_qty);
-                    ev.ts_ns_local = mono_ns_fast();
+                    ev.ts_local_cycles = ticks_now_cycles();
                     adapter.submit_order_event(ev);
                 } else if (status == "FAILED") {
                     ev.type = OrderEventType::REJECTED;
                     ev.error_code = -1;
                     adapter.update_pending_async_order(ev, leaves_qty);
-                    ev.ts_ns_local = mono_ns_fast();
+                    ev.ts_local_cycles = ticks_now_cycles();
                     adapter.submit_order_event(ev);
                 } else if (status == "OPEN" || status == "PENDING") {
                     if (filled_qty > 0.0 && leaves_qty > 0.0) {
                         ev.type = OrderEventType::PARTIAL;
                         adapter.update_pending_async_order(ev, leaves_qty);
-                        ev.ts_ns_local = mono_ns_fast();
+                        ev.ts_local_cycles = ticks_now_cycles();
                         adapter.submit_order_event(ev);
                     } else {
                         ev.type = OrderEventType::ACKED;
                         adapter.update_pending_async_order(ev, leaves_qty);
-                        ev.ts_ns_local = mono_ns_fast();
+                        ev.ts_local_cycles = ticks_now_cycles();
                         adapter.submit_order_event(ev);
                     }
                 }

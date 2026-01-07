@@ -26,7 +26,6 @@ Handles order submission and fill simulation.
 - **`depth_simulator.cpp`** (1,210 lines) - Simulates orderbook fills with SIMD validation
 - **`pair_arb_executor.cpp`** - Executes 2-leg pair arbitrage trades
 - **`order_executor.cpp`** - Generic order execution coordinator
-- **`order_send_wrappers.cpp`** - Async order submission wrappers
 
 **Depth Simulator:**
 ```cpp

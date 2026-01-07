@@ -6,7 +6,6 @@
 #include "auth/hmac_sha256.h"
 #include "auth/hmac_fast.h"
 #include "venue/venue_symbol_normalizer.h"
-#include "okx_ws_output.h"
 #include "okx_prebuilt.h"
 #include <simdjson.h>
 #include <mutex>
@@ -35,14 +34,7 @@ public:
     int cancel_order_impl(const char* order_id);
     int get_open_orders_impl(venue_order_t* out, size_t max, size_t* n);
 
-    // Async order execution (true async via WS API)
-    async_order_t* place_market_async_impl(const char* sym, const char* side, double size,
-                                            on_async_order_cb cb, void* user);
-    async_order_t* place_ioc_async_impl(const char* sym, const char* side, double size, double price,
-                                         on_async_order_cb cb, void* user);
-
-    // WebSocket Order API initialization (called from factory)
-    void init_ws_order_api();
+    // Disconnect hook (no-op override)
     void on_disconnect();
 
     friend class OkxWsIn;
@@ -60,16 +52,9 @@ private:
     std::vector<std::string> auth_headers(const std::string& method, const std::string& path,
                                           const std::string& body = "");
 
-    // WebSocket Order API for low-latency order execution (CRTP-based)
-    std::unique_ptr<ws::OkxWsOutput> ws_out_;
-    std::atomic<bool> ws_out_enabled_{false};
-    std::atomic<uint64_t> ws_orders_sent_{0};
-    // ws_orders_fallback now in CommonState (state_.ws_orders_fallback)
-
     // REST fallback implementations
     int place_market_rest(const std::string& okx_sym, const char* side, double qty, venue_fill_t* out);
     int place_limit_rest(const std::string& okx_sym, const char* side, double qty, double price, venue_order_t* out);
-    bool parse_ws_fill(const std::string& response, const std::string& okx_sym, const char* side, venue_fill_t* out);
     bool fetch_order_fill_rest(const std::string& okx_sym, const std::string& order_id,
                                venue_fill_t* out, std::string* state_out);
     bool fetch_order_fill_with_retry(const std::string& okx_sym, const std::string& order_id,

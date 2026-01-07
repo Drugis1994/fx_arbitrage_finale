@@ -1,5 +1,5 @@
 // okx_adapter.cpp - OKX V5 adapter implementation
-// Split files: okx_rest_orders.cpp, okx_async_orders.cpp
+// Split files: okx_rest_orders.cpp
 
 #include "okx_adapter.h"
 #include "base_adapter_impl.h"
@@ -9,18 +9,16 @@
 #include "auth/hmac_sha256.h"
 #include "http/http_helpers.h"
 #include "parsing/simdjson_helpers.h"
-#include "websocket/ws_constants.h"
+#include "Websocket/ws_constants.h"
 #include "fee_loader.h"
 #include "utilities/time_sync.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 #include "core/config/params.h"
 #include "./okx_ws_input.h"
-#include <nlohmann/json.hpp>
 #include <chrono>
 
 using namespace simdjson;
-using json = nlohmann::json;
 
 namespace adapter {
 
@@ -75,30 +73,66 @@ std::vector<std::string> OkxAdapter::auth_headers(const std::string& method,
     return hb.to_vector();
 }
 
+static std::string build_json_object_array(const std::vector<std::string>& items, size_t start, size_t end) {
+    std::string out;
+    size_t total = 2;
+    for (size_t i = start; i < end; ++i) total += items[i].size() + 1;
+    out.reserve(total);
+    out.push_back('[');
+    for (size_t i = start; i < end; ++i) {
+        if (i > start) out.push_back(',');
+        out.append(items[i]);
+    }
+    out.push_back(']');
+    return out;
+}
+
 std::string OkxAdapter::build_subscribe_payload(const std::vector<std::string>& symbols, int channels) {
-    std::vector<json> args;
+    std::vector<std::string> other_args;
+    std::vector<std::string> depth_args;
+
+    const char* depth_channel = "books5";
 
     for (const auto& sym : symbols) {
         std::string okx_sym = symbol_to_venue(sym);
         // bbo-tbt provides 10ms tick-by-tick BBO updates (vs 100ms for tickers)
-        if (channels & CHANNEL_QUOTES) args.push_back({{"channel", "bbo-tbt"}, {"instId", okx_sym}});
-        if (channels & CHANNEL_TRADES) args.push_back({{"channel", "trades"}, {"instId", okx_sym}});
-        if (channels & CHANNEL_DEPTH) args.push_back({{"channel", "books"}, {"instId", okx_sym}});  // 400 levels instead of 5
+        if (channels & CHANNEL_QUOTES) {
+            char buf[params::buffers::TEMP_FORMAT_BUFFER_MEDIUM];
+            int len = snprintf(buf, sizeof(buf), R"({"channel":"bbo-tbt","instId":"%s"})", okx_sym.c_str());
+            other_args.emplace_back(buf, static_cast<size_t>(len));
+        }
+        if (channels & CHANNEL_TRADES) {
+            char buf[params::buffers::TEMP_FORMAT_BUFFER_MEDIUM];
+            int len = snprintf(buf, sizeof(buf), R"({"channel":"trades","instId":"%s"})", okx_sym.c_str());
+            other_args.emplace_back(buf, static_cast<size_t>(len));
+        }
+        if (channels & CHANNEL_DEPTH) {
+            char buf[params::buffers::TEMP_FORMAT_BUFFER_MEDIUM];
+            int len = snprintf(buf, sizeof(buf), R"({"channel":"%s","instId":"%s"})", depth_channel, okx_sym.c_str());
+            depth_args.emplace_back(buf, static_cast<size_t>(len));
+        }
     }
-    if (args.empty()) return "";
+    if (other_args.empty() && depth_args.empty()) return "";
 
     // OKX limits channels per subscribe message; batch for safety.
-    const size_t kMaxArgsPerMsg = params::buffers::OKX_BATCH_SIZE;
     std::string result;
-    for (size_t i = 0; i < args.size(); i += kMaxArgsPerMsg) {
-        size_t end = i + kMaxArgsPerMsg;
-        if (end > args.size()) end = args.size();
-        json msg;
-        msg["op"] = "subscribe";
-        msg["args"] = std::vector<json>(args.begin() + i, args.begin() + end);
-        if (!result.empty()) result += '\n';
-        result += msg.dump();
-    }
+    auto append_batches = [&](const std::vector<std::string>& args, size_t batch_size) {
+        if (args.empty() || batch_size == 0) return;
+        for (size_t i = 0; i < args.size(); i += batch_size) {
+            size_t end = i + batch_size;
+            if (end > args.size()) end = args.size();
+            std::string args_json = build_json_object_array(args, i, end);
+            std::string msg;
+            msg.reserve(64 + args_json.size());
+            msg += R"({"op":"subscribe","args":)";
+            msg += args_json;
+            msg += '}';
+            if (!result.empty()) result += '\n';
+            result += msg;
+        }
+    };
+    append_batches(other_args, params::venues::okx::SUBSCRIBE_BATCH);
+    append_batches(depth_args, params::venues::okx::DEPTH_SUBSCRIBE_BATCH);
     return result;
 }
 
@@ -187,16 +221,17 @@ void OkxAdapter::handle_ws_message(std::string_view msg) {
     OkxWsIn::handle_message(*this, msg);
 }
 
+void OkxAdapter::on_disconnect() {
+    // WS order API disabled.
+}
+
 } // namespace adapter
 
 venue_stream_t* okx_stream_create(const venue_config_t* cfg) {
     using namespace adapter;
+    TRACE_ONCE("adapter_create", "adapter=okx");
     auto* stream = create_adapter_stream<OkxAdapter>(cfg, "okx");
     WIRE_ADAPTER_INTERFACE(stream, OkxAdapter, okx);
-
-    // Initialize WebSocket Order API if credentials are present
-    auto* adapter = static_cast<OkxAdapter*>(stream->state);
-    adapter->init_ws_order_api();
 
     return stream;
 }

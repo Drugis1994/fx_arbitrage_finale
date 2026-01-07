@@ -1,17 +1,19 @@
 #pragma once
+#error "okx_ws_output disabled; OrderSocketExecutor is the only execution path"
 /**
- * okx_ws_output.h - OKX Order Execution WebSocket (Using ws_base.h)
+ * okx_ws_output.h - OKX Order Execution WebSocket
  *
  * Inherits from WsOutputBase - only implements venue-specific order logic.
  *
  * OKX WebSocket API: https://www.okx.com/docs-v5/en/#websocket-api-trade
  */
 
-#include "../ws_base.h"
+#include "common/Websocket/ws_output_base.h"
 #include "auth/hmac_ultra.h"
 #include "order_event_bus_okx.h"
 #include "utils/logger.h"
 #include "config/params.h"
+#include "Websocket/ws_client_async.h"
 
 #include <simdjson.h>
 
@@ -25,6 +27,7 @@ struct OkxOutputConfig : adapter::WsOutputConfig {
         venue_id = params::venues::okx::DEFAULT_VENUE_ID;
         ws_url = "wss://ws.okx.com:8443/ws/v5/private";
         ping_interval_sec = params::venues::okx::WS_PING_SEC;
+        thread_name = "okx_out";
     }
 };
 

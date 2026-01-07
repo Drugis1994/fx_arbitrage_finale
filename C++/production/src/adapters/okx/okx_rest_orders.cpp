@@ -16,6 +16,14 @@ using namespace simdjson;
 
 namespace adapter {
 
+namespace {
+[[gnu::always_inline]] inline uint64_t okx_stale_timeout_cycles() {
+    static const uint64_t kStaleTimeoutCycles =
+        ticks_ms_to_cycles(params::venues::okx::STALE_TIMEOUT_MS);
+    return kStaleTimeoutCycles;
+}
+}  // namespace
+
 // =============================================================================
 // Balance Operations
 // =============================================================================
@@ -69,70 +77,13 @@ int OkxAdapter::get_balances_impl(venue_balance_t* out, size_t max, size_t* n) {
                 out[count].free = free;
                 out[count].locked = frozen;
                 out[count].total = free + frozen;
-                out[count].ts_local = tsc_cycles();
+                out[count].ts_local_cycles = tsc_cycles();
                 count++;
             }
         }
     }
     *n = count;
     return 0;
-}
-
-// =============================================================================
-// WS Fill Parsing
-// =============================================================================
-
-bool OkxAdapter::parse_ws_fill(const std::string& response, const std::string& okx_sym,
-                                const char* side, venue_fill_t* out) {
-    // Parse with simdjson DOM
-    auto& parser = fast_json::get_dom_parser();
-    padded_string padded(response);
-    dom::element doc;
-    if (parser.parse(padded).get(doc)) return false;
-
-    // OKX WS response: {"id":"...", "op":"order", "code":"0", "data":[{"ordId":"...", ...}]}
-    std::string_view code_sv;
-    if (doc["code"].get_string().get(code_sv) || code_sv != "0") return false;
-
-    dom::array data_arr;
-    if (doc["data"].get_array().get(data_arr) || data_arr.size() == 0) return false;
-
-    dom::element data = data_arr.at(0);
-    out->venue_id = state_.venue_id;
-
-    std::string_view sv;
-    if (!data["ordId"].get_string().get(sv)) {
-        rest_helpers::safe_strcpy(out->order_id, std::string(sv));
-    }
-    rest_helpers::safe_strcpy(out->symbol, okx_sym);
-    rest_helpers::safe_strcpy(out->side, side);
-
-    auto parse_field = [&sv](simdjson::dom::element& obj, const char* key, double* out_val) {
-        if (!obj[key].get_string().get(sv)) {
-            fast_parse::parse_double(sv, *out_val);
-            return true;
-        }
-        return false;
-    };
-
-    // Prefer cumulative/filled sizes if present; fall back to request size.
-    double size = 0.0;
-    if (!parse_field(data, "accFillSz", &size)) {
-        parse_field(data, "fillSz", &size);
-    }
-    if (size <= 0.0) {
-        parse_field(data, "sz", &size);
-    }
-
-    double price = 0.0;
-    if (!parse_field(data, "avgPx", &price) || price <= 0.0) {
-        parse_field(data, "fillPx", &price);
-    }
-
-    if (size > 0.0) out->size = size;
-    if (price > 0.0) out->price = price;
-    out->ts_local = tsc_cycles();
-    return true;
 }
 
 // =============================================================================
@@ -199,7 +150,7 @@ bool OkxAdapter::fetch_order_fill_rest(const std::string& okx_sym, const std::st
     if (acc_fill > 0.0) out->size = acc_fill;
     if (avg_px > 0.0) out->price = avg_px;
     out->venue_id = state_.venue_id;
-    out->ts_local = tsc_cycles();
+    out->ts_local_cycles = tsc_cycles();
     return true;
 }
 
@@ -269,7 +220,7 @@ int OkxAdapter::place_market_prebuilt(OkxPrebuiltOrder* order, double qty, venue
     rest_helpers::safe_strcpy(out->symbol, std::string(order->symbol));
     rest_helpers::safe_strcpy(out->side, order->side);
     out->size = qty;
-    out->ts_local = tsc_cycles();
+    out->ts_local_cycles = tsc_cycles();
     return 0;
 }
 
@@ -318,7 +269,7 @@ int OkxAdapter::place_market_rest(const std::string& okx_sym, const char* side, 
     rest_helpers::safe_strcpy(out->symbol, okx_sym);
     rest_helpers::safe_strcpy(out->side, side);
     out->size = qty;
-    out->ts_local = tsc_cycles();
+    out->ts_local_cycles = tsc_cycles();
     return 0;
 }
 
@@ -328,56 +279,15 @@ int OkxAdapter::place_market_rest(const std::string& okx_sym, const char* side, 
 
 int OkxAdapter::place_market_impl(const char* symbol, const char* side, double size, venue_fill_t* out) {
     std::lock_guard<std::mutex> rest_lock(rest_mutex_);  // REST Safety Contract
-    if (feed_stale(params::venues::okx::STALE_TIMEOUT_MS) || !check_drift(params::venues::okx::STALE_TIMEOUT_MS) || !rest_allow()) return -1;
+    if (feed_stale_cycles(okx_stale_timeout_cycles()) ||
+        !check_drift(params::venues::okx::STALE_TIMEOUT_MS) || !rest_allow()) return -1;
     sleep_backoff();
 
     std::string okx_sym = symbol_to_venue(symbol);
     double adj_qty = size;
     if (!validate_order(okx_sym, size, 0.0, &adj_qty)) return -1;
 
-    // Try WebSocket API first for lower latency
-    if (ws_out_enabled_.load() && ws_out_ && ws_out_->is_connected()) {
-        std::promise<adapter::OrderResult> promise;
-        auto future = promise.get_future();
-
-        ws_out_->place_market_order(okx_sym.c_str(), side, adj_qty,
-            [&promise](const adapter::OrderResult& result) {
-                promise.set_value(result);
-            });
-
-        // Wait for WS response
-        if (future.wait_for(std::chrono::seconds(params::timing::ORDER_FUTURE_WAIT_SEC)) == std::future_status::ready) {
-            auto result = future.get();
-            if (result.success) {
-                // Copy order ID from result
-                strncpy(out->order_id, result.order_id, sizeof(out->order_id) - 1);
-                out->order_id[sizeof(out->order_id) - 1] = '\0';
-                out->size = result.filled_qty;
-                out->price = result.avg_price;
-                out->venue_id = state_.venue_id;
-
-                if (!(out->size > 0.0 && out->price > 0.0) && out->order_id[0]) {
-                    if (fetch_order_fill_with_retry(okx_sym, out->order_id, out)) {
-                        ws_orders_sent_.fetch_add(1, std::memory_order_relaxed);
-                        log_event("okx", "ws_order_fill", "id=%s", out->order_id);
-                        return 0;
-                    }
-                }
-                if (out->size > 0.0 && out->price > 0.0) {
-                    ws_orders_sent_.fetch_add(1, std::memory_order_relaxed);
-                    log_event("okx", "ws_order_ack", "id=%s", out->order_id);
-                    return 0;
-                }
-                log_event("okx", "ws_order_no_fill", "id=%s", out->order_id);
-                return -1;
-            }
-        }
-        // WS failed or timed out, fall back to REST
-        state_.conn_stats.ws_orders_fallback.fetch_add(1, std::memory_order_relaxed);
-        log_event("okx", "ws_order_fallback", "falling back to REST");
-    }
-
-    // REST fallback - try prebuilt first for lower latency (~200ns faster)
+    // REST path - try prebuilt first for lower latency (~200ns faster)
     OkxPrebuiltOrder* prebuilt = get_prebuilt(okx_sym, side);
     if (prebuilt) {
         if (place_market_prebuilt(prebuilt, adj_qty, out) == 0) {
@@ -413,7 +323,8 @@ int OkxAdapter::place_market_impl(const char* symbol, const char* side, double s
 
 int OkxAdapter::place_limit_impl(const char* symbol, const char* side, double size, double price, venue_order_t* out) {
     std::lock_guard<std::mutex> rest_lock(rest_mutex_);  // REST Safety Contract
-    if (feed_stale(params::venues::okx::STALE_TIMEOUT_MS) || !check_drift(params::venues::okx::STALE_TIMEOUT_MS) || !rest_allow()) return -1;
+    if (feed_stale_cycles(okx_stale_timeout_cycles()) ||
+        !check_drift(params::venues::okx::STALE_TIMEOUT_MS) || !rest_allow()) return -1;
     sleep_backoff();
 
     std::string okx_sym = symbol_to_venue(symbol);
@@ -464,7 +375,7 @@ int OkxAdapter::place_limit_impl(const char* symbol, const char* side, double si
     rest_helpers::safe_strcpy(out->type, "limit");
     out->price = price;
     out->size = adj_qty;
-    out->ts_local = tsc_cycles();
+    out->ts_local_cycles = tsc_cycles();
     return 0;
 }
 
@@ -474,7 +385,8 @@ int OkxAdapter::place_limit_impl(const char* symbol, const char* side, double si
 
 int OkxAdapter::place_ioc_impl(const char* symbol, const char* side, double size, double price, venue_fill_t* out) {
     std::lock_guard<std::mutex> rest_lock(rest_mutex_);  // REST Safety Contract
-    if (feed_stale(params::venues::okx::STALE_TIMEOUT_MS) || !check_drift(params::venues::okx::STALE_TIMEOUT_MS) || !rest_allow()) return -1;
+    if (feed_stale_cycles(okx_stale_timeout_cycles()) ||
+        !check_drift(params::venues::okx::STALE_TIMEOUT_MS) || !rest_allow()) return -1;
     sleep_backoff();
 
     std::string okx_sym = symbol_to_venue(symbol);
@@ -532,7 +444,7 @@ int OkxAdapter::place_ioc_impl(const char* symbol, const char* side, double size
     rest_helpers::safe_strcpy(out->side, side);
     out->price = price;
     out->size = adj_qty;  // Requested size; actual fill may be partial
-    out->ts_local = tsc_cycles();
+    out->ts_local_cycles = tsc_cycles();
     log_event("okx", "place_ioc", "sym=%s side=%s size=%.8f price=%.8f",
               okx_sym.c_str(), side, adj_qty, price);
     return 0;
@@ -544,7 +456,8 @@ int OkxAdapter::place_ioc_impl(const char* symbol, const char* side, double size
 
 int OkxAdapter::place_fok_impl(const char* symbol, const char* side, double size, double price, venue_fill_t* out) {
     std::lock_guard<std::mutex> rest_lock(rest_mutex_);  // REST Safety Contract
-    if (feed_stale(params::venues::okx::STALE_TIMEOUT_MS) || !check_drift(params::venues::okx::STALE_TIMEOUT_MS) || !rest_allow()) return -1;
+    if (feed_stale_cycles(okx_stale_timeout_cycles()) ||
+        !check_drift(params::venues::okx::STALE_TIMEOUT_MS) || !rest_allow()) return -1;
     sleep_backoff();
 
     std::string okx_sym = symbol_to_venue(symbol);
@@ -603,7 +516,7 @@ int OkxAdapter::place_fok_impl(const char* symbol, const char* side, double size
     rest_helpers::safe_strcpy(out->side, side);
     out->price = price;
     out->size = adj_qty;  // FOK fills completely or not at all
-    out->ts_local = tsc_cycles();
+    out->ts_local_cycles = tsc_cycles();
     log_event("okx", "place_fok", "sym=%s side=%s size=%.8f price=%.8f",
               okx_sym.c_str(), side, adj_qty, price);
     return 0;
@@ -677,7 +590,7 @@ int OkxAdapter::get_open_orders_impl(venue_order_t* out, size_t max, size_t* n) 
         if (!o["px"].get_string().get(sv)) fast_parse::parse_double(sv, out[count].price);
         if (!o["sz"].get_string().get(sv)) fast_parse::parse_double(sv, out[count].size);
         if (!o["accFillSz"].get_string().get(sv)) fast_parse::parse_double(sv, out[count].filled);
-        out[count].ts_local = tsc_cycles();
+        out[count].ts_local_cycles = tsc_cycles();
         count++;
     }
     *n = count;
