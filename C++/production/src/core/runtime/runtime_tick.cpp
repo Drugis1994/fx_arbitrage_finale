@@ -10,7 +10,7 @@
 void runtime_apply_tick_by_indices(runtime_ctx *ctx, int venue_id,
                                     int i0, int j0,
                                     double bid, double ask,
-                                    uint64_t ingress_ts) {
+                                    tick_time_t ingress_ts_cycles) {
     // SEAL INVARIANT: After runtime_start(), all maps are immutable
     assert(ctx->phase.load(std::memory_order_relaxed) == runtime_ctx::Phase::RUNNING &&
            "apply_tick called before runtime_start() - seal invariant violated");
@@ -29,15 +29,15 @@ void runtime_apply_tick_by_indices(runtime_ctx *ctx, int venue_id,
     if (ctx->use_global_engine) {
         bool did_update = false;
         ctx->mat_version.fetch_add(1, std::memory_order_acquire);
-        if (runtime_should_update(&ctx->mat, ctx->prov, i0, j0, bid_ab, ask_a_per_b, ingress_ts)) {
-            runtime_update_pair_with_inverse(&ctx->mat, ctx->prov, i0, j0, venue_id, ingress_ts,
+        if (runtime_should_update(&ctx->mat, ctx->prov, i0, j0, bid_ab, ask_a_per_b, ingress_ts_cycles)) {
+            runtime_update_pair_with_inverse(&ctx->mat, ctx->prov, i0, j0, venue_id, ingress_ts_cycles,
                                               bid_ab, ask_a_per_b, ask);
             did_update = true;
         }
         ctx->mat_version.fetch_add(1, std::memory_order_release);
 
         if (did_update) [[likely]] {
-            if (!engine_push_tick(ctx->eng, i0 + 1, j0 + 1, venue_id, bid_ab, ask_a_per_b, ingress_ts))
+            if (!engine_push_tick(ctx->eng, i0 + 1, j0 + 1, venue_id, bid_ab, ask_a_per_b, ingress_ts_cycles))
                 ctx->ingest_dropped.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -48,15 +48,15 @@ void runtime_apply_tick_by_indices(runtime_ctx *ctx, int venue_id,
         if (book) [[likely]] {
             bool book_updated = false;
             book->version.fetch_add(1, std::memory_order_acquire);
-            if (runtime_should_update(&book->mat, book->prov, i0, j0, bid_ab, ask_a_per_b, ingress_ts)) {
-                runtime_update_pair_with_inverse(&book->mat, book->prov, i0, j0, venue_id, ingress_ts,
+            if (runtime_should_update(&book->mat, book->prov, i0, j0, bid_ab, ask_a_per_b, ingress_ts_cycles)) {
+                runtime_update_pair_with_inverse(&book->mat, book->prov, i0, j0, venue_id, ingress_ts_cycles,
                                                   bid_ab, ask_a_per_b, ask);
                 book_updated = true;
             }
             book->version.fetch_add(1, std::memory_order_release);
 
             if (book_updated && book->eng) {
-                if (!engine_push_tick(book->eng, i0 + 1, j0 + 1, venue_id, bid_ab, ask_a_per_b, ingress_ts))
+                if (!engine_push_tick(book->eng, i0 + 1, j0 + 1, venue_id, bid_ab, ask_a_per_b, ingress_ts_cycles))
                     ctx->ingest_dropped.fetch_add(1, std::memory_order_relaxed);
             }
         } else {
@@ -74,7 +74,7 @@ int runtime_push_tick_by_indices(runtime_ctx *ctx,
                                   int i0, int j0,
                                   int venue_id,
                                   double bid, double ask,
-                                  uint64_t ts_ns) {
+                                  tick_time_t ts_cycles) {
     if (!ctx) [[unlikely]] {
         return 0;
     }
@@ -99,23 +99,29 @@ int runtime_push_tick_by_indices(runtime_ctx *ctx,
         return 0;
     }
 
-    uint64_t ingress_ts = ts_ns ? ts_ns : ticks_now_ns();
-    runtime_apply_tick_by_indices(ctx, venue_id, i0, j0, bid, ask, ingress_ts);
+    if (ts_cycles == 0) [[unlikely]] {
+        ctx->ingest_dropped.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    tick_time_t ingress_ts_cycles = ts_cycles;
+    runtime_apply_tick_by_indices(ctx, venue_id, i0, j0, bid, ask, ingress_ts_cycles);
     return 1;
 }
 
-int runtime_push_full(runtime_ctx *ctx, const double *BID, const double *ASK) {
+int runtime_push_full(runtime_ctx *ctx, const double *BID, const double *ASK, tick_time_t ts_cycles) {
     if (!ctx || !BID || !ASK)
         return 0;
     int n = ctx->n_ccy;
-    uint64_t now = ticks_now_ns();
+    if (ts_cycles == 0) [[unlikely]] {
+        return 0;
+    }
 
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j < n; ++j) {
             double b = BID[(size_t)i * (size_t)n + (size_t)j];
             double a = ASK[(size_t)i * (size_t)n + (size_t)j];
             if (fast_isfinite(b) && fast_isfinite(a) && b > 0.0 && a > 0.0) {
-                engine_push_tick(ctx->eng, i + 1, j + 1, /*venue_id=*/-1, b, a, now);
+                engine_push_tick(ctx->eng, i + 1, j + 1, /*venue_id=*/-1, b, a, ts_cycles);
             }
         }
     }
@@ -130,7 +136,7 @@ int runtime_push_tick_sync_by_indices(runtime_ctx *ctx,
                                        int i0, int j0,
                                        int venue_id,
                                        double bid, double ask,
-                                       uint64_t ts_ns,
+                                       tick_time_t ts_cycles,
                                        result_t *out, size_t cap,
                                        size_t *out_n) {
     if (!ctx || !out || !out_n || cap == 0) [[unlikely]]
@@ -157,7 +163,10 @@ int runtime_push_tick_sync_by_indices(runtime_ctx *ctx,
     double bid_ab = bid;
     double ask_a_per_b = fast_recip(ask);
 
-    uint64_t ingress_ts = ts_ns ? ts_ns : ticks_now_ns();
+    if (ts_cycles == 0) [[unlikely]] {
+        return 0;
+    }
+    tick_time_t ingress_ts_cycles = ts_cycles;
 
     // Optimization: Cache book lookup to avoid duplicate hash lookups
     runtime_ctx::venue_book *cached_book = nullptr;
@@ -165,7 +174,7 @@ int runtime_push_tick_sync_by_indices(runtime_ctx *ctx,
         cached_book = const_cast<runtime_ctx::venue_book*>(runtime_find_book(ctx, venue_id));
         if (cached_book) {
             cached_book->version.fetch_add(1, std::memory_order_acquire);
-            runtime_update_pair_with_inverse(&cached_book->mat, cached_book->prov, i0, j0, venue_id, ingress_ts,
+            runtime_update_pair_with_inverse(&cached_book->mat, cached_book->prov, i0, j0, venue_id, ingress_ts_cycles,
                                               bid_ab, ask_a_per_b, ask);
             cached_book->version.fetch_add(1, std::memory_order_release);
         } else {
@@ -186,7 +195,7 @@ int runtime_push_tick_sync_by_indices(runtime_ctx *ctx,
     }
 
     int rc = engine_eval_tick_sync(eng, i0 + 1, j0 + 1, venue_id,
-                                   bid_ab, ask_a_per_b, ingress_ts,
+                                   bid_ab, ask_a_per_b, ingress_ts_cycles,
                                    out, cap, out_n);
     if (rc && *out_n > 0) {
         // Filter out cross-venue triangular routes

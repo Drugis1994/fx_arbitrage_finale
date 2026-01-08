@@ -64,8 +64,21 @@ static bool parse_json_double_field(simdjson::dom::element& obj, const char* key
     return false;
 }
 
+static std::string truncate_one_line(std::string_view s, size_t max_len) {
+    if (s.size() <= max_len) return std::string(s);
+    std::string out(s.substr(0, max_len));
+    for (char& c : out) {
+        if (c == '\n' || c == '\r') c = ' ';
+    }
+    return out;
+}
+
 bool CoinbaseAdapter::check_sequence(std::string_view channel, int64_t seq) {
     if (seq < 0) return true;
+    if (l2_shards_.sharding_enabled() &&
+        (channel == "level2" || channel == "l2_data")) {
+        return true;
+    }
     std::string key(channel);
     bool gap = false;
     {
@@ -97,6 +110,7 @@ bool CoinbaseAdapter::check_sequence(std::string_view channel, int64_t seq) {
 // =============================================================================
 
 CoinbaseAdapter::~CoinbaseAdapter() {
+    l2_shards_.stop();
     stop_rest_order_worker();
     stop_user_ws();
     if (ec_key_) {
@@ -131,6 +145,12 @@ void CoinbaseAdapter::init_extra_state(const venue_config_t* cfg) {
     apply_urls(kCdpRest, kCdpWs, "CDP");
     ws_user_url_ = kCdpWsUser;
 
+    const char* public_jwt_env = std::getenv("COINBASE_WS_PUBLIC_JWT");
+    ws_public_jwt_enabled_ = public_jwt_env && *public_jwt_env && std::strcmp(public_jwt_env, "0") != 0;
+    if (ws_public_jwt_enabled_) {
+        log_event("coinbase", "ws_public_jwt", "enabled=1");
+    }
+
     if (!state_.api_key.empty() &&
         state_.api_key.rfind("organizations/", 0) != 0) {
         log_warn("coinbase", "cdp_key_format", "API key is not CDP format (organizations/...)");
@@ -160,11 +180,15 @@ void CoinbaseAdapter::init_extra_state(const venue_config_t* cfg) {
 
 void CoinbaseAdapter::configure_ws_client(WsClientAsync& client) {
     // Coinbase unauth WS messages are limited to 8/sec per IP
-    client.set_sub_delay_ms(params::network::COINBASE_SUB_DELAY_MS);
+    client.set_sub_delay_ms(0);
+    client.set_on_connect([this]() {
+        handle_ws_connected();
+        l2_shards_.on_base_connect();
+    });
 
     const char* dbg = std::getenv("COINBASE_WS_DEBUG");
     if (dbg && *dbg && std::strcmp(dbg, "0") != 0) {
-        int frames = 3;
+        int frames = 5;
         if (const char* env_frames = std::getenv("COINBASE_WS_DEBUG_FRAMES")) {
             int parsed = std::atoi(env_frames);
             if (parsed > 0) frames = parsed;
@@ -186,6 +210,8 @@ int CoinbaseAdapter::connect_impl(const char** symbols, size_t n_symbols, int ch
     int rc = BaseAdapter<CoinbaseAdapter>::connect_impl(symbols, n_symbols, channels);
     if (rc != 0) return rc;
 
+    l2_shards_.start(*this, symbols, n_symbols, channels);
+
     if ((channels & CHANNEL_ORDERS) != 0) {
         log_event("coinbase", "user_ws_skip", "user channel disabled");
     }
@@ -193,6 +219,7 @@ int CoinbaseAdapter::connect_impl(const char** symbols, size_t n_symbols, int ch
 }
 
 void CoinbaseAdapter::on_disconnect() {
+    l2_shards_.stop();
     stop_user_ws();
 }
 
@@ -203,6 +230,43 @@ void CoinbaseAdapter::on_disconnect() {
 std::string CoinbaseAdapter::create_jwt(const std::string& method, const std::string& path) {
     if (!ec_key_) return "";
     return auth::create_cdp_jwt(ec_key_, state_.api_key, state_.rest_url, method, path);
+}
+
+const std::vector<const SymbolEntry*>* CoinbaseAdapter::resolve_public_entries(
+    std::string_view product_id) const {
+    if (!l2_shards_.is_running()) {
+        return nullptr;
+    }
+    return l2_shards_.resolve_entries(product_id);
+}
+
+bool CoinbaseAdapter::allow_public_depth(std::string_view product_id, bool is_snapshot) {
+    if (!l2_shards_.is_running()) {
+        return true;
+    }
+    return l2_shards_.allow_depth(product_id, is_snapshot);
+}
+
+void CoinbaseAdapter::record_ws_activity() {
+    record_activity();
+}
+
+bool CoinbaseAdapter::l2_sharding_enabled() const {
+    return l2_shards_.sharding_enabled();
+}
+
+std::string CoinbaseAdapter::build_public_ws_jwt() {
+    if (!ws_public_jwt_enabled_) {
+        return "";
+    }
+    std::string jwt = create_jwt("", "");
+    if (jwt.empty()) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true, std::memory_order_relaxed)) {
+            log_event("coinbase", "public_ws_jwt_failed", "empty JWT");
+        }
+    }
+    return jwt;
 }
 
 static std::string build_json_array(const std::vector<std::string>& items) {
@@ -228,70 +292,10 @@ static std::string build_json_array(const std::vector<std::string>& items) {
 // =============================================================================
 
 std::string CoinbaseAdapter::build_subscribe_payload(const std::vector<std::string>& symbols, int channels) {
-    std::vector<std::string> product_ids;
-    for (const auto& sym : symbols) {
-        product_ids.push_back(symbol_to_venue(sym));
-    }
-
-    auto make_chunks = [&](size_t batch_size) {
-        std::vector<std::vector<std::string>> chunks;
-        if (batch_size == 0) return chunks;
-        for (size_t i = 0; i < product_ids.size(); i += batch_size) {
-            size_t end = i + batch_size;
-            if (end > product_ids.size()) end = product_ids.size();
-            chunks.emplace_back(product_ids.begin() + i, product_ids.begin() + end);
-        }
-        return chunks;
-    };
-
-    auto chunks = make_chunks(params::venues::coinbase::SUBSCRIBE_BATCH);
-    auto depth_chunks = make_chunks(params::venues::coinbase::DEPTH_SUBSCRIBE_BATCH);
-
-    // CDP Advanced Trade subscription - need multiple subscribe messages
-    // First: heartbeats channel (REQUIRED to keep connection alive!)
-    auto make_sub = [&](const char* channel, const std::string& ids_json) {
-        std::string jwt = create_jwt("", "");
-        std::string msg;
-        msg.reserve(64 + ids_json.size() + (jwt.empty() ? 0 : jwt.size()));
-        msg += R"({"type":"subscribe","product_ids":)";
-        msg += ids_json;
-        msg += R"(,"channel":")";
-        msg += channel;
-        msg += '"';
-        if (!jwt.empty()) {
-            msg += R"(,"jwt":")";
-            msg += jwt;
-            msg += '"';
-        }
-        msg += '}';
-        return msg;
-    };
-
-    std::vector<std::string> messages;
-    bool non_depth = (channels & (CHANNEL_QUOTES | CHANNEL_TRADES)) != 0;
-    for (const auto& ids : chunks) {
-        std::string ids_json = build_json_array(ids);
-        messages.push_back(make_sub("heartbeats", ids_json));
-        if (channels & CHANNEL_QUOTES) messages.push_back(make_sub("ticker", ids_json));
-        if (channels & CHANNEL_TRADES) messages.push_back(make_sub("market_trades", ids_json));
-    }
-    if (channels & CHANNEL_DEPTH) {
-        const auto& depth_ids = depth_chunks.empty() ? chunks : depth_chunks;
-        for (const auto& ids : depth_ids) {
-            std::string ids_json = build_json_array(ids);
-            if (!non_depth) {
-                messages.push_back(make_sub("heartbeats", ids_json));
-            }
-            messages.push_back(make_sub("l2_data", ids_json));
-        }
-    }
-
-    std::string result;
-    for (size_t i = 0; i < messages.size(); ++i) {
-        if (i > 0) result += '\n';
-        result += messages[i];
-    }
-    return result;
+    (void)symbols;
+    (void)channels;
+    // Subscriptions are handled by CoinbaseL2ShardManager to enforce global rate limits.
+    return "";
 }
 
 std::string CoinbaseAdapter::build_user_subscribe_payload(const std::vector<std::string>& symbols) {

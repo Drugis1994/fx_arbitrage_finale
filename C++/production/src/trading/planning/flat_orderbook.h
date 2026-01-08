@@ -56,7 +56,7 @@ struct alignas(params::tuning::CACHE_LINE) FlatOrderbook {
     double total_qty;       // Total available depth
     double total_cost;      // Total cost at max depth
     double best_price;      // L1 price for quick screen
-    uint64_t ts_ns;         // Timestamp
+    uint64_t ts_cycles;    // Timestamp (cycles)
     uint32_t n_levels;      // Number of valid levels
     uint32_t version;       // Atomic version for lock-free reads
 
@@ -67,9 +67,9 @@ struct alignas(params::tuning::CACHE_LINE) FlatOrderbook {
      * Called in adapter's on_depth_update() - O(L) but amortized over many signals.
      */
     template<typename LevelT>
-    void update(const LevelT* levels, size_t n, uint64_t ts) {
+    void update(const LevelT* levels, size_t n, uint64_t ts_in_cycles) {
         n_levels = static_cast<uint32_t>(std::min(n, MAX_LEVELS));
-        ts_ns = ts;
+        this->ts_cycles = ts_in_cycles;
 
         double cum_q = 0.0;
         double cum_c = 0.0;
@@ -213,7 +213,6 @@ inline FastPairArbResult verify_pair_arb_simd(
     float64x2_t v_one = vdupq_n_f64(1.0);
     float64x2_t v_10000 = vdupq_n_f64(params::tuning::BPS_SCALE);
     float64x2_t v_combined_fee_mult = vdupq_n_f64(cfg.combined_fee_mult);
-    float64x2_t v_min_spread = vdupq_n_f64(cfg.min_spread_bps);
     float64x2_t v_buy_fee_mult = vdupq_n_f64(buy_fee_mult);
 
     size_t i = 0;
@@ -296,10 +295,11 @@ inline FastPairArbResult verify_pair_arb_simd(
     }
 
     // Handle remaining levels (scalar)
+    for (; i < n_buy && buy_asks->cum_qty[i] < cfg.min_qty; ++i) {
+    }
     for (; i < n_buy; ++i) {
         double qty = buy_asks->cum_qty[i];
         if (qty > max_sell_input) break;
-        if (qty < cfg.min_qty) continue;
 
         double buy_vwap = buy_asks->cum_cost[i] / qty;
         double sell_qty = qty * buy_fee_mult;

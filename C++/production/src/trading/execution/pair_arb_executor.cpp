@@ -9,10 +9,12 @@
 #include "pair_arb_executor.h"
 #include "core/utils/ringbuffer.h"
 #include "core/utils/timer.h"
+#include "core/utils/ticks.h"
 #include "core/utils/cache_line_atomic.h"
 #include "core/config/params.h"
 #include "utils/logger.h"
 #include "infra/cpu_affinity.h"
+#include "core/utils/thread_utils.h"
 #include <thread>
 #include <atomic>
 #include <cstring>
@@ -248,9 +250,12 @@ void pair_arb_exec_set_order_functions(pair_arb_send_order_fn send_order,
 namespace {
 
 void sender_loop() {
+    thread_utils::set_thread_name("pair_send");
     // CPU pinning for deterministic latency
     if (g_config.sender_core >= 0) {
         cpu_pin_thread(g_config.sender_core);
+    } else {
+        cpu_pin_latency_critical(params::infra::THREAD_ROLE_EXECUTION);
     }
 
     // Request high-performance QoS on Apple Silicon
@@ -266,15 +271,15 @@ void sender_loop() {
             continue;
         }
 
-        uint64_t send_ts_ns = timer::mono_ns_fast();
+        uint64_t send_ts_cycles = ticks_now_cycles();
 
         // Initialize execution state
         pair_arb_exec_state_t state{};
         state.order_id = order.order_id;
         state.buy_venue_id = order.buy_venue_id;
         state.sell_venue_id = order.sell_venue_id;
-        state.signal_ts_ns = order.signal_ts_ns;
-        state.sent_ts_ns = send_ts_ns;
+        state.signal_ts_cycles = order.signal_ts_cycles;
+        state.sent_ts_cycles = send_ts_cycles;
         state.expected_edge_bps = order.expected_edge_bps;
         state.notional_usd = order.notional_usd;
         state.status = PAIR_ARB_STATUS_PENDING;
@@ -329,7 +334,7 @@ void sender_loop() {
             // In production, would trigger unwind logic
         }
 
-        state.complete_ts_ns = timer::mono_ns_fast();
+        state.complete_ts_cycles = ticks_now_cycles();
 
         // Push to completed queue for main loop to process
         g_completed_queue.push(state);

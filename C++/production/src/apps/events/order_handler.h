@@ -4,6 +4,7 @@
 #include <string>
 #include "adapters/common/base_adapter.h"
 #include "adapters/order_event_bus/order_event_bus_core.h"
+#include "venue_id_mapper.h"
 
 namespace order_handler {
 
@@ -22,10 +23,10 @@ extern int g_order_bus_to_cfg_id[order_bus::VENUE_COUNT];
 adapter::OrderEventType map_order_bus_type(order_bus::EventType type);
 
 // Get order_bus venue ID from venue name
-int order_bus_id_from_name(const std::string& name);
+int order_bus_id_from_name(std::string_view name) noexcept;
 
 // Map order_bus venue ID to configured venue ID
-int map_order_bus_venue_id(int venue_id);
+int map_order_bus_venue_id(int venue_id) noexcept;
 
 // Order event callback for order_bus (converts to adapter::OrderEvent)
 void on_order_event_v2(const order_bus::OrderEvent& ev, void* user);

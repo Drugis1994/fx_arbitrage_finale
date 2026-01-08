@@ -10,6 +10,7 @@
  */
 
 #include "pair_arb_coordinator.h"
+#include "execution/order_executor_usockets_adapter.h"
 #include "risk/balance_cache.h"
 #include "utils/ticks.h"
 #include "utils/logger.h"
@@ -43,16 +44,8 @@ const char* pair_arb_state_name(PairArbState state) {
 
 namespace {
 
-// Get venue symbol for a pair (canonical -> venue format)
-const char* get_venue_symbol(venue_stream_t* stream, const char* canonical_pair) {
-    if (!stream || !canonical_pair) return nullptr;
-    // For now, assume canonical format matches venue format
-    // In production, use instrument_registry for proper mapping
-    return canonical_pair;
-}
-
 // Release balance reservation
-void release_leg_balance(PairArbCoordinator* c, PairArbLegResult* leg, int venue_id, const char* currency) {
+void release_leg_balance(PairArbLegResult* leg, int venue_id, const char* currency) {
     if (leg->balance_reserved && leg->reserved_amount > 0.0) {
         balance_cache_release(venue_id, currency, leg->reserved_amount);
         leg->balance_reserved = false;
@@ -78,10 +71,10 @@ void cleanup_execution(PairArbCoordinator* c, PairArbExecution* exec) {
         const char* quote_ccy = runtime_ccy_at(c->rt, exec->to_idx);
 
         if (quote_ccy) {
-            release_leg_balance(c, &exec->leg1, exec->buy_venue_id, quote_ccy);
+            release_leg_balance(&exec->leg1, exec->buy_venue_id, quote_ccy);
         }
         if (base_ccy) {
-            release_leg_balance(c, &exec->leg2, exec->sell_venue_id, base_ccy);
+            release_leg_balance(&exec->leg2, exec->sell_venue_id, base_ccy);
         }
     }
 
@@ -91,8 +84,8 @@ void cleanup_execution(PairArbCoordinator* c, PairArbExecution* exec) {
 }
 
 // Submit async order for a leg
-order_handle_t* submit_leg_order(PairArbCoordinator* c, PairArbExecution* exec,
-                                  venue_stream_t* stream, PairArbLegResult* leg) {
+order_handle_t* submit_leg_order(PairArbCoordinator* c, venue_stream_t* stream,
+                                  PairArbLegResult* leg) {
     if (!stream || !leg) return nullptr;
 
     order_request_t req{};
@@ -105,13 +98,15 @@ order_handle_t* submit_leg_order(PairArbCoordinator* c, PairArbExecution* exec,
     req.max_slip_bps = c->cfg.max_slip_bps;
     req.plan_price = leg->planned_price;
 
-    return order_execute_async(&req, nullptr, nullptr);
+    return order_execute_async_usockets(&req);
 }
 
 // Check if order is complete and extract result
 // Returns: 1 if complete, 0 if still pending
 int check_order_complete(order_handle_t* handle, PairArbLegResult* leg) {
     if (!handle || !leg) return 0;
+
+    order_socket_executor_adapter_poll();
 
     // Fast path: check atomic flag first
     if (!handle->fill_ready.load(std::memory_order_acquire)) {
@@ -129,7 +124,7 @@ int check_order_complete(order_handle_t* handle, PairArbLegResult* leg) {
             leg->fill_price = vo->fill.price;
             leg->fee_paid = vo->fill.commission;
         }
-        leg->rtt_ms = static_cast<double>(ticks_now_ns() - handle->submit_ns) / params::timing::NS_TO_MS_DIVISOR;
+        leg->rtt_ms = ticks_cycles_to_ms_f(ticks_now_cycles() - handle->submit_cycles);
         leg->slip_bps = order_calc_slippage_bps(leg->planned_price, leg->fill_price);
         leg->rc = 0;
         return 1;
@@ -147,10 +142,10 @@ int check_order_complete(order_handle_t* handle, PairArbLegResult* leg) {
 // Tick LEG1_PENDING: waiting for buy order fill
 int tick_leg1_pending(PairArbCoordinator* c, PairArbExecution* exec, uint64_t now) {
     // Check timeout
-    if (now - exec->leg1_submit_ns > c->cfg.order_timeout_ns) {
+    if (now - exec->leg1_submit_cycles > c->cfg.order_timeout_cycles) {
         log_warn("pair_arb", "leg1_timeout",
                  "%s: Leg1 buy timeout after %.1fms",
-                 exec->pair, static_cast<double>(now - exec->leg1_submit_ns) / params::timing::NS_TO_MS_DIVISOR);
+                 exec->pair, ticks_cycles_to_ms_f(now - exec->leg1_submit_cycles));
         exec->error_msg = "Leg1 timeout";
         exec->error_code = -7;
 
@@ -170,7 +165,7 @@ int tick_leg1_pending(PairArbCoordinator* c, PairArbExecution* exec, uint64_t no
         return 0;  // Still pending
     }
 
-    exec->leg1_fill_ns = now;
+    exec->leg1_fill_cycles = now;
     free_pending_order(exec);
 
     if (exec->leg1.rc != 0) {
@@ -186,11 +181,13 @@ int tick_leg1_pending(PairArbCoordinator* c, PairArbExecution* exec, uint64_t no
     // Leg1 filled successfully
     c->stats.leg1_fills++;
 
-    if (c->cfg.print_decisions) {
-        log_info("pair_arb", "leg1_filled",
-                 "%s: bought %.6f @ %.4f on v%d (rtt=%.1fms, slip=%.2fbps)",
-                 exec->pair, exec->leg1.fill_qty, exec->leg1.fill_price,
-                 exec->buy_venue_id, exec->leg1.rtt_ms, exec->leg1.slip_bps);
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        if (c->cfg.print_decisions) {
+            log_info("pair_arb", "leg1_filled",
+                     "%s: bought %.6f @ %.4f on v%d (rtt=%.1fms, slip=%.2fbps)",
+                     exec->pair, exec->leg1.fill_qty, exec->leg1.fill_price,
+                     exec->buy_venue_id, exec->leg1.rtt_ms, exec->leg1.slip_bps);
+        }
     }
 
     exec->state = PairArbState::LEG1_DONE;
@@ -232,8 +229,8 @@ int tick_leg1_done(PairArbCoordinator* c, PairArbExecution* exec, uint64_t now) 
     }
 
     // Submit Leg2 sell order
-    exec->leg2_submit_ns = now;
-    exec->pending_order = submit_leg_order(c, exec, exec->sell_stream, &exec->leg2);
+    exec->leg2_submit_cycles = now;
+    exec->pending_order = submit_leg_order(c, exec->sell_stream, &exec->leg2);
 
     if (!exec->pending_order) {
         log_warn("pair_arb", "leg2_submit_failed",
@@ -243,10 +240,12 @@ int tick_leg1_done(PairArbCoordinator* c, PairArbExecution* exec, uint64_t now) 
         return 1;
     }
 
-    if (c->cfg.print_decisions) {
-        log_info("pair_arb", "leg2_submitted",
-                 "%s: selling %.6f @ %.4f on v%d",
-                 exec->pair, exec->leg2.planned_qty, exec->leg2.planned_price, exec->sell_venue_id);
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        if (c->cfg.print_decisions) {
+            log_info("pair_arb", "leg2_submitted",
+                     "%s: selling %.6f @ %.4f on v%d",
+                     exec->pair, exec->leg2.planned_qty, exec->leg2.planned_price, exec->sell_venue_id);
+        }
     }
 
     exec->state = PairArbState::LEG2_PENDING;
@@ -256,10 +255,10 @@ int tick_leg1_done(PairArbCoordinator* c, PairArbExecution* exec, uint64_t now) 
 // Tick LEG2_PENDING: waiting for sell order fill
 int tick_leg2_pending(PairArbCoordinator* c, PairArbExecution* exec, uint64_t now) {
     // Check timeout
-    if (now - exec->leg2_submit_ns > c->cfg.order_timeout_ns) {
+    if (now - exec->leg2_submit_cycles > c->cfg.order_timeout_cycles) {
         log_warn("pair_arb", "leg2_timeout",
                  "%s: Leg2 sell timeout after %.1fms - STUCK INVENTORY",
-                 exec->pair, static_cast<double>(now - exec->leg2_submit_ns) / params::timing::NS_TO_MS_DIVISOR);
+                 exec->pair, ticks_cycles_to_ms_f(now - exec->leg2_submit_cycles));
         exec->error_msg = "Leg2 timeout";
         exec->error_code = -7;
 
@@ -273,7 +272,7 @@ int tick_leg2_pending(PairArbCoordinator* c, PairArbExecution* exec, uint64_t no
         return 0;  // Still pending
     }
 
-    exec->leg2_fill_ns = now;
+    exec->leg2_fill_cycles = now;
     free_pending_order(exec);
 
     if (exec->leg2.rc != 0) {
@@ -305,12 +304,14 @@ int tick_leg2_pending(PairArbCoordinator* c, PairArbExecution* exec, uint64_t no
         c->stats.worst_trade_pnl = exec->realized_pnl;
     }
 
-    if (c->cfg.print_decisions) {
-        log_info("pair_arb", "complete",
-                 "%s: sold %.6f @ %.4f on v%d (rtt=%.1fms, slip=%.2fbps) PnL=$%.4f",
-                 exec->pair, exec->leg2.fill_qty, exec->leg2.fill_price,
-                 exec->sell_venue_id, exec->leg2.rtt_ms, exec->leg2.slip_bps,
-                 exec->realized_pnl);
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        if (c->cfg.print_decisions) {
+            log_info("pair_arb", "complete",
+                     "%s: sold %.6f @ %.4f on v%d (rtt=%.1fms, slip=%.2fbps) PnL=$%.4f",
+                     exec->pair, exec->leg2.fill_qty, exec->leg2.fill_price,
+                     exec->sell_venue_id, exec->leg2.rtt_ms, exec->leg2.slip_bps,
+                     exec->realized_pnl);
+        }
     }
 
     exec->state = PairArbState::COMPLETE;
@@ -318,7 +319,7 @@ int tick_leg2_pending(PairArbCoordinator* c, PairArbExecution* exec, uint64_t no
 }
 
 // Tick UNWIND: sell inventory on buy_venue to recover
-int tick_unwind(PairArbCoordinator* c, PairArbExecution* exec, uint64_t now) {
+int tick_unwind(PairArbCoordinator* c, PairArbExecution* exec) {
     // If we have inventory from Leg1 but Leg2 failed, market sell on buy_venue
     if (exec->leg1.fill_qty > 0.0 && exec->leg2.rc != 0) {
         // Calculate inventory to sell
@@ -338,7 +339,7 @@ int tick_unwind(PairArbCoordinator* c, PairArbExecution* exec, uint64_t now) {
             req.qty = inventory;
             req.type = ORDER_TYPE_MARKET;
 
-            order_result_t result = order_execute(&req);
+            order_result_t result = order_execute_usockets(&req);
 
             if (result.rc == 0) {
                 // Unwind successful
@@ -525,7 +526,7 @@ int pair_arb_coordinator_submit(PairArbCoordinator* c, const pair_arb_result* op
     exec->sell_price = opp->sell_price;
     exec->expected_edge_bps = opp->net_spread_bps;
     exec->expected_pnl = opp->pnl;
-    exec->start_ns = ticks_now_ns();
+    exec->start_cycles = ticks_now_cycles();
 
     // Prepare Leg1 buy order
     std::strncpy(exec->leg1.symbol, opp->pair, sizeof(exec->leg1.symbol) - 1);
@@ -538,8 +539,8 @@ int pair_arb_coordinator_submit(PairArbCoordinator* c, const pair_arb_result* op
     exec->leg1.balance_reserved = true;
 
     // Submit Leg1 buy order
-    exec->leg1_submit_ns = ticks_now_ns();
-    exec->pending_order = submit_leg_order(c, exec, buy_stream, &exec->leg1);
+    exec->leg1_submit_cycles = ticks_now_cycles();
+    exec->pending_order = submit_leg_order(c, buy_stream, &exec->leg1);
 
     if (!exec->pending_order) {
         // Release balance and abort
@@ -554,10 +555,12 @@ int pair_arb_coordinator_submit(PairArbCoordinator* c, const pair_arb_result* op
     c->n_active++;
     c->stats.total_attempts++;
 
-    if (c->cfg.print_decisions) {
-        log_info("pair_arb", "submitted",
-                 "%s: buy %.6f @ %.4f on v%d, sell on v%d (edge=%.2fbps)",
-                 opp->pair, opp->quantity, opp->buy_price, buy_id, sell_id, opp->net_spread_bps);
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        if (c->cfg.print_decisions) {
+            log_info("pair_arb", "submitted",
+                     "%s: buy %.6f @ %.4f on v%d, sell on v%d (edge=%.2fbps)",
+                     opp->pair, opp->quantity, opp->buy_price, buy_id, sell_id, opp->net_spread_bps);
+        }
     }
 
     return slot;
@@ -566,7 +569,7 @@ int pair_arb_coordinator_submit(PairArbCoordinator* c, const pair_arb_result* op
 size_t pair_arb_coordinator_step(PairArbCoordinator* c) {
     if (!c) return 0;
 
-    uint64_t now = ticks_now_ns();
+    uint64_t now = ticks_now_cycles();
     size_t transitions = 0;
 
     for (int i = 0; i < PAIR_ARB_MAX_CONCURRENT; ++i) {
@@ -589,7 +592,7 @@ size_t pair_arb_coordinator_step(PairArbCoordinator* c) {
                 break;
 
             case PairArbState::UNWIND:
-                transitions += tick_unwind(c, exec, now);
+                transitions += tick_unwind(c, exec);
                 break;
 
             case PairArbState::COMPLETE:

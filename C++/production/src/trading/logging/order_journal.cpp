@@ -13,6 +13,7 @@
 #include "utils/ticks.h"
 #include "infra/tsc_timer.h"
 #include "core/config/params.h"
+#include "core/utils/thread_utils.h"
 #include "../adapters/order_event_bus/order_event_types.h"
 
 namespace {
@@ -109,11 +110,12 @@ void write_header(FILE *f)
 
 void write_event(FILE *f, const order_journal_event_t &ev)
 {
+    uint64_t ts_ns = tsc_to_ns(ev.ts_cycles);
     fprintf(f,
             "%llu,%llu,%lld,%s,%s,%d,%s,%s,%s,%s,"
             "%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%.8f,%d,%d,%.3f,%.3f,%s,%s,%s\n",
             (unsigned long long)ev.ts_epoch_ms,
-            (unsigned long long)ev.ts_ns,
+            (unsigned long long)ts_ns,
             (long long)ev.ts_exchange_ns,
             type_str(ev.type),
             event_type_str(ev.event_type),
@@ -143,6 +145,7 @@ void write_event(FILE *f, const order_journal_event_t &ev)
 
 void order_journal_loop()
 {
+    thread_utils::set_thread_name("order_jnl");
     order_journal_event_t ev;
     while (g_order_journal_running.load(std::memory_order_acquire)) {
         bool wrote = false;
@@ -222,8 +225,8 @@ void order_journal_emit(const order_journal_event_t *ev)
         return;
 
     order_journal_event_t tmp = *ev;
-    if (tmp.ts_ns == 0)
-        tmp.ts_ns = ticks_now_ns();
+    if (tmp.ts_cycles == 0)
+        tmp.ts_cycles = ticks_now_cycles();
     if (tmp.ts_epoch_ms == 0)
         tmp.ts_epoch_ms = now_epoch_ms();
     sanitize_note(tmp.note, sizeof(tmp.note), tmp.note);
@@ -286,7 +289,7 @@ void order_journal_log_result(const order_request_t *req, const order_result_t *
     ev.rtt_ms = result->rtt_ms;
     ev.slip_bps = result->slip_bps;
     ev.rc = result->rc;
-    ev.ts_ns = result->fill.ts_local;
+    ev.ts_cycles = result->fill.ts_local_cycles;
     copy_str(ev.venue, sizeof(ev.venue), req->venue->name ? req->venue->name : "unknown");
     copy_str(ev.symbol, sizeof(ev.symbol), req->symbol);
     copy_str(ev.side, sizeof(ev.side), req->side);
@@ -311,8 +314,8 @@ void order_journal_log_bus_event(const order_bus::OrderEvent &ev)
     out.order_type = -1;
     out.venue_id = ev.venue_id;
     out.error_code = ev.error_code;
-    out.ts_ns = ev.ts_local > 0 ? tsc_to_ns_fast(static_cast<uint64_t>(ev.ts_local)) : ticks_now_ns();
-    out.ts_exchange_ns = ev.ts_exchange;
+    out.ts_cycles = ev.ts_local_cycles > 0 ? static_cast<uint64_t>(ev.ts_local_cycles) : ticks_now_cycles();
+    out.ts_exchange_ns = ev.ts_exchange_ns;
     copy_str(out.venue, sizeof(out.venue), order_bus::str::venue(ev.venue_id));
     copy_str(out.symbol, sizeof(out.symbol), ev.symbol);
     copy_str(out.side, sizeof(out.side), side_str_from_int(ev.side));

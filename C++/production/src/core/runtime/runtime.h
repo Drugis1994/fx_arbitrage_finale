@@ -70,7 +70,7 @@ extern "C"
      * @param venue_id Venue identifier for provenance
      * @param bid Bid price (quote per base)
      * @param ask Ask price (quote per base)
-     * @param ts_ns Timestamp in nanoseconds (0 = use current time)
+     * @param ts_cycles Timestamp in cycles (local monotonic; 0 = reject)
      * @return 1 on success, 0 on failure (invalid indices, NaN/INF, etc.)
      *
      * Fail-closed behavior:
@@ -86,12 +86,12 @@ extern "C"
                                       int i0, int j0,
                                       int venue_id,
                                       double bid, double ask,
-                                      uint64_t ts_ns);
+                                      tick_time_t ts_cycles);
 
     // Push full BID/ASK matrices (row-major, size n_ccy*n_ccy) using the same convention:
     // ask[row][col] = cost in "row" to buy 1 "col", bid[row][col] = units of "col" for selling 1 "row".
     // Only finite, positive quotes are pushed.
-    int runtime_push_full(runtime_ctx *ctx, const double *BID, const double *ASK);
+    int runtime_push_full(runtime_ctx *ctx, const double *BID, const double *ASK, tick_time_t ts_cycles);
 
     // Poll results into caller buffer; returns 1 on success, 0 on invalid args. out_n set to number written.
     int runtime_poll(runtime_ctx *ctx, result_t *out, size_t cap, size_t *out_n);
@@ -106,15 +106,15 @@ extern "C"
     // Per-venue book access (for cross-venue planning).
     // Returns number of per-venue books currently tracked.
     int runtime_venue_book_count(const runtime_ctx *ctx);
-    // Get best bid/ask and timestamp for a pair on a specific venue. Returns 1 if present, else 0.
+    // Get best bid/ask and timestamp (cycles) for a pair on a specific venue. Returns 1 if present, else 0.
     int runtime_venue_best(const runtime_ctx *ctx, int venue_id, int from_idx, int to_idx,
-                           double *bid, double *ask, uint64_t *ts_ns);
+                           double *bid, double *ask, tick_time_t *ts_cycles);
 
     typedef struct {
         double bid;
         double ask;
-        uint64_t ts_local;
-        uint64_t ts_exchange;
+        tick_time_t ts_local_cycles;    // local monotonic timestamp (cycles)
+        tick_time_t ts_exchange_cycles; // exchange timestamp (cycles, normalized)
         uint8_t source;
     } runtime_audit_quote_t;
 
@@ -197,7 +197,7 @@ extern "C"
      * @param venue_id Venue identifier for provenance
      * @param bid Bid price (quote per base)
      * @param ask Ask price (quote per base)
-     * @param ts_ns Timestamp in nanoseconds (0 = use current time)
+     * @param ts_cycles Timestamp in cycles (local monotonic; 0 = reject)
      * @param out Pre-allocated result buffer
      * @param cap Capacity of result buffer
      * @param out_n Number of results written (opportunities with edge > 0)
@@ -209,7 +209,7 @@ extern "C"
                                            int i0, int j0,
                                            int venue_id,
                                            double bid, double ask,
-                                           uint64_t ts_ns,
+                                           tick_time_t ts_cycles,
                                            result_t *out, size_t cap,
                                            size_t *out_n);
 

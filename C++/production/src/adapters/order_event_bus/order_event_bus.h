@@ -45,8 +45,8 @@ struct OrderEvent {
     double last_fill_price{0.0};
     double commission{0.0};
     double cumulative_quote{0.0};
-    int64_t ts_ns_local{0};
-    int64_t ts_ns_exchange{0};
+    int64_t ts_local_cycles{0};    // local monotonic timestamp (cycles)
+    int64_t ts_exchange_ns{0}; // exchange timestamp (ns)
     int64_t venue_seq{0};
     int error_code{0};
 

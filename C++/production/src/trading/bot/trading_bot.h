@@ -6,6 +6,7 @@
 #include "runtime/runtime.h"
 #include "registry/instrument_registry.h"
 #include "risk/risk_controller.h"  // includes venue_stream.h
+#include "utils/ticks.h"
 
 #ifdef __cplusplus
 extern "C"
@@ -14,7 +15,7 @@ extern "C"
 
     typedef struct
     {
-        uint64_t last_decision_ns;
+        uint64_t last_decision_cycles;  // cycles
     } TradeThrottle;
 
     typedef struct instr_cache_entry
@@ -114,10 +115,10 @@ extern "C"
         double start_amount;
 
         // Timing
-        uint64_t start_ns;
-        uint64_t l1_start_ns;
-        uint64_t l2_start_ns;
-        uint64_t l3_start_ns;
+        uint64_t start_cycles;     // cycles
+        uint64_t l1_start_cycles;  // cycles
+        uint64_t l2_start_cycles;  // cycles
+        uint64_t l3_start_cycles;  // cycles
 
         // Current pending order
         struct order_handle_t* pending_order;
@@ -163,6 +164,18 @@ extern "C"
         // Cached fees (avoid runtime callback overhead)
         double cached_taker_fee_bps;
 
+        // Cached cycle thresholds (precomputed at init)
+        struct {
+            tick_time_t max_quote_age_cycles;
+            tick_time_t max_result_age_cycles;
+            tick_time_t max_snap_age_cycles;
+            tick_time_t max_ingest_to_decision_cycles;
+            tick_time_t max_order_latency_cycles;
+            tick_time_t max_data_gap_cycles;
+            tick_time_t decision_min_interval_cycles;
+            tick_time_t order_timeout_cycles;
+        } timing;
+
         // Pre-allocated depth snapshot arrays (eliminates 3x calloc per trade)
         // Arrays are allocated once in trading_bot_init, reused in find_optimal_size
         depth_level_t *depth_bids_cache[params::buffers::DEPTH_CACHE_ARRAYS];
@@ -175,7 +188,7 @@ extern "C"
                          instrument_registry *ireg);
     void trading_bot_cleanup(TradingBot *bot);  // Must call before bot goes out of scope
     size_t trading_bot_step(TradingBot *bot);
-    int trading_bot_try_execute(TradingBot *bot, const result_t *r, uint64_t now_ns);
+    int trading_bot_try_execute(TradingBot *bot, const result_t *r, uint64_t now_cycles); // cycles
     void trading_bot_set_trading_enabled(TradingBot *bot, bool enabled);
     bool trading_bot_is_trading_enabled(const TradingBot *bot);
 

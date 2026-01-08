@@ -9,6 +9,10 @@ namespace params {
 // =============================================================================
 
 namespace apps {
+    // Compile-time hot-path logging gates (keep off in production builds).
+    inline constexpr bool ENABLE_HOT_LOGGING    = false;
+    inline constexpr bool ENABLE_WS_MESSAGE_TAP = false;
+
     constexpr int    MAX_VENUE_STATS         = params::buffers::MAX_VENUES;
     constexpr size_t MAX_ROUTE_STATS         = 64;
     constexpr int    EDGE_BUCKETS            = 9;
@@ -16,7 +20,7 @@ namespace apps {
 
     // Pair arb logging
     constexpr int    PAIR_ARB_LOG_ALL_ORDERS  = 0;     // Log all pair arb orders when true
-    constexpr int    PAIR_ARB_PRINT_DECISIONS = 1;     // Log pair arb decisions when true
+    constexpr int    PAIR_ARB_PRINT_DECISIONS = 0;     // Log pair arb decisions when true
 
     // Triangle logging
     constexpr int    TRI_PRINT_LEG_DETAILS   = 0;     // Log triangle leg pricing/fees when true

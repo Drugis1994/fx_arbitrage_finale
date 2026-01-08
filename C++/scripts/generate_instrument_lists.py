@@ -314,7 +314,7 @@ def main() -> int:
         "coinbase": parse_coinbase_pairs(),
     }
 
-    out_dir = Path("configs/instrument_lists")
+    out_dir = Path("production/config/instrument_lists")
 
     all_selected: Dict[str, List[str]] = {}
     for venue, pairs in venue_pairs.items():

@@ -2,8 +2,11 @@
 #include "venue_init.h"
 #include "../events/order_state.h"
 #include "binance_adapter.h"
+#include "bybit_adapter.h"
 #include "kraken_adapter.h"
 #include "coinbase_adapter.h"
+#include "gateio_adapter.h"
+#include "kucoin_adapter.h"
 #include "okx_adapter.h"
 #include "core/config/params.h"
 #include "utils/logger.h"
@@ -28,17 +31,31 @@ int order_side_from_str(const char* side) {
 }
 
 venue_stream_t* create_stream(const std::string& type, const venue_config_t* cfg) {
-    if (type == "binance_native" || type == "binance") {
-        return binance_stream_create(cfg);
-    }
-    if (type == "kraken_native" || type == "kraken") {
-        return kraken_stream_create(cfg);
-    }
-    if (type == "coinbase_native" || type == "coinbase") {
-        return coinbase_stream_create(cfg);
-    }
-    if (type == "okx_native" || type == "okx") {
-        return okx_stream_create(cfg);
+    using stream_create_fn = venue_stream_t* (*)(const venue_config_t*);
+    struct StreamFactory {
+        const char* name;
+        stream_create_fn fn;
+    };
+    static const StreamFactory kFactories[] = {
+        {"binance_native", binance_stream_create},
+        {"binance", binance_stream_create},
+        {"bybit_native", bybit_stream_create},
+        {"bybit", bybit_stream_create},
+        {"kraken_native", kraken_stream_create},
+        {"kraken", kraken_stream_create},
+        {"coinbase_native", coinbase_stream_create},
+        {"coinbase", coinbase_stream_create},
+        {"gateio_native", gateio_stream_create},
+        {"gateio", gateio_stream_create},
+        {"kucoin_native", kucoin_stream_create},
+        {"kucoin", kucoin_stream_create},
+        {"okx_native", okx_stream_create},
+        {"okx", okx_stream_create},
+    };
+    for (const auto& entry : kFactories) {
+        if (type == entry.name) {
+            return entry.fn(cfg);
+        }
     }
     return nullptr;
 }

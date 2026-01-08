@@ -22,7 +22,7 @@ typedef struct depth_level_t {
 typedef struct depth_snapshot_t {
     int venue_id;
     char pair[params::buffers::PAIR_STR_SIZE];
-    uint64_t ts_ns;
+    uint64_t ts_cycles; // local monotonic timestamp (cycles)
     uint64_t sequence;
 
     depth_level_t *bids;
@@ -107,55 +107,6 @@ double depth_find_max_size(
 // ============================================================================
 // EXIT PATH TYPES
 // ============================================================================
-
-// Constants sourced from params.h
-static constexpr size_t EXIT_MAX_HOPS  = params::buffers::MAX_EXIT_HOPS;
-static constexpr size_t EXIT_MAX_PATHS = params::buffers::MAX_EXIT_PATHS;
-
-typedef struct exit_path {
-    int hops[EXIT_MAX_HOPS];   // Currency indices: [stuck_ccy, ..., start_ccy]
-    int n_hops;                // Number of currencies in path (legs = n_hops - 1)
-    double final_qty;          // Simulated final qty in start currency
-    double edge_bps;           // Edge (can be negative = loss)
-    int valid;                 // 1 if path was successfully simulated
-} exit_path_t;
-
-typedef struct exit_paths_result {
-    exit_path_t paths[EXIT_MAX_PATHS];
-    int n_paths;               // Number of valid paths found
-    int best_path_idx;         // Index of best path (-1 if none)
-    double best_final_qty;     // Best path's final qty
-} exit_paths_result_t;
-
-// Result from snapshot callback - includes inverted flag
-typedef struct exit_snapshot {
-    depth_snapshot_t *snap;  // NULL if no orderbook available
-    int inverted;            // 0=normal (SELL/walk bids), 1=inverted (BUY/walk asks)
-} exit_snapshot_t;
-
-// Callback type for getting depth snapshot for a currency pair
-// Returns exit_snapshot_t with snap=NULL if no orderbook available
-// inverted flag tells simulation whether to walk BIDS (sell) or ASKS (buy)
-typedef exit_snapshot_t (*get_snapshot_fn)(int from_ccy, int to_ccy, void *user_data);
-
-// ============================================================================
-// EXIT PATH FINDING
-// ============================================================================
-
-// Find ALL possible exit paths from stuck_ccy back to start_ccy
-// Uses BFS to enumerate paths up to max_hops legs
-// For each path, simulates execution through actual depth
-// Returns paths sorted by final_qty (best first)
-exit_paths_result_t depth_find_all_exit_paths(
-    int stuck_ccy,             // Currency we're holding
-    int start_ccy,             // Currency we want to return to
-    double holding_qty,        // Amount we're holding
-    int n_currencies,          // Total currencies in the system
-    int max_hops,              // Maximum legs allowed (1-4)
-    double fee_bps,            // Fee per leg
-    get_snapshot_fn get_snap,  // Callback to get depth snapshots
-    void *user_data            // Passed to get_snap callback
-);
 
 // Simulate single-leg exit (SELL holding for target currency)
 // Returns quote_received after fees

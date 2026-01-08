@@ -130,3 +130,18 @@ inline void log_event(const char *venue, const char *event, const char *fmt = nu
     (void)venue; (void)event; (void)fmt;
 #endif
 }
+
+// =============================================================================
+// TRACE_ONCE - One-time trace marker for runtime coverage audits
+// =============================================================================
+#if LOG_LEVEL <= LOG_LEVEL_INFO
+#define TRACE_ONCE(tag, fmt, ...) \
+    do { \
+        static std::atomic_flag _trace_once_flag = ATOMIC_FLAG_INIT; \
+        if (!_trace_once_flag.test_and_set(std::memory_order_relaxed)) { \
+            log_event("trace_once", tag, fmt, ##__VA_ARGS__); \
+        } \
+    } while (0)
+#else
+#define TRACE_ONCE(tag, fmt, ...) do { (void)0; } while (0)
+#endif

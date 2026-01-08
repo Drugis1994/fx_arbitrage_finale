@@ -32,25 +32,12 @@ int KrakenAdapter::connect_impl(const char** symbols, size_t n_symbols, int chan
 // =============================================================================
 
 void KrakenAdapter::init_extra_state(const venue_config_t* cfg) {
-    // Kraken only supports specific depth levels: 10, 25, 100, 500, 1000
     int requested = cfg->depth_levels > 0 ? cfg->depth_levels : params::venues::kraken::DEPTH_LEVELS;
-    if (requested > params::buffers::ORDERBOOK_CAPACITY) {
-        requested = params::buffers::ORDERBOOK_CAPACITY;
+    int capped = requested;
+    if (capped > params::buffers::ORDERBOOK_CAPACITY) {
+        capped = params::buffers::ORDERBOOK_CAPACITY;
     }
-
-    // Map to nearest supported depth
-    if (requested <= params::venues::kraken::DEPTH_THRESHOLD_10) {
-        depth_levels_ = params::venues::kraken::DEPTH_THRESHOLD_10;
-    } else if (requested <= params::venues::kraken::DEPTH_THRESHOLD_25) {
-        depth_levels_ = params::venues::kraken::DEPTH_THRESHOLD_25;
-    } else if (requested <= params::venues::kraken::DEPTH_THRESHOLD_100) {
-        depth_levels_ = params::venues::kraken::DEPTH_THRESHOLD_100;
-    } else if (requested <= params::venues::kraken::DEPTH_THRESHOLD_500) {
-        depth_levels_ = params::venues::kraken::DEPTH_THRESHOLD_500;
-    } else {
-        depth_levels_ = params::venues::kraken::DEPTH_MAX;
-    }
-
+    depth_levels_ = capped;
     if (depth_levels_ != requested) {
         log_event("kraken", "depth_adjusted", "requested=%d using=%d", requested, depth_levels_);
     }

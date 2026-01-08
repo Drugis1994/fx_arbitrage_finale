@@ -8,12 +8,12 @@
  *   class BinanceWsInput : public WsInputBase<BinanceWsInput> { ... };
  */
 
-#include "websocket/ws_types.h"
-#include "websocket/ws_client_async.h"
+#include "Websocket/ws_types.h"
+#include "Websocket/ws_client_async.h"
 #include "symbol_cache.h"
 #include "core/config/params.h"
 
-#include <boost/asio/io_context.hpp>
+#include "hft/hft_loop.h"
 #include <memory>
 #include <string>
 #include <string_view>
@@ -37,8 +37,8 @@ namespace adapter {
 template <typename Derived>
 class WsInputBase {
 public:
-    explicit WsInputBase(boost::asio::io_context& ioc)
-        : ioc_(ioc) {}
+    explicit WsInputBase(usockets_hft::Loop& loop)
+        : loop_(loop) {}
 
     virtual ~WsInputBase() {
         disconnect();
@@ -82,7 +82,7 @@ public:
 
         // Create WebSocket client with message/error handlers in constructor
         ws_ = std::make_shared<WsClientAsync>(
-            ioc_,
+            loop_,
             url,
             [this](std::string_view msg) { handle_message(msg); },
             [this](std::string_view err) { handle_error(err); }
@@ -122,7 +122,7 @@ public:
     // ---------------------------------------------------------------------------
     const WsStats& stats() const { return stats_; }
     uint64_t message_count() const { return stats_.msg_count.load(std::memory_order_relaxed); }
-    uint64_t last_activity_ns() const { return stats_.last_activity_ns.load(std::memory_order_relaxed); }
+    uint64_t last_activity_cycles() const { return stats_.last_activity_cycles.load(std::memory_order_relaxed); }
     double messages_per_sec() const { return stats_.messages_per_sec(); }
 
     // ---------------------------------------------------------------------------
@@ -167,7 +167,7 @@ protected:
 
     // Access to WebSocket client
     WsClientAsync* ws() { return ws_.get(); }
-    boost::asio::io_context& ioc() { return ioc_; }
+    usockets_hft::Loop& ioc() { return loop_; }
 
     // Access to subscribed data
     const std::vector<std::string>& symbols() const { return symbols_; }
@@ -212,7 +212,7 @@ private:
     }
 
     // State
-    boost::asio::io_context& ioc_;
+    usockets_hft::Loop& loop_;
     std::shared_ptr<WsClientAsync> ws_;
     int venue_id_{0};
     WsStats stats_;

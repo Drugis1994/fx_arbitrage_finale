@@ -12,19 +12,22 @@
 #include "venue/venue_stream.h"
 #include "venue/venue_types.h"
 #include "venue/venue_symbol_normalizer.h"
+#include "core/venue/instrument_id_cache.h"
 #include "runtime/runtime.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
+#include "utils/ticks.h"
 #include "utils/math_utils.h"
 #include "http/http_client.h"
 #include "order_event_bus.h"
 #include "../order_event_bus/order_event_bus_core.h"
-#include "websocket/ws_client_async.h"
+#include "Websocket/ws_client_async.h"
 #include "parsing/fast_parser.h"
 #include "symbol_cache.h"
 #include "orderbook/flat_orderbook.h"
 #include "orderbook/hft_orderbook.h"
 #include "async_order_pool.h"
+#include "core/utils/thread_utils.h"
 
 // Modular components
 #include "adapter_utils.h"
@@ -40,6 +43,7 @@
 #include <deque>
 #include <mutex>
 #include <atomic>
+#include <cstdio>
 #include <thread>
 #include <memory>
 #include <chrono>
@@ -47,9 +51,6 @@
 #include <condition_variable>
 #include <utility>
 #include <cmath>
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/executor_work_guard.hpp>
-#include <boost/asio/post.hpp>
 
 namespace adapter {
 
@@ -90,10 +91,21 @@ protected:
     Derived& derived() { return static_cast<Derived&>(*this); }
     const Derived& derived() const { return static_cast<const Derived&>(*this); }
 
-    static void publish_on_ioc(const order_bus::OrderEvent& ev, void* user) {
-        auto* ioc = static_cast<boost::asio::io_context*>(user);
-        if (!ioc) return;
-        boost::asio::post(*ioc, [ev]() {
+    static void set_named_thread(const char* prefix, int index = -1) {
+        const char* venue = Traits::name ? Traits::name : "venue";
+        char name[32];
+        if (index >= 0) {
+            std::snprintf(name, sizeof(name), "%s_%s%d", prefix, venue, index);
+        } else {
+            std::snprintf(name, sizeof(name), "%s_%s", prefix, venue);
+        }
+        thread_utils::set_thread_name(name);
+    }
+
+    static void publish_on_loop(const order_bus::OrderEvent& ev, void* user) {
+        auto* loop = static_cast<usockets_hft::Loop*>(user);
+        if (!loop) return;
+        loop->post([ev]() {
             order_bus::publish_unchecked(ev);
         });
     }
@@ -101,6 +113,96 @@ protected:
     // Optional hook for per-venue WebSocket tuning (no-op by default)
     void configure_ws_client(WsClientAsync&) {}
     void on_disconnect() {}
+
+    static void update_max(std::atomic<uint64_t>& target, uint64_t value) {
+        uint64_t prev = target.load(std::memory_order_relaxed);
+        while (value > prev &&
+               !target.compare_exchange_weak(prev, value,
+                                             std::memory_order_relaxed,
+                                             std::memory_order_relaxed)) {
+        }
+    }
+
+    void reset_ws_ingress_stats() {
+        state_.ws_ingress_stats.enqueued.store(0, std::memory_order_relaxed);
+        state_.ws_ingress_stats.dequeued.store(0, std::memory_order_relaxed);
+        state_.ws_ingress_stats.dropped.store(0, std::memory_order_relaxed);
+        state_.ws_ingress_stats.max_depth.store(0, std::memory_order_relaxed);
+        state_.ws_ingress_stats.max_delay_cycles.store(0, std::memory_order_relaxed);
+        state_.ws_ingress_stats.max_msg_len_seen.store(0, std::memory_order_relaxed);
+    }
+
+    void start_ws_ingress_worker() {
+        bool expected = false;
+        if (!state_.ws_ingress_running.compare_exchange_strong(
+                expected, true, std::memory_order_relaxed)) {
+            return;
+        }
+        state_.ws_ingress.reset();
+        reset_ws_ingress_stats();
+        state_.ws_ingress_thread = std::thread([this]() { ws_ingress_loop(); });
+    }
+
+    void stop_ws_ingress_worker() {
+        if (!state_.ws_ingress_running.exchange(false, std::memory_order_relaxed)) {
+            return;
+        }
+        if (state_.ws_ingress_thread.joinable()) {
+            state_.ws_ingress_thread.join();
+        }
+    }
+
+    void ws_ingress_loop() {
+        set_named_thread("ws_ingress");
+        int spins = 0;
+        while (state_.ws_ingress_running.load(std::memory_order_relaxed)) {
+            const CommonState::WsIngressRingT::Slot* slot = nullptr;
+            if (!state_.ws_ingress.peek(slot)) {
+                if (spins < params::tuning::ATOMIC_BACKOFF_SPINS) {
+#if defined(__x86_64__) || defined(_M_X64)
+                    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+                    asm volatile("yield" ::: "memory");
+#endif
+                    ++spins;
+                } else {
+                    std::this_thread::yield();
+                    spins = 0;
+                }
+                continue;
+            }
+            spins = 0;
+            const uint64_t epoch = state_.ws_epoch.load(std::memory_order_relaxed);
+            if (slot->epoch != epoch) {
+                state_.ws_ingress.pop();
+                continue;
+            }
+            const uint64_t now_cycles = tsc_cycles();
+            const uint64_t delay = now_cycles >= slot->ts_cycles ? (now_cycles - slot->ts_cycles) : 0;
+            update_max(state_.ws_ingress_stats.max_delay_cycles, delay);
+            derived().handle_ws_message(std::string_view(slot->data, slot->len));
+            state_.ws_ingress.pop();
+            state_.ws_ingress_stats.dequeued.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    void enqueue_ws_ingress(std::string_view msg) {
+        if (msg.empty()) {
+            return;
+        }
+        const uint64_t ts_cycles = tsc_cycles();
+        state_.conn_stats.last_rx_cycles.store(ts_cycles, std::memory_order_relaxed);
+        update_max(state_.ws_ingress_stats.max_msg_len_seen, static_cast<uint64_t>(msg.size()));
+        const uint64_t epoch = state_.ws_epoch.load(std::memory_order_relaxed);
+        uint64_t depth = 0;
+        if (!state_.ws_ingress.try_push(msg.data(), msg.size(), ts_cycles, epoch, &depth)) {
+            state_.ws_ingress_stats.dropped.fetch_add(1, std::memory_order_relaxed);
+            request_book_resync("ws_ingress_overflow");
+            return;
+        }
+        state_.ws_ingress_stats.enqueued.fetch_add(1, std::memory_order_relaxed);
+        update_max(state_.ws_ingress_stats.max_depth, depth);
+    }
 
     void start_rest_async_worker() {
         bool expected = false;
@@ -126,7 +228,7 @@ protected:
         }
         for (auto& task : pending) {
             if (!task.order) continue;
-            task.order->complete_time_ns = tsc_cycles();
+            task.order->complete_time_cycles = tsc_cycles();
             task.order->error_msg = "REST async worker stopped";
             async_order_status_update(task.order, ASYNC_ORDER_REJECTED);
             if (task.callback) {
@@ -136,6 +238,7 @@ protected:
     }
 
     void rest_async_worker_loop() {
+        set_named_thread("rest");
         for (;;) {
             RestAsyncTask task;
             {
@@ -168,23 +271,23 @@ protected:
             }
 
             const bool have_fill = (fill.size > 0.0 && fill.price > 0.0);
-            const int64_t ts_local = mono_ns_fast();
+            const int64_t ts_local = ticks_now_cycles();
 
             OrderEvent ev{};
             ev.venue_id = state_.venue_id;
-            ev.ts_ns_local = ts_local;
+            ev.ts_local_cycles = ts_local;
             if (fill.order_id[0]) {
                 ev.venue_order_id = fill.order_id;
             }
 
             if (rc != 0) {
-                task.order->complete_time_ns = ts_local;
+                task.order->complete_time_cycles = ts_local;
                 task.order->error_msg = "REST order failed";
                 async_order_status_update(task.order, ASYNC_ORDER_REJECTED);
                 ev.type = OrderEventType::REJECTED;
                 ev.error_code = -1;
             } else if (have_fill) {
-                task.order->complete_time_ns = ts_local;
+                task.order->complete_time_cycles = ts_local;
                 task.order->fill = fill;
                 async_order_status_update(task.order, ASYNC_ORDER_FILLED);
                 ev.type = OrderEventType::FILLED;
@@ -208,12 +311,12 @@ protected:
         OrderEvent ev{};
         ev.venue_id = state_.venue_id;
         ev.type = type;
-        ev.ts_ns_local = mono_ns_fast();
+        ev.ts_local_cycles = ticks_now_cycles();
         queue_order_event(ev);
     }
 
     void queue_order_event(const OrderEvent& ev) {
-        if (!state_.ioc || !state_.running.load(std::memory_order_relaxed)) {
+        if (!state_.loop || !state_.running.load(std::memory_order_relaxed)) {
             return;
         }
         // Convert adapter::OrderEvent to order_bus::OrderEvent and publish to per-venue bus
@@ -223,7 +326,7 @@ protected:
             return;
         }
         new_ev.venue_id = state_.order_bus_id;
-        new_ev.ts_local = tsc_cycles();  // Use current time in cycles
+        new_ev.ts_local_cycles = tsc_cycles();  // Use current time in cycles
 
         // Convert event type (adapter -> order_bus)
         switch (ev.type) {
@@ -251,7 +354,7 @@ protected:
         new_ev.last_fill_price = ev.last_fill_price;
         new_ev.commission = ev.commission;
         new_ev.cumulative_quote = ev.cumulative_quote;
-        new_ev.ts_exchange = ev.ts_ns_exchange;
+        new_ev.ts_exchange_ns = ev.ts_exchange_ns;
 
         // Copy string fields (use order_bus helper)
         order_bus::copy_str(ev.client_order_id.c_str(), new_ev.client_order_id, sizeof(new_ev.client_order_id));
@@ -260,8 +363,8 @@ protected:
             order_bus::copy_str(ev.symbol.c_str(), new_ev.symbol, sizeof(new_ev.symbol));
         }
 
-        // Publish on the venue io_context thread to keep SPSC invariant
-        boost::asio::post(*state_.ioc, [new_ev]() {
+        // Publish on the venue loop thread to keep SPSC invariant
+        state_.loop->post([new_ev]() {
             order_bus::publish_unchecked(new_ev);
         });
     }
@@ -280,6 +383,7 @@ protected:
                 state_.resync_thread.join();
             }
             state_.resync_thread = std::thread([this]() {
+                set_named_thread("resync");
                 constexpr size_t kMaxResyncOrders = params::buffers::MAX_RESYNC_ORDERS;
                 std::vector<venue_order_t> orders(kMaxResyncOrders);
                 size_t n = 0;
@@ -295,7 +399,7 @@ protected:
                         ev.type = OrderEventType::SNAPSHOT;
                         ev.filled_qty = orders[i].filled;
                         ev.avg_price = orders[i].avg_price;
-                        ev.ts_ns_local = mono_ns_fast();
+                        ev.ts_local_cycles = ticks_now_cycles();
                         queue_order_event(ev);
                     }
                 }
@@ -303,7 +407,7 @@ protected:
                 OrderEvent done{};
                 done.venue_id = state_.venue_id;
                 done.type = OrderEventType::RESYNC_DONE;
-                done.ts_ns_local = mono_ns_fast();
+                done.ts_local_cycles = ticks_now_cycles();
                 queue_order_event(done);
                 state_.resync_in_progress.store(false, std::memory_order_relaxed);
             });
@@ -317,7 +421,7 @@ protected:
         state_.ws_connected.store(true, std::memory_order_relaxed);
 
         // Record connection time for 24-hour rotation tracking
-        state_.connect_time_ns.store(mono_ns_fast(), std::memory_order_relaxed);
+        state_.connect_time_cycles.store(ticks_now_cycles(), std::memory_order_relaxed);
 
         if (was_ever) {
             emit_order_event(OrderEventType::RECONNECT);
@@ -329,6 +433,7 @@ protected:
 
     void handle_ws_error(std::string_view err) {
         emit_error(err);  // Zero-copy: uses string_view overload
+        state_.ws_epoch.fetch_add(1, std::memory_order_relaxed);
         bool was_connected = state_.ws_connected.exchange(false, std::memory_order_relaxed);
         if (was_connected) {
             emit_order_event(OrderEventType::DISCONNECT);
@@ -352,6 +457,17 @@ public:
     // Access state (for trampolines)
     CommonState& get_state() { return state_; }
     const CommonState& get_state() const { return state_; }
+
+    // Optional WS message tap (compile-time gated; keep off in prod).
+    [[gnu::always_inline]] inline void emit_ws_message(std::string_view msg) {
+        if constexpr (params::apps::ENABLE_WS_MESSAGE_TAP) {
+            if (state_.cb_message) {
+                thread_local std::string msg_copy;
+                msg_copy.assign(msg.data(), msg.size());
+                state_.cb_message(state_.venue_id, msg_copy.c_str(), state_.cb_message_user);
+            }
+        }
+    }
 
     // Allow helper classes (e.g., user WS handlers) to route order events safely
     void submit_order_event(const OrderEvent& ev) { queue_order_event(ev); }
@@ -472,9 +588,9 @@ public:
 
     uint64_t server_time_ms() {
         // CRITICAL: Never do blocking HTTP here - just return cached time + drift
-        // Time sync happens during preload_metadata() before io_context starts.
+        // Time sync happens during preload_metadata() before loop starts.
         // If drift becomes stale, caller should use sync_clock() explicitly
-        // (but NOT from io_context thread!)
+        // (but NOT from loop thread!)
         uint64_t local = timer::wall_ms();
         return static_cast<uint64_t>(static_cast<int64_t>(local) +
                                       state_.time_offset_ms.load(std::memory_order_relaxed));
@@ -546,26 +662,24 @@ public:
      * @return Reference price (best bid for sell, best ask for buy), or 0 if unavailable
      */
     double get_book_reference_price(const std::string& venue_sym, const char* side) {
-        // Try to get price from local book cache
-        hft::HftOrderBook* book_ptr = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(state_.books_mtx);
-            auto it = state_.books.find(venue_sym);
-            if (it == state_.books.end() || !it->second) {
-                return 0.0;  // No book data available
-            }
-            book_ptr = it->second;
+        const auto* entry = state_.sym_cache.lookup(venue_sym);
+        if (!entry) {
+            return 0.0;  // No book data available
         }
-        // Read lock-free from HftOrderBook
-        hft::TopLevels top;
-        if (!book_ptr->read_top_levels(top)) {
+        hft::HftOrderBook* book_ptr = state_.get_book_fast(entry->instrument_id);
+        if (!book_ptr) {
+            return 0.0;
+        }
+        // Read lock-free BBO from HftOrderBook (avoids top-level copy)
+        double bid = 0.0, bid_size = 0.0, ask = 0.0, ask_size = 0.0;
+        if (!book_ptr->read_bbo(bid, bid_size, ask, ask_size)) {
             return 0.0;
         }
         // For buy orders, use best ask; for sell orders, use best bid
         if (strcmp(side, "buy") == 0 || strcmp(side, "BUY") == 0) {
-            return top.best_ask();
+            return ask;
         } else {
-            return top.best_bid();
+            return bid;
         }
     }
 
@@ -603,12 +717,12 @@ public:
         thread_local uint64_t local_ts = 0;
 
         local_count++;
-        local_ts = mono_ns_fast();
+        local_ts = ticks_now_cycles();
 
         if ((local_count & (params::tuning::ATOMIC_BATCH_SIZE - 1)) == 0) [[unlikely]] {
             // Flush batched updates to atomics
             state_.conn_stats.msg_count.fetch_add(local_count, std::memory_order_relaxed);
-            state_.conn_stats.last_activity_ns.store(local_ts, std::memory_order_relaxed);
+            state_.conn_stats.last_activity_cycles.store(local_ts, std::memory_order_relaxed);
             state_.health.on_success();  // Batch health update too
             local_count = 0;
 
@@ -625,27 +739,30 @@ public:
     void check_connection_rotation() {
         if (!state_.should_rotate_connection()) return;
 
-        uint64_t age_hrs = (mono_ns_fast() - state_.connect_time_ns.load(std::memory_order_relaxed))
-                           / (3600ULL * 1'000'000'000ULL);
+        uint64_t now = ticks_now_cycles();
+        uint64_t connect_ts = state_.connect_time_cycles.load(std::memory_order_relaxed);
+        uint64_t age_ns = (connect_ts > 0 && now > connect_ts) ? tsc_to_ns(now - connect_ts) : 0;
+        uint64_t age_hrs = age_ns / (params::timing::NS_PER_SEC * 3600ULL);
         log_event(Traits::name, "conn_rotate", "connection age %llu hours, triggering reconnect",
                   static_cast<unsigned long long>(age_hrs));
 
         // Reset connect time to prevent repeated rotation attempts
-        state_.connect_time_ns.store(0, std::memory_order_relaxed);
+        state_.connect_time_cycles.store(0, std::memory_order_relaxed);
 
         // Trigger graceful reconnect via WebSocket client
         if (state_.ws_client) {
             // Stop and restart - the WsClientAsync handles automatic reconnection
-            state_.ws_client->stop();
-            state_.ws_client->start();
+            state_.ws_epoch.fetch_add(1, std::memory_order_relaxed);
+            state_.ws_client->restart();
         }
     }
 
     void request_book_resync(const char* reason, const char* symbol = nullptr) {
-        constexpr uint64_t kMinIntervalNs = params::timing::MD_RESYNC_THROTTLE_NS;
-        uint64_t now = mono_ns_fast();
+        static const uint64_t kMinIntervalCycles =
+            ticks_ns_to_cycles(params::timing::MD_RESYNC_THROTTLE_NS);
+        uint64_t now = ticks_now_cycles();
         uint64_t last = state_.last_md_resync_ns.load(std::memory_order_relaxed);
-        if (now - last < kMinIntervalNs) {
+        if (now - last < kMinIntervalCycles) {
             return;
         }
         if (!state_.last_md_resync_ns.compare_exchange_strong(
@@ -657,33 +774,31 @@ public:
         const char* why = (reason && *reason) ? reason : "unknown";
         log_warn(Traits::name, "book_resync", "reason=%s symbol=%s", why, sym);
 
-        {
-            std::lock_guard<std::mutex> lock(state_.books_mtx);
-            if (symbol && *symbol) {
-                auto it = state_.books.find(symbol);
-                if (it != state_.books.end() && it->second) {
-                    it->second->clear();
+        if (symbol && *symbol) {
+            const auto* entry = state_.sym_cache.lookup(symbol);
+            if (entry) {
+                if (auto* book_ptr = state_.get_book_fast(entry->instrument_id)) {
+                    book_ptr->clear();
                 }
-            } else {
-                for (auto& kv : state_.books) {
-                    if (kv.second) {
-                        kv.second->clear();
-                    }
+            }
+        } else {
+            for (auto* book_ptr : state_.books_vec) {
+                if (book_ptr) {
+                    book_ptr->clear();
                 }
             }
         }
 
-        if (state_.ws_client && state_.ioc) {
+        state_.ws_epoch.fetch_add(1, std::memory_order_relaxed);
+        if (state_.ws_client && state_.loop) {
             auto ws = state_.ws_client;
-            boost::asio::post(*state_.ioc, [ws]() {
+            state_.loop->post([ws]() {
                 if (ws) {
-                    ws->stop();
-                    ws->start();
+                    ws->restart();
                 }
             });
         } else if (state_.ws_client) {
-            state_.ws_client->stop();
-            state_.ws_client->start();
+            state_.ws_client->restart();
         }
     }
 
@@ -725,6 +840,9 @@ public:
         fill_symbol_fields(venue_sym, entry, quote.symbol, sizeof(quote.symbol),
                            quote.canonical, sizeof(quote.canonical));
         fill_quote_indices(quote, entry);
+        if (entry && entry->resolved) {
+            venue::instrument_id_cache_store(state_.venue_id, entry->i0, entry->j0, entry->instrument_id);
+        }
     }
 
     [[gnu::always_inline]] inline void init_trade(venue_trade_t& trade, std::string_view venue_sym, const SymbolEntry* entry) {
@@ -737,28 +855,38 @@ public:
     [[gnu::always_inline]] inline void init_depth(venue_depth_t& depth, std::string_view venue_sym, const SymbolEntry* entry) {
         depth.venue_id = state_.venue_id;
         depth.instrument_id = entry ? entry->instrument_id : -1;
+        depth.seq_start = 0;
+        depth.seq_end = 0;
         fill_symbol_fields(venue_sym, entry, depth.symbol, sizeof(depth.symbol),
                            depth.canonical, sizeof(depth.canonical));
     }
 
-    bool feed_stale(uint64_t stale_timeout_ms) {
-        uint64_t last = state_.conn_stats.last_activity_ns.load(std::memory_order_relaxed);
+    bool feed_stale_cycles(uint64_t stale_timeout_cycles) {
+        if (stale_timeout_cycles == 0)
+            return false;
+        uint64_t last = state_.conn_stats.last_rx_cycles.load(std::memory_order_relaxed);
         if (last == 0) return false;
-        uint64_t age_ms = (mono_ns_fast() - last) / params::timing::NS_PER_MS;
-        if (age_ms > stale_timeout_ms) {
+        uint64_t now = ticks_now_cycles();
+        if (now > last && (now - last) > stale_timeout_cycles) {
+            uint64_t age_ns = tsc_to_ns(now - last);
+            uint64_t age_ms = age_ns / params::timing::NS_PER_MS;
             log_event(Traits::name, "stale_feed", "age_ms=%llu limit=%llu",
                       static_cast<unsigned long long>(age_ms),
-                      static_cast<unsigned long long>(stale_timeout_ms));
+                      static_cast<unsigned long long>(tsc_to_ns(stale_timeout_cycles) / params::timing::NS_PER_MS));
             return true;
         }
         return false;
     }
 
+    bool feed_stale(uint64_t stale_timeout_ms) {
+        return feed_stale_cycles(ticks_ms_to_cycles(stale_timeout_ms));
+    }
+
     // =========================================================================
-    // Preload Metadata (call BEFORE io_context starts to avoid blocking)
+    // Preload Metadata (call BEFORE loop starts to avoid blocking)
     // =========================================================================
     // This performs all blocking HTTP operations that would otherwise happen
-    // during connect(). Call this from main thread before starting io_context.
+    // during connect(). Call this from main thread before starting loop.
     // Returns: PRELOAD_OK on success, or negative error code on failure
     int preload_metadata(const char **symbols, size_t n_symbols) {
         if (state_.metadata_preloaded.load(std::memory_order_relaxed)) {
@@ -810,11 +938,13 @@ public:
             sym_list.push_back(symbols[i]);
         }
 
-        // Require preload to avoid blocking the io_context with HTTP ops.
+        // Require preload to avoid blocking the loop with HTTP ops.
         if (!state_.metadata_preloaded.load(std::memory_order_acquire)) {
             log_warn(Traits::name, "connect", "preload_metadata must be called before connect");
             return -1;
         }
+
+        venue::instrument_id_cache_bump_generation(state_.venue_id);
 
         // Build symbol cache with pre-resolved indices for zero-string hot path
         // PRE-ALLOCATE BOOKS: O(1) hot path access via books_vec[instrument_id]
@@ -829,6 +959,7 @@ public:
                 std::string canonical = sym_to_canonical(symbols[i]);
                 std::string venue_sym = derived().symbol_to_venue(canonical);
                 state_.subscribed_symbols.insert(symbols[i]);
+                state_.set_canonical_symbol(static_cast<int32_t>(i), canonical);
 
                 // Resolve pair indices for zero-string hot path
                 int16_t i0 = -1, j0 = -1;
@@ -848,14 +979,13 @@ public:
                     log_warn(Traits::name, "sym_cache_full", "capacity=%zu symbol=%s",
                              state_.sym_cache.capacity(), canonical.c_str());
                 } else {
-                    // Link pre-allocated book to symbol for backward-compat lookup
-                    state_.link_book_to_symbol(static_cast<int32_t>(i), venue_sym);
                     log_event(Traits::name, "cache_add", "%s -> %s (id=%d, i0=%d, j0=%d, resolved=%d)",
                               canonical.c_str(), venue_sym.c_str(), static_cast<int>(i),
                               i0, j0, resolved);
                 }
             }
             state_.subscribed_channels = channels;
+            state_.seal_books();
         }
 
         // Build WebSocket URL and subscription payload (derived implements)
@@ -864,22 +994,21 @@ public:
 
         set_status(VENUE_CONNECTING);
 
-        // Create io_context if not using shared one
-        if (!state_.ioc) {
-            state_.ioc = new boost::asio::io_context();
-            state_.owns_ioc = true;
-            state_.ioc_work = std::make_unique<CommonState::work_guard_t>(
-                state_.ioc->get_executor());
+        // Create loop if not using shared one
+        if (!state_.loop) {
+            state_.loop_owner = std::make_unique<usockets_hft::Loop>();
+            state_.loop = state_.loop_owner.get();
+            state_.owns_loop = true;
         }
-        if (state_.order_bus_id >= 0 && state_.ioc) {
-            order_bus::set_publish_router(state_.order_bus_id, &BaseAdapter::publish_on_ioc, state_.ioc);
+        if (state_.order_bus_id >= 0 && state_.loop) {
+            order_bus::set_publish_router(state_.order_bus_id, &BaseAdapter::publish_on_loop, state_.loop);
         }
 
         // Create async WebSocket client (HFT-grade)
         state_.ws_client = std::make_shared<WsClientAsync>(
-            *state_.ioc,
+            *state_.loop,
             ws_url,
-            [this](std::string_view msg) { derived().handle_ws_message(msg); },
+            [this](std::string_view msg) { enqueue_ws_ingress(msg); },
             [this](std::string_view err) { handle_ws_error(err); }
         );
         state_.ws_client->set_venue_id(state_.venue_id);
@@ -917,31 +1046,29 @@ public:
         }
 
         // Start async connection
+        start_ws_ingress_worker();
         state_.running.store(true);
         state_.ws_connected.store(false, std::memory_order_relaxed);
         state_.ws_client->start();
         set_status(VENUE_CONNECTED);
 
-        // Run io_context in worker threads (only if we own it)
-        if (state_.owns_ioc) {
+        // Run loop in worker threads (only if we own it)
+        if (state_.owns_loop) {
             const int num_threads = params::adapters::IO_THREAD_COUNT;
             for (int i = 0; i < num_threads; ++i) {
                 state_.io_threads.emplace_back([this, i]() {
+                    set_named_thread("io", i);
                     // CPU affinity: pin IO thread to configured core (Linux only)
                     if (state_.io_thread_core >= 0) {
                         pin_to_core(state_.io_thread_core + i);
                     }
-                    try {
-                        state_.ioc->run();
-                    } catch (const std::exception &e) {
-                        log_event(Traits::name, "io_error", "%s", e.what());
-                    }
+                    state_.loop->run();
                 });
             }
         }
 
         // NOTE: http_warm_connection() removed - it was causing OpenSSL contention
-        // with WebSocket SSL operations on the io_context thread, leading to freezes.
+        // with WebSocket SSL operations on the loop thread, leading to freezes.
         // The first REST call will pay the TLS handshake cost (~100-200ms) but that's
         // acceptable to avoid freezing the entire event loop.
 
@@ -949,15 +1076,17 @@ public:
     }
 
     void disconnect_impl() {
-        derived().on_disconnect();
-        stop_rest_async_worker();
+        state_.ws_epoch.fetch_add(1, std::memory_order_relaxed);
         if (state_.ws_client) {
             state_.ws_client->stop();
-            if (state_.ioc) {
-                state_.ioc->poll();
+            if (state_.loop) {
+                state_.loop->sync();
             }
             state_.ws_client.reset();
         }
+        stop_ws_ingress_worker();
+        derived().on_disconnect();
+        stop_rest_async_worker();
 
         {
             std::lock_guard<std::mutex> lock(state_.resync_mtx);
@@ -971,18 +1100,18 @@ public:
         if (state_.order_bus_id >= 0) {
             order_bus::set_publish_router(state_.order_bus_id, nullptr, nullptr);
         }
-        if (state_.owns_ioc) {
-            state_.ioc_work.reset();
-            if (state_.ioc) {
-                state_.ioc->stop();
+        if (state_.owns_loop) {
+            if (state_.loop) {
+                state_.loop->stop();
             }
             for (auto &t : state_.io_threads) {
                 if (t.joinable()) t.join();
             }
             state_.io_threads.clear();
-            delete state_.ioc;
+            state_.loop_owner.reset();
         }
-        state_.ioc = nullptr;
+        state_.loop = nullptr;
+        state_.owns_loop = false;
         state_.running.store(false);
         set_status(VENUE_DISCONNECTED);
     }
@@ -992,7 +1121,7 @@ public:
     // =========================================================================
     int is_connected() const { return state_.running.load() ? 1 : 0; }
     venue_conn_status_t get_status() const { return state_.status.load(); }
-    uint64_t last_activity_ns() const { return state_.conn_stats.last_activity_ns.load(); }
+    uint64_t last_activity_cycles() const { return state_.conn_stats.last_activity_cycles.load(); }
 
     // Venue health status (for graceful degradation)
     int get_health_score() const { return state_.health.score.load(std::memory_order_relaxed); }
@@ -1013,9 +1142,10 @@ public:
     double messages_per_sec() const {
         uint64_t count = state_.conn_stats.msg_count.load();
         uint64_t start = state_.conn_stats.msg_count_start.load();
-        uint64_t elapsed = mono_ns_fast() - start;
-        if (elapsed == 0) return 0.0;
-        return static_cast<double>(count) / (static_cast<double>(elapsed) / params::timing::NS_TO_SEC_DIVISOR);
+        uint64_t now = ticks_now_cycles();
+        uint64_t elapsed_ns = (now > start) ? tsc_to_ns(now - start) : 0;
+        if (elapsed_ns == 0) return 0.0;
+        return static_cast<double>(count) / (static_cast<double>(elapsed_ns) / params::timing::NS_TO_SEC_DIVISOR);
     }
 
     double get_taker_fee_bps() const { return state_.taker_fee_bps; }
@@ -1111,7 +1241,38 @@ public:
     // =========================================================================
     // Default Dynamic Subscription (optional)
     // =========================================================================
-    int subscribe_impl(const char** /*symbols*/, size_t /*n*/, int /*channels*/) { return -1; }
+    int subscribe_impl(const char** symbols, size_t n, int channels) {
+        if (!symbols || n == 0 || !state_.ws_client) return -1;
+        if (!state_.running.load(std::memory_order_relaxed)) return -1;
+
+        std::vector<std::string> sym_list;
+        sym_list.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            if (!symbols[i]) continue;
+            sym_list.push_back(sym_to_canonical(symbols[i]));
+        }
+        if (sym_list.empty()) return -1;
+
+        std::string sub_payload = derived().build_subscribe_payload(sym_list, channels);
+        if (sub_payload.empty()) return -1;
+
+        bool sent = false;
+        size_t start = 0;
+        size_t end = sub_payload.find('\n');
+        while (end != std::string::npos) {
+            std::string msg = sub_payload.substr(start, end - start);
+            if (!msg.empty()) {
+                sent = state_.ws_client->send(std::move(msg)) || sent;
+            }
+            start = end + 1;
+            end = sub_payload.find('\n', start);
+        }
+        std::string remaining = sub_payload.substr(start);
+        if (!remaining.empty()) {
+            sent = state_.ws_client->send(std::move(remaining)) || sent;
+        }
+        return sent ? 0 : -1;
+    }
     int unsubscribe_impl(const char** /*symbols*/, size_t /*n*/, int /*channels*/) { return -1; }
     int subscribe_all_impl(const char* /*filter*/, int /*channels*/) { return -1; }
 

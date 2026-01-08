@@ -5,6 +5,7 @@
 
 #include "bot/trading_bot_internal.h"
 #include "execution/depth_simulator.h"
+#include "execution/order_executor_usockets_adapter.h"
 #include "core/config/params.h"
 #include "risk/balance_poller.h"
 #include "risk/inventory_ledger.h"
@@ -30,7 +31,7 @@ tri_execution_t* create_tri_execution(TradingBot *bot, int mid_idx, int end_idx,
     exec->route_id = route_id;
     exec->edge_bps = edge_bps;
     exec->start_amount = bot->cfg.max_notional_start;
-    exec->start_ns = ticks_now_ns();
+    exec->start_cycles = ticks_now_cycles();
 
     return exec;
 }
@@ -63,45 +64,59 @@ static double planned_spent_amount(const tri_leg_result_t *leg) {
 
 static void log_leg_plan(const TradingBot *bot, const tri_leg_result_t *leg,
                          const char *label, double fee_bps) {
-    if (!bot || !leg || !bot->cfg.print_leg_details)
-        return;
-    const char *from = runtime_ccy_at(bot->rt, leg->from_idx);
-    const char *to = runtime_ccy_at(bot->rt, leg->to_idx);
-    if (!from) from = "?";
-    if (!to) to = "?";
-    double gross = planned_gross_recv(leg);
-    double net = gross * fee_multiplier(fee_bps);
-    double fee_amt = gross - net;
-    double spent = planned_spent_amount(leg);
-    fprintf(stderr,
-            "TRI_LEG_PLAN %s %s->%s pair=%s side=%s price=%.8f units=%.6f spend=%.6f gross=%.6f fee=%.6f(%.2fbps) net=%.6f\n",
-            label, from, to,
-            leg->instrument[0] ? leg->instrument : "?",
-            leg->side ? leg->side : "?",
-            leg->planned_price, leg->planned_units, spent, gross, fee_amt, fee_bps, net);
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        if (!bot || !leg || !bot->cfg.print_leg_details)
+            return;
+        const char *from = runtime_ccy_at(bot->rt, leg->from_idx);
+        const char *to = runtime_ccy_at(bot->rt, leg->to_idx);
+        if (!from) from = "?";
+        if (!to) to = "?";
+        double gross = planned_gross_recv(leg);
+        double net = gross * fee_multiplier(fee_bps);
+        double fee_amt = gross - net;
+        double spent = planned_spent_amount(leg);
+        fprintf(stderr,
+                "TRI_LEG_PLAN %s %s->%s pair=%s side=%s price=%.8f units=%.6f spend=%.6f gross=%.6f fee=%.6f(%.2fbps) net=%.6f\n",
+                label, from, to,
+                leg->instrument[0] ? leg->instrument : "?",
+                leg->side ? leg->side : "?",
+                leg->planned_price, leg->planned_units, spent, gross, fee_amt, fee_bps, net);
+    } else {
+        (void)bot;
+        (void)leg;
+        (void)label;
+        (void)fee_bps;
+    }
 }
 
 static void log_leg_fill(const TradingBot *bot, const tri_leg_result_t *leg,
                          const char *label, double fee_bps) {
-    if (!bot || !leg || !bot->cfg.print_leg_details)
-        return;
-    if (!(leg->fill_size > 0.0) || !(leg->fill_price > 0.0))
-        return;
-    const char *from = runtime_ccy_at(bot->rt, leg->from_idx);
-    const char *to = runtime_ccy_at(bot->rt, leg->to_idx);
-    if (!from) from = "?";
-    if (!to) to = "?";
-    double gross = compute_filled_recv(leg->inverted, leg->fill_size, leg->fill_price);
-    double net = gross * fee_multiplier(fee_bps);
-    double fee_amt = gross - net;
-    double spent = async_spent_amount(leg);
-    fprintf(stderr,
-            "TRI_LEG_FILL %s %s->%s pair=%s side=%s fill=%.6f @ %.8f spend=%.6f gross=%.6f fee=%.6f(%.2fbps) net=%.6f slip=%.2fbps rtt=%.1fms\n",
-            label, from, to,
-            leg->instrument[0] ? leg->instrument : "?",
-            leg->side ? leg->side : "?",
-            leg->fill_size, leg->fill_price, spent, gross, fee_amt, fee_bps, net,
-            leg->slip_bps, leg->rtt_ms);
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        if (!bot || !leg || !bot->cfg.print_leg_details)
+            return;
+        if (!(leg->fill_size > 0.0) || !(leg->fill_price > 0.0))
+            return;
+        const char *from = runtime_ccy_at(bot->rt, leg->from_idx);
+        const char *to = runtime_ccy_at(bot->rt, leg->to_idx);
+        if (!from) from = "?";
+        if (!to) to = "?";
+        double gross = compute_filled_recv(leg->inverted, leg->fill_size, leg->fill_price);
+        double net = gross * fee_multiplier(fee_bps);
+        double fee_amt = gross - net;
+        double spent = async_spent_amount(leg);
+        fprintf(stderr,
+                "TRI_LEG_FILL %s %s->%s pair=%s side=%s fill=%.6f @ %.8f spend=%.6f gross=%.6f fee=%.6f(%.2fbps) net=%.6f slip=%.2fbps rtt=%.1fms\n",
+                label, from, to,
+                leg->instrument[0] ? leg->instrument : "?",
+                leg->side ? leg->side : "?",
+                leg->fill_size, leg->fill_price, spent, gross, fee_amt, fee_bps, net,
+                leg->slip_bps, leg->rtt_ms);
+    } else {
+        (void)bot;
+        (void)leg;
+        (void)label;
+        (void)fee_bps;
+    }
 }
 
 // =============================================================================
@@ -175,7 +190,7 @@ static double async_find_optimal_size(TradingBot *bot,
 }
 
 int async_plan_leg(TradingBot *bot, int from_idx, int to_idx, double amount_from,
-                    tri_leg_result_t *out) {
+                    tri_leg_result_t *out, uint64_t now_cycles) {
     if (!bot || !out || amount_from <= 0.0) [[unlikely]]
         return 0;
 
@@ -185,9 +200,11 @@ int async_plan_leg(TradingBot *bot, int from_idx, int to_idx, double amount_from
         const char *to = runtime_ccy_at(bot->rt, to_idx);
         log_warn("trading", "async_no_instrument",
                  "v%d: no streamed instrument for %s->%s", bot->venue_id, from ? from : "?", to ? to : "?");
-        if (bot->cfg.print_leg_details) {
-            fprintf(stderr, "TRI_LEG_PLAN_FAIL %s->%s reason=no_instrument\n",
-                    from ? from : "?", to ? to : "?");
+        if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+            if (bot->cfg.print_leg_details) {
+                fprintf(stderr, "TRI_LEG_PLAN_FAIL %s->%s reason=no_instrument\n",
+                        from ? from : "?", to ? to : "?");
+            }
         }
         return 0;
     }
@@ -204,21 +221,28 @@ int async_plan_leg(TradingBot *bot, int from_idx, int to_idx, double amount_from
     uint64_t ts = 0;
     if (!runtime_venue_best(bot->rt, bot->venue_id, from_idx, to_idx, &bid, &ask, &ts)) {
         log_warn("trading", "async_no_quote", "v%d: no quote for %s", bot->venue_id, out->instrument);
-        if (bot->cfg.print_leg_details) {
-            fprintf(stderr, "TRI_LEG_PLAN_FAIL pair=%s reason=no_quote\n",
-                    out->instrument[0] ? out->instrument : "?");
+        if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+            if (bot->cfg.print_leg_details) {
+                fprintf(stderr, "TRI_LEG_PLAN_FAIL pair=%s reason=no_quote\n",
+                        out->instrument[0] ? out->instrument : "?");
+            }
         }
         return 0;
     }
 
-    double age_ms = 0.0;
-    if (is_quote_stale(ts, ticks_now_ns(), bot->cfg.max_snap_age_ms, &age_ms)) {
+    uint64_t now = now_cycles ? now_cycles : ticks_now_cycles();
+    uint64_t age_cycles = 0;
+    if (is_quote_stale(ts, now, bot->timing.max_snap_age_cycles, &age_cycles)) {
+        double age_ms = ticks_cycles_to_ms_f(age_cycles);
+        double max_ms = ticks_cycles_to_ms_f(bot->timing.max_snap_age_cycles);
         log_warn("trading", "async_stale_quote",
                  "v%d: quote too old (%.1fms > %.1fms) for %s",
-                 bot->venue_id, age_ms, bot->cfg.max_snap_age_ms, out->instrument);
-        if (bot->cfg.print_leg_details) {
-            fprintf(stderr, "TRI_LEG_PLAN_FAIL pair=%s reason=stale_quote age_ms=%.1f max_ms=%.1f\n",
-                    out->instrument[0] ? out->instrument : "?", age_ms, bot->cfg.max_snap_age_ms);
+                 bot->venue_id, age_ms, max_ms, out->instrument);
+        if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+            if (bot->cfg.print_leg_details) {
+                fprintf(stderr, "TRI_LEG_PLAN_FAIL pair=%s reason=stale_quote age_ms=%.1f max_ms=%.1f\n",
+                        out->instrument[0] ? out->instrument : "?", age_ms, max_ms);
+            }
         }
         return 0;
     }
@@ -226,9 +250,11 @@ int async_plan_leg(TradingBot *bot, int from_idx, int to_idx, double amount_from
     if (inverted == 0) {
         if (!(bid > 0.0)) {
             log_warn("trading", "async_bad_bid", "v%d: invalid bid=%.8f for %s", bot->venue_id, bid, out->instrument);
-            if (bot->cfg.print_leg_details) {
-                fprintf(stderr, "TRI_LEG_PLAN_FAIL pair=%s reason=bad_bid bid=%.8f\n",
-                        out->instrument[0] ? out->instrument : "?", bid);
+            if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+                if (bot->cfg.print_leg_details) {
+                    fprintf(stderr, "TRI_LEG_PLAN_FAIL pair=%s reason=bad_bid bid=%.8f\n",
+                            out->instrument[0] ? out->instrument : "?", bid);
+                }
             }
             return 0;
         }
@@ -238,9 +264,11 @@ int async_plan_leg(TradingBot *bot, int from_idx, int to_idx, double amount_from
     } else {
         if (!(ask > 0.0)) {
             log_warn("trading", "async_bad_ask", "v%d: invalid ask=%.8f for %s", bot->venue_id, ask, out->instrument);
-            if (bot->cfg.print_leg_details) {
-                fprintf(stderr, "TRI_LEG_PLAN_FAIL pair=%s reason=bad_ask ask=%.8f\n",
-                        out->instrument[0] ? out->instrument : "?", ask);
+            if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+                if (bot->cfg.print_leg_details) {
+                    fprintf(stderr, "TRI_LEG_PLAN_FAIL pair=%s reason=bad_ask ask=%.8f\n",
+                            out->instrument[0] ? out->instrument : "?", ask);
+                }
             }
             return 0;
         }
@@ -250,9 +278,11 @@ int async_plan_leg(TradingBot *bot, int from_idx, int to_idx, double amount_from
     }
     if (!(out->planned_units > 0.0)) {
         log_warn("trading", "async_zero_units", "v%d: planned units=%.8f <= 0 for %s", bot->venue_id, out->planned_units, out->instrument);
-        if (bot->cfg.print_leg_details) {
-            fprintf(stderr, "TRI_LEG_PLAN_FAIL pair=%s reason=zero_units units=%.8f\n",
-                    out->instrument[0] ? out->instrument : "?", out->planned_units);
+        if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+            if (bot->cfg.print_leg_details) {
+                fprintf(stderr, "TRI_LEG_PLAN_FAIL pair=%s reason=zero_units units=%.8f\n",
+                        out->instrument[0] ? out->instrument : "?", out->planned_units);
+            }
         }
         return 0;
     }
@@ -340,19 +370,21 @@ order_handle_t* async_submit_leg(TradingBot *bot, tri_leg_result_t *leg, const c
     req.plan_price = leg->planned_price;
     req.max_slip_bps = bot->cfg.max_slip_bps;
 
-    order_handle_t* handle = order_execute_async(&req, nullptr, nullptr);
+    order_handle_t* handle = order_execute_async_usockets(&req);
     if (!handle) {
         order_result_t fail_result{};
         fail_result.rc = ORDER_ERR_VENUE_FAIL;
         finalize_balance_for_leg(bot, leg->from_idx, leg->inverted, reserved_amt, &fail_result);
         log_warn("trading", "async_submit_failed", "%s: order_submit failed (%s)",
-                 label, order_get_last_error() ? order_get_last_error() : "unknown");
+                 label, order_execute_usockets_last_error() ? order_execute_usockets_last_error() : "unknown");
         return nullptr;
     }
     leg->reserved_amount = reserved_amt;
     leg->balance_reserved = 1;
-    if (handle && bot->cfg.print_decisions) {
-        log_debug("trading", "async_submit", "%s: %s %s %.4f", label, leg->instrument, leg->side, leg->planned_units);
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        if (handle && bot->cfg.print_decisions) {
+            log_debug("trading", "async_submit", "%s: %s %s %.4f", label, leg->instrument, leg->side, leg->planned_units);
+        }
     }
     return handle;
 }
@@ -367,11 +399,12 @@ static int process_completed_order(TradingBot *bot, order_handle_t *handle,
     order_result_t result = {};
     result.valid_qty = handle->valid_qty;
 
-    uint64_t done_ns = handle->venue_order ? handle->venue_order->complete_time_ns : 0;
-    if (done_ns == 0) {
-        done_ns = now;
+    uint64_t done_cycles = handle->venue_order ? handle->venue_order->complete_time_cycles : 0;
+    if (done_cycles == 0) {
+        done_cycles = now;
     }
-    result.rtt_ms = static_cast<double>(done_ns - handle->submit_ns) / params::timing::NS_TO_MS_DIVISOR;
+    uint64_t rtt_cycles = done_cycles - handle->submit_cycles;
+    result.rtt_ms = ticks_cycles_to_ms_f(rtt_cycles);
 
     if (final_status == ASYNC_ORDER_FILLED || final_status == ASYNC_ORDER_PARTIAL) {
         result.rc = (final_status == ASYNC_ORDER_FILLED) ? ORDER_OK : ORDER_ERR_VENUE_FAIL;
@@ -410,14 +443,18 @@ static int process_completed_order(TradingBot *bot, order_handle_t *handle,
         leg->balance_reserved = 0;
     }
 
-    if (bot && bot->cfg.print_leg_details) {
-        log_leg_fill(bot, leg, label, bot->cached_taker_fee_bps);
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        if (bot && bot->cfg.print_leg_details) {
+            log_leg_fill(bot, leg, label, bot->cached_taker_fee_bps);
+        }
     }
 
     if (result.rc == ORDER_OK) {
-        if (bot && bot->cfg.print_decisions)
-            log_debug("trading", "async_fill", "%s: %.4f @ %.6f slip=%.2fbps rtt=%.1fms",
-                      label, leg->fill_size, leg->fill_price, leg->slip_bps, leg->rtt_ms);
+        if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+            if (bot && bot->cfg.print_decisions)
+                log_debug("trading", "async_fill", "%s: %.4f @ %.6f slip=%.2fbps rtt=%.1fms",
+                          label, leg->fill_size, leg->fill_price, leg->slip_bps, leg->rtt_ms);
+        }
     } else {
         log_warn("trading", "async_order_failed", "%s: rc=%d %s", label, result.rc,
                  result.error_msg ? result.error_msg : "");
@@ -431,7 +468,9 @@ int async_check_order(TradingBot *bot, order_handle_t *handle,
     if (!handle || !leg)
         return 1;
 
-    uint64_t now = ticks_now_ns();
+    order_socket_executor_adapter_poll();
+
+    uint64_t now = ticks_now_cycles();
 
     // EVENT-DRIVEN PATH: Check atomic signal first
     if (handle->fill_ready.load(std::memory_order_acquire)) [[likely]] {
@@ -442,9 +481,9 @@ int async_check_order(TradingBot *bot, order_handle_t *handle,
     // FALLBACK PATH: Poll REST status
     int status = order_poll_async(handle);
     if (status == ASYNC_ORDER_PENDING) {
-        if (bot && bot->cfg.order_timeout_ns > 0 &&
-            (now - handle->submit_ns) > bot->cfg.order_timeout_ns) {
-            handle->venue_order->complete_time_ns = now;
+        if (bot && bot->timing.order_timeout_cycles > 0 &&
+            (now - handle->submit_cycles) > bot->timing.order_timeout_cycles) {
+            handle->venue_order->complete_time_cycles = now;
             handle->venue_order->error_msg = "Async order timeout";
             async_order_status_update(handle->venue_order, ASYNC_ORDER_TIMEOUT);
             status = ASYNC_ORDER_TIMEOUT;
@@ -533,7 +572,7 @@ static bool unwind_execute_leg(TradingBot *bot,
     if (fill.size > 0.0 && fill.price > 0.0) {
         int8_t side = (leg.side[0] == 'b' || leg.side[0] == 'B') ? 1 : -1;
         inventory_ledger_on_fill(bot->venue_id, leg.instrument, side,
-                                 fill.size, fill.price, fill.commission, ticks_now_ns());
+                                 fill.size, fill.price, fill.commission, ticks_now_cycles());
     }
 
     balance_cache_force_refetch(bot->venue_id);
@@ -541,9 +580,11 @@ static bool unwind_execute_leg(TradingBot *bot,
         g_balance_poller->signal_wakeup();
     }
 
-    if (bot->cfg.print_decisions) {
-        log_info("trading", "unwind_sent", "%s: %s %s %.6f",
-                 label, leg.instrument, leg.side, qty);
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        if (bot->cfg.print_decisions) {
+            log_info("trading", "unwind_sent", "%s: %s %s %.6f",
+                     label, leg.instrument, leg.side, qty);
+        }
     }
     return true;
 }
@@ -634,11 +675,13 @@ int trading_bot_start_triangle_async(TradingBot *bot, int mid_idx, int end_idx,
         }
     }
 
-    if (bot->cfg.print_decisions) {
-        log_debug("trading", "depth_optimal",
-                  "v%d: size=%.6f edge=%.2fbps L1=%.6f L2=%.6f L3=%.6f",
-                  bot->venue_id, optimal_size, depth_result.realized_edge_bps,
-                  depth_result.vwap_leg1, depth_result.vwap_leg2, depth_result.vwap_leg3);
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        if (bot->cfg.print_decisions) {
+            log_debug("trading", "depth_optimal",
+                      "v%d: size=%.6f edge=%.2fbps L1=%.6f L2=%.6f L3=%.6f",
+                      bot->venue_id, optimal_size, depth_result.realized_edge_bps,
+                      depth_result.vwap_leg1, depth_result.vwap_leg2, depth_result.vwap_leg3);
+        }
     }
 
     if (!async_plan_leg(bot, bot->start_idx, mid_idx, exec->start_amount, &exec->l1)) {
@@ -661,18 +704,19 @@ int trading_bot_start_triangle_async(TradingBot *bot, int mid_idx, int end_idx,
     if (!mid_ccy) mid_ccy = "???";
     if (!end_ccy) end_ccy = "???";
 
-    log_info("trading", "tri_start_async", "venue=%s id=%d %s->%s->%s->%s",
-             venue_name, bot->venue_id, start_ccy, mid_ccy, end_ccy, start_ccy);
     emit_trade_log(bot, TRADE_LOG_TRI_START, mid_idx, end_idx,
                    exec->start_amount, 0.0, exec->edge_bps, exec->route_id, true);
-    printf("TRI-ARB ASYNC v%d(%s): %s->%s->%s->%s\n",
-           bot->venue_id, venue_name, start_ccy, mid_ccy, end_ccy, start_ccy);
-
-    log_leg_plan(bot, &exec->l1, "L1", bot->cached_taker_fee_bps);
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        log_info("trading", "tri_start_async", "venue=%s id=%d %s->%s->%s->%s",
+                 venue_name, bot->venue_id, start_ccy, mid_ccy, end_ccy, start_ccy);
+        printf("TRI-ARB ASYNC v%d(%s): %s->%s->%s->%s\n",
+               bot->venue_id, venue_name, start_ccy, mid_ccy, end_ccy, start_ccy);
+        log_leg_plan(bot, &exec->l1, "L1", bot->cached_taker_fee_bps);
+    }
 
     bot->state = BOT_STATE_EXEC;
     risk_ctx_order_sent(bot->risk_context);
-    exec->l1_start_ns = ticks_now_ns();
+    exec->l1_start_cycles = ticks_now_cycles();
     exec->pending_order = async_submit_leg(bot, &exec->l1, "L1");
 
     if (!exec->pending_order) {
@@ -709,8 +753,8 @@ tri_state_t trading_bot_tick_async(TradingBot *bot) {
             order_free_handle(exec->pending_order);
             exec->pending_order = nullptr;
 
-            double rtt_ms = (double)(ticks_now_ns() - exec->l1_start_ns) / params::timing::NS_TO_MS_DIVISOR;
-            risk_ctx_post_leg(bot->risk_context, 1, rtt_ms, exec->l1.slip_bps, exec->l1.rc == 0);
+            uint64_t rtt_cycles = ticks_now_cycles() - exec->l1_start_cycles;
+            risk_ctx_post_leg(bot->risk_context, 1, rtt_cycles, exec->l1.slip_bps, exec->l1.rc == 0);
 
             if (exec->l1.rc != ORDER_OK) {
                 risk_ctx_order_cancel(bot->risk_context);
@@ -772,10 +816,12 @@ tri_state_t trading_bot_tick_async(TradingBot *bot) {
                 break;
             }
 
-            log_leg_plan(bot, &exec->l2, "L2", bot->cached_taker_fee_bps);
+            if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+                log_leg_plan(bot, &exec->l2, "L2", bot->cached_taker_fee_bps);
+            }
 
             risk_ctx_order_sent(bot->risk_context);
-            exec->l2_start_ns = ticks_now_ns();
+            exec->l2_start_cycles = ticks_now_cycles();
             exec->pending_order = async_submit_leg(bot, &exec->l2, "L2");
 
             if (!exec->pending_order) {
@@ -796,8 +842,8 @@ tri_state_t trading_bot_tick_async(TradingBot *bot) {
             order_free_handle(exec->pending_order);
             exec->pending_order = nullptr;
 
-            double rtt_ms = (double)(ticks_now_ns() - exec->l2_start_ns) / params::timing::NS_TO_MS_DIVISOR;
-            risk_ctx_post_leg(bot->risk_context, 2, rtt_ms, exec->l2.slip_bps, exec->l2.rc == 0);
+            uint64_t rtt_cycles = ticks_now_cycles() - exec->l2_start_cycles;
+            risk_ctx_post_leg(bot->risk_context, 2, rtt_cycles, exec->l2.slip_bps, exec->l2.rc == 0);
 
             if (exec->l2.rc != ORDER_OK) {
                 risk_ctx_order_cancel(bot->risk_context);
@@ -854,10 +900,12 @@ tri_state_t trading_bot_tick_async(TradingBot *bot) {
                 break;
             }
 
-            log_leg_plan(bot, &exec->l3, "L3", bot->cached_taker_fee_bps);
+            if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+                log_leg_plan(bot, &exec->l3, "L3", bot->cached_taker_fee_bps);
+            }
 
             risk_ctx_order_sent(bot->risk_context);
-            exec->l3_start_ns = ticks_now_ns();
+            exec->l3_start_cycles = ticks_now_cycles();
             exec->pending_order = async_submit_leg(bot, &exec->l3, "L3");
 
             if (!exec->pending_order) {
@@ -878,8 +926,8 @@ tri_state_t trading_bot_tick_async(TradingBot *bot) {
             order_free_handle(exec->pending_order);
             exec->pending_order = nullptr;
 
-            double rtt_ms = (double)(ticks_now_ns() - exec->l3_start_ns) / params::timing::NS_TO_MS_DIVISOR;
-            risk_ctx_post_leg(bot->risk_context, 3, rtt_ms, exec->l3.slip_bps, exec->l3.rc == 0);
+            uint64_t rtt_cycles = ticks_now_cycles() - exec->l3_start_cycles;
+            risk_ctx_post_leg(bot->risk_context, 3, rtt_cycles, exec->l3.slip_bps, exec->l3.rc == 0);
 
             if (exec->l3.rc != ORDER_OK) {
                 risk_ctx_order_cancel(bot->risk_context);
@@ -891,15 +939,17 @@ tri_state_t trading_bot_tick_async(TradingBot *bot) {
             double final_amt = async_filled_recv(&exec->l3);
             double realized_pnl = final_amt - exec->start_amount;
 
-            log_info("trading", "tri_complete_async", "venue=%s id=%d start=%.2f final=%.2f pnl=%.4f",
-                     bot_venue_name(bot), bot->venue_id,
-                     exec->start_amount, final_amt, realized_pnl);
             emit_trade_log(bot, TRADE_LOG_TRI_COMPLETE, exec->mid_idx, exec->end_idx,
                            exec->start_amount, final_amt, exec->edge_bps, exec->route_id, true);
-            printf("  ASYNC COMPLETE v%d(%s): start=%.2f final=%.2f pnl=%.4f total_time=%.1fms\n",
-                   bot->venue_id, bot_venue_name(bot),
-                   exec->start_amount, final_amt, realized_pnl,
-                   (double)(ticks_now_ns() - exec->start_ns) / params::timing::NS_TO_MS_DIVISOR);
+            if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+                log_info("trading", "tri_complete_async", "venue=%s id=%d start=%.2f final=%.2f pnl=%.4f",
+                         bot_venue_name(bot), bot->venue_id,
+                         exec->start_amount, final_amt, realized_pnl);
+                printf("  ASYNC COMPLETE v%d(%s): start=%.2f final=%.2f pnl=%.4f total_time=%.1fms\n",
+                       bot->venue_id, bot_venue_name(bot),
+                       exec->start_amount, final_amt, realized_pnl,
+                       ticks_cycles_to_ms_f(ticks_now_cycles() - exec->start_cycles));
+            }
 
             risk_ctx_order_done(bot->risk_context, realized_pnl);
             exec->state = TRI_STATE_COMPLETE;
@@ -941,13 +991,15 @@ tri_state_t trading_bot_tick_async(TradingBot *bot) {
 
         case TRI_STATE_COMPLETE:
         case TRI_STATE_ABORT: {
-            uint64_t total_time = ticks_now_ns() - exec->start_ns;
+            uint64_t total_time = ticks_now_cycles() - exec->start_cycles;
             if (exec->state == TRI_STATE_COMPLETE) {
-                risk_ctx_mark_traded(bot->risk_context, ticks_now_ns());
+                risk_ctx_mark_traded(bot->risk_context, ticks_now_cycles());
             }
-            printf("  [async] v%d(%s) finished in %.1fms (state=%d)\n",
-                   bot->venue_id, bot_venue_name(bot),
-                   (double)total_time / params::timing::NS_TO_MS_DIVISOR, (int)exec->state);
+            if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+                printf("  [async] v%d(%s) finished in %.1fms (state=%d)\n",
+                       bot->venue_id, bot_venue_name(bot),
+                       ticks_cycles_to_ms_f(total_time), (int)exec->state);
+            }
 
             free_tri_execution(exec);
             bot->active_tri = nullptr;

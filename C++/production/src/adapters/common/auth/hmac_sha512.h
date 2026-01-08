@@ -6,9 +6,10 @@
 #include <vector>
 #include <openssl/hmac.h>
 #include <openssl/evp.h>
-#include <openssl/sha.h>
 #include <openssl/bio.h>
 #include <openssl/buffer.h>
+#include "digest_utils.h"
+#include "fast_base64.h"
 
 namespace auth {
 
@@ -61,6 +62,24 @@ inline std::string hmac_sha512_hex(const std::string &key, const std::string &da
     return out;
 }
 
+// HMAC-SHA512 with hex output (thread-local, zero allocation)
+[[gnu::always_inline, nodiscard]]
+inline std::string_view hmac_sha512_hex_ultra(std::string_view key, std::string_view data) {
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int md_len = 0;
+    HMAC(EVP_sha512(), key.data(), static_cast<int>(key.size()),
+         reinterpret_cast<const unsigned char *>(data.data()), data.size(), md, &md_len);
+
+    static const char *hex = "0123456789abcdef";
+    thread_local char out[129];
+    for (unsigned int i = 0; i < md_len; ++i) {
+        out[2 * i] = hex[(md[i] >> 4) & 0xF];
+        out[2 * i + 1] = hex[md[i] & 0xF];
+    }
+    out[md_len * 2] = '\0';
+    return {out, static_cast<size_t>(md_len) * 2};
+}
+
 // HMAC-SHA512 with base64 output
 inline std::string hmac_sha512_base64(const std::string &key, const std::string &data) {
     unsigned char md[EVP_MAX_MD_SIZE];
@@ -68,6 +87,16 @@ inline std::string hmac_sha512_base64(const std::string &key, const std::string 
     HMAC(EVP_sha512(), key.data(), static_cast<int>(key.size()),
          reinterpret_cast<const unsigned char *>(data.data()), data.size(), md, &md_len);
     return base64_encode(md, md_len);
+}
+
+// HMAC-SHA512 with base64 output (thread-local, zero allocation)
+[[gnu::always_inline, nodiscard]]
+inline std::string_view hmac_sha512_b64_ultra(std::string_view key, std::string_view data) {
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int md_len = 0;
+    HMAC(EVP_sha512(), key.data(), static_cast<int>(key.size()),
+         reinterpret_cast<const unsigned char *>(data.data()), data.size(), md, &md_len);
+    return base64_encode_fast(md, md_len);
 }
 
 // HMAC-SHA512 with raw bytes key (for base64-decoded secrets)
@@ -81,8 +110,8 @@ inline std::string hmac_sha512_base64(const std::vector<unsigned char> &key,
 }
 
 // SHA256 hash (used by Kraken signature)
-inline void sha256_hash(const std::string &data, unsigned char out[SHA256_DIGEST_LENGTH]) {
-    SHA256(reinterpret_cast<const unsigned char *>(data.data()), data.size(), out);
+inline void sha256_hash(std::string_view data, unsigned char out[SHA256_BYTES]) {
+    (void)digest_sha256(data, out);
 }
 
 // Kraken signature: HMAC-SHA512(base64_decode(secret), uri + SHA256(nonce + postdata))
@@ -94,15 +123,16 @@ inline std::string kraken_sign(const std::string &secret_b64, const std::string 
     if (secret.empty()) return "";
 
     // SHA256(nonce + postdata)
-    unsigned char sha256_result[SHA256_DIGEST_LENGTH];
-    std::string nonce_post = nonce + postdata;
-    sha256_hash(nonce_post, sha256_result);
+    unsigned char sha256_result[SHA256_BYTES];
+    if (!digest_sha256_concat(nonce, postdata, sha256_result)) {
+        return "";
+    }
 
     // Build HMAC message: uri + sha256_hash
     std::vector<unsigned char> hmac_msg;
-    hmac_msg.reserve(uri.size() + SHA256_DIGEST_LENGTH);
+    hmac_msg.reserve(uri.size() + SHA256_BYTES);
     hmac_msg.insert(hmac_msg.end(), uri.begin(), uri.end());
-    hmac_msg.insert(hmac_msg.end(), sha256_result, sha256_result + SHA256_DIGEST_LENGTH);
+    hmac_msg.insert(hmac_msg.end(), sha256_result, sha256_result + SHA256_BYTES);
 
     // HMAC-SHA512
     unsigned char hmac_result[EVP_MAX_MD_SIZE];

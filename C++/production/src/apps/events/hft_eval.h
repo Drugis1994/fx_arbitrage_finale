@@ -3,12 +3,14 @@
 
 #include "venue/venue_stream.h"
 #include "runtime/runtime.h"
+#include "core/config/params.h"
 #include <cstdint>
 
 // Forward declarations
 namespace health { class HealthChecker; }
 namespace health { class MetricsExporter; }
 namespace strategies::pair_arb { struct PairArbCache; }
+namespace venue_supervisor { class VenueSupervisor; struct VenueStatusSnapshot; }
 
 namespace hft_eval {
 
@@ -19,10 +21,10 @@ namespace hft_eval {
 // Runtime evaluation mode (sync for lowest latency, async for multi-venue throughput)
 extern bool g_use_sync_eval;
 extern double g_max_edge_bps;
-extern uint64_t g_max_route_age_ns;
+extern uint64_t g_max_route_age_cycles;  // cycles
 
-// HOT PATH LOGGING: Set to false for production (fprintf is a latency bomb)
-static constexpr bool HOT_PATH_LOGGING = false;
+// HOT PATH LOGGING: compile-time off by default for production
+static constexpr bool HOT_PATH_LOGGING = params::apps::ENABLE_HOT_LOGGING;
 
 // =============================================================================
 // Health Infrastructure (set by Run.cpp, used by callbacks)
@@ -30,6 +32,18 @@ static constexpr bool HOT_PATH_LOGGING = false;
 
 extern health::HealthChecker* g_health_checker;
 extern health::MetricsExporter* g_metrics_exporter;
+
+// =============================================================================
+// Venue Supervisor (optional; set by Run.cpp)
+// =============================================================================
+
+// Set the venue supervisor for status tracking
+void set_venue_supervisor(venue_supervisor::VenueSupervisor* supervisor);
+
+// Read-only venue status accessors (optional)
+uint64_t venue_ready_mask();
+bool venue_all_connected();
+bool venue_status_snapshot(int venue_id, venue_supervisor::VenueStatusSnapshot* out);
 
 // =============================================================================
 // Runtime Context (set by Run.cpp before connecting venues)
@@ -63,6 +77,9 @@ void on_quote(const venue_quote_t* quote, void* user);
 
 // Balance callback - updates balance cache
 void on_balance(const venue_balance_t* bal, void* user);
+
+// Depth callback - status tracking only (no engine logic)
+void on_depth(const venue_depth_t* depth, void* user);
 
 // Error callback - logs venue errors
 void on_error(int venue_id, const char* msg, void* user);

@@ -53,9 +53,6 @@ struct FNV1aHash {
     }
 };
 
-// Legacy alias for compatibility
-using StringHash = FNV1aHash;
-
 // Maximum symbol length (sized to fit cache line with other fields)
 constexpr size_t MAX_SYMBOL_LEN = params::buffers::SYMBOL_MAX_LENGTH;
 

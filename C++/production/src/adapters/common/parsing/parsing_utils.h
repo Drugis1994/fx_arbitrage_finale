@@ -11,8 +11,8 @@
  */
 
 #include <simdjson.h>
-#include <nlohmann/json.hpp>
 #include <cmath>
+#include <cstdlib>
 #include <string_view>
 #include "core/config/params.h"
 
@@ -22,7 +22,6 @@ namespace adapter {
 // Common Type Aliases
 // =============================================================================
 
-using json = nlohmann::json;
 using namespace simdjson;
 
 // =============================================================================

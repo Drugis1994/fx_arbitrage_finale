@@ -77,14 +77,14 @@ struct pair_idx_entry {
 
 struct provenance_entry {
     int venue_id;   // source venue for this edge
-    uint64_t ts_ns; // ingress timestamp of best quote
+    tick_time_t ts_cycles; // ingress timestamp of best quote (cycles)
 };
 
 struct audit_quote_entry {
     double bid;
     double ask;
-    uint64_t ts_local;
-    uint64_t ts_exchange;
+    tick_time_t ts_local_cycles;
+    tick_time_t ts_exchange_cycles;
     uint8_t source;
     uint8_t _pad[7];
 };
@@ -211,9 +211,9 @@ const runtime_ctx::venue_book *runtime_find_book(const runtime_ctx *ctx, int ven
 
 // Matrix updates
 int runtime_should_update(const matrix_t *mat, const struct provenance_entry *prov,
-                          int i0, int j0, double bid, double ask, uint64_t ts_ns);
+                          int i0, int j0, double bid, double ask, tick_time_t ts_cycles);
 void runtime_update_pair_with_inverse(matrix_t *mat, struct provenance_entry *prov,
-                                       int i0, int j0, int venue_id, uint64_t ts_ns,
+                                       int i0, int j0, int venue_id, tick_time_t ts_cycles,
                                        double bid_ab, double ask_a_per_b, double ask_ab);
 
 // Tick processing

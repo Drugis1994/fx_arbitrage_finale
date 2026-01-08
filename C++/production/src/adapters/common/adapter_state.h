@@ -3,22 +3,23 @@
 // Extracted from base_adapter.h for better organization
 
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <mutex>
 #include <atomic>
 #include <thread>
 #include <memory>
+#include <cstdint>
 
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/executor_work_guard.hpp>
+#include "hft/hft_loop.h"
 
 #include "venue/venue_stream.h"
 #include "venue/venue_types.h"
 #include "config/params.h"
 #include "utils/timer.h"
+#include "utils/ticks.h"
 #include "adapter_utils.h"
-#include "websocket/ws_client_async.h"
+#include "Websocket/ws_client_async.h"
+#include "Websocket/ws_ingress_ring.h"
 #include "symbol_cache.h"
 #include "orderbook/hft_orderbook.h"
 
@@ -26,24 +27,6 @@
 struct runtime_ctx;
 
 namespace adapter {
-
-// =============================================================================
-// Transparent string hash for heterogeneous lookup (string_view -> string map)
-// Enables O(1) lookup with string_view key without allocating std::string
-// NOTE: Named BookStringHash to avoid conflict with FNV1aHash alias in symbol_cache.h
-// =============================================================================
-struct BookStringHash {
-    using is_transparent = void;
-    [[gnu::always_inline]] size_t operator()(std::string_view sv) const noexcept {
-        return std::hash<std::string_view>{}(sv);
-    }
-    [[gnu::always_inline]] size_t operator()(const std::string& s) const noexcept {
-        return std::hash<std::string_view>{}(std::string_view(s));
-    }
-    [[gnu::always_inline]] size_t operator()(const char* s) const noexcept {
-        return std::hash<std::string_view>{}(std::string_view(s));
-    }
-};
 
 // =============================================================================
 // CommonState - Shared state for all adapters
@@ -67,10 +50,9 @@ struct CommonState {
     // Connection - HFT-grade async WebSocket
     // Cache-line aligned to prevent false sharing
     alignas(params::tuning::CACHE_LINE * 2) std::atomic<venue_conn_status_t> status{VENUE_DISCONNECTED};
-    boost::asio::io_context *ioc{nullptr};
-    bool owns_ioc{false};
-    using work_guard_t = boost::asio::executor_work_guard<boost::asio::io_context::executor_type>;
-    std::unique_ptr<work_guard_t> ioc_work;
+    usockets_hft::Loop *loop{nullptr};
+    bool owns_loop{false};
+    std::unique_ptr<usockets_hft::Loop> loop_owner;
     std::shared_ptr<WsClientAsync> ws_client;
     std::vector<std::thread> io_threads;
     alignas(params::tuning::CACHE_LINE * 2) std::atomic<bool> running{false};
@@ -81,13 +63,17 @@ struct CommonState {
     std::mutex resync_mtx;
 
     // 24-hour connection rotation (Binance, KuCoin, Gate.io requirement)
-    alignas(params::tuning::CACHE_LINE * 2) std::atomic<uint64_t> connect_time_ns{0};
+    alignas(params::tuning::CACHE_LINE * 2) std::atomic<uint64_t> connect_time_cycles{0};  // cycles
     static constexpr uint64_t MAX_CONNECTION_AGE_NS = params::timing::CONNECTION_MAX_AGE_NS;
+    uint64_t max_connection_age_cycles{0};  // cached cycles (init-time)
 
     bool should_rotate_connection() const {
-        uint64_t connect_ts = connect_time_ns.load(std::memory_order_relaxed);
+        uint64_t connect_ts = connect_time_cycles.load(std::memory_order_relaxed);
         if (connect_ts == 0) return false;
-        return (mono_ns_fast() - connect_ts) > MAX_CONNECTION_AGE_NS;
+        uint64_t now = ticks_now_cycles();
+        uint64_t max_age_cycles = max_connection_age_cycles;
+        if (max_age_cycles == 0 || now <= connect_ts) return false;
+        return (now - connect_ts) > max_age_cycles;
     }
 
     // Subscriptions
@@ -101,12 +87,10 @@ struct CommonState {
     //
     // TWO ACCESS PATTERNS:
     // 1. HOT PATH: get_book_fast(instrument_id) - O(1) direct array access, NO LOCK
-    // 2. COLD PATH: get_or_create_book(symbol) - hash lookup, requires books_mtx
     //
     // Memory ownership:
     // - books_storage owns all HftOrderBook instances (vector of unique_ptr)
     // - books_vec provides O(1) hot path access (raw pointers)
-    // - books map provides backward-compatible symbol lookup (raw pointers)
 
     // Ownership: vector of unique_ptr owns all book instances
     std::vector<std::unique_ptr<hft::HftOrderBook>> books_storage;
@@ -114,30 +98,115 @@ struct CommonState {
     // HOT PATH: O(1) lookup by instrument_id (raw pointers into books_storage)
     std::vector<hft::HftOrderBook*> books_vec;
 
-    // COLD PATH: symbol -> book lookup for backward compatibility
-    std::unordered_map<std::string, hft::HftOrderBook*, BookStringHash, std::equal_to<>> books;
-    std::mutex books_mtx;  // Only for map access (add/find), not for book reads
+    std::atomic<bool> books_sealed{false};
+
+    // Canonical symbol per instrument_id (used for resubscribe)
+    std::vector<std::string> canonical_symbols;
+
+    struct DepthHealth {
+        std::atomic<uint32_t> miss_total{0};
+        std::atomic<uint32_t> miss_streak{0};
+        std::atomic<uint32_t> resubscribe_attempts{0};
+        std::atomic<uint32_t> prune_count{0};
+        std::atomic<uint8_t> pruned{0};
+    };
+    std::unique_ptr<DepthHealth[]> depth_health;
 
     // Pre-allocate books for all subscribed symbols (call during subscription)
     // This eliminates mutex lock and hash lookup on hot path
     void preallocate_books(size_t n_symbols) {
-        std::lock_guard<std::mutex> lock(books_mtx);
+        books_sealed.store(false, std::memory_order_relaxed);
         books_storage.reserve(n_symbols);
         books_vec.resize(n_symbols, nullptr);
+        canonical_symbols.clear();
+        canonical_symbols.resize(n_symbols);
+        depth_health.reset();
+        if (n_symbols > 0) {
+            depth_health = std::make_unique<DepthHealth[]>(n_symbols);
+        }
         for (size_t i = 0; i < n_symbols; ++i) {
             books_storage.push_back(std::make_unique<hft::HftOrderBook>());
             books_vec[i] = books_storage.back().get();
         }
     }
 
-    // Link book to symbol in map (call after preallocate_books, during subscription)
-    void link_book_to_symbol(int32_t instrument_id, std::string_view symbol) {
-        if (instrument_id >= 0 && static_cast<size_t>(instrument_id) < books_vec.size()) {
-            std::lock_guard<std::mutex> lock(books_mtx);
-            auto book_ptr = books_vec[instrument_id];
-            if (book_ptr) {
-                books[std::string(symbol)] = book_ptr;
+    void set_canonical_symbol(int32_t instrument_id, std::string_view canonical) {
+        if (instrument_id >= 0 && static_cast<size_t>(instrument_id) < canonical_symbols.size()) {
+            canonical_symbols[static_cast<size_t>(instrument_id)] = std::string(canonical);
+        }
+    }
+
+    const char* canonical_symbol(int32_t instrument_id) const noexcept {
+        if (instrument_id < 0 || static_cast<size_t>(instrument_id) >= canonical_symbols.size()) {
+            return nullptr;
+        }
+        const std::string& sym = canonical_symbols[static_cast<size_t>(instrument_id)];
+        return sym.empty() ? nullptr : sym.c_str();
+    }
+
+    void seal_books() noexcept {
+        books_sealed.store(true, std::memory_order_release);
+    }
+
+    bool books_are_sealed() const noexcept {
+        return books_sealed.load(std::memory_order_acquire);
+    }
+
+    DepthHealth* depth_health_at(int32_t instrument_id) noexcept {
+        if (instrument_id < 0 || static_cast<size_t>(instrument_id) >= books_vec.size()) {
+            return nullptr;
+        }
+        return depth_health ? &depth_health[static_cast<size_t>(instrument_id)] : nullptr;
+    }
+
+    void record_depth_success(int32_t instrument_id) noexcept {
+        DepthHealth* h = depth_health_at(instrument_id);
+        if (!h) return;
+        uint32_t streak = h->miss_streak.load(std::memory_order_relaxed);
+        uint8_t pruned = h->pruned.load(std::memory_order_relaxed);
+        if (streak == 0 && pruned == 0) return;
+        if (streak != 0) {
+            h->miss_streak.store(0, std::memory_order_relaxed);
+        }
+        if (pruned != 0) {
+            h->pruned.store(0, std::memory_order_relaxed);
+            h->miss_total.store(0, std::memory_order_relaxed);
+            h->resubscribe_attempts.store(0, std::memory_order_relaxed);
+        }
+    }
+
+    void record_depth_miss(int32_t instrument_id, venue_stream_t* stream) noexcept {
+        DepthHealth* h = depth_health_at(instrument_id);
+        if (!h) return;
+        if (h->pruned.load(std::memory_order_relaxed) != 0) return;
+        uint32_t total = h->miss_total.fetch_add(1, std::memory_order_relaxed) + 1;
+        uint32_t streak = h->miss_streak.fetch_add(1, std::memory_order_relaxed) + 1;
+
+        if (total >= params::tuning::DEPTH_MISS_PRUNE_AFTER) {
+            if (h->pruned.exchange(1, std::memory_order_relaxed) == 0) {
+                h->prune_count.fetch_add(1, std::memory_order_relaxed);
             }
+            return;
+        }
+
+        if (!stream || !stream->subscribe) return;
+        if (streak < params::tuning::DEPTH_MISS_RESUBSCRIBE_AFTER) return;
+
+        const uint32_t stride = params::tuning::DEPTH_MISS_RESUBSCRIBE_STRIDE;
+        if (stride > 0) {
+            uint32_t offset = streak - params::tuning::DEPTH_MISS_RESUBSCRIBE_AFTER;
+            if (offset % stride != 0) return;
+        }
+
+        uint32_t attempts = h->resubscribe_attempts.load(std::memory_order_relaxed);
+        if (attempts >= params::tuning::DEPTH_RESUBSCRIBE_MAX_ATTEMPTS) return;
+
+        const char* sym = canonical_symbol(instrument_id);
+        if (!sym) return;
+        const char* list[1] = {sym};
+        if (stream->subscribe(stream, list, 1, CHANNEL_DEPTH) == 0) {
+            h->resubscribe_attempts.fetch_add(1, std::memory_order_relaxed);
+            h->miss_streak.store(0, std::memory_order_relaxed);
         }
     }
 
@@ -161,25 +230,56 @@ struct CommonState {
     [[gnu::hot, gnu::always_inline]]
     bool get_flat_book_fast(int32_t instrument_id,
                             flat_ob::FlatOrderbook& asks_out,
-                            flat_ob::FlatOrderbook& bids_out) noexcept {
+                            flat_ob::FlatOrderbook& bids_out,
+                            venue_stream_t* stream = nullptr) noexcept {
         hft::HftOrderBook* book = get_book_fast(instrument_id);
         if (__builtin_expect(book != nullptr, 1)) {
-            return book->read_flat_book(asks_out, bids_out);
+            bool ok = book->read_flat_book(asks_out, bids_out);
+            if (ok) {
+                record_depth_success(instrument_id);
+            } else {
+                record_depth_miss(instrument_id, stream);
+            }
+            return ok;
         }
+        record_depth_miss(instrument_id, stream);
         return false;
     }
 
-    // COLD PATH: Get or create book for symbol (call under books_mtx lock)
-    // Accepts string_view for zero-allocation lookup
-    hft::HftOrderBook& get_or_create_book(std::string_view symbol) {
-        auto it = books.find(symbol);
-        if (it == books.end()) [[unlikely]] {
-            // Create new book in storage and add to both containers
-            books_storage.push_back(std::make_unique<hft::HftOrderBook>());
-            auto* book_ptr = books_storage.back().get();
-            it = books.emplace(std::string(symbol), book_ptr).first;
+    [[gnu::hot, gnu::always_inline]]
+    bool get_flat_asks_fast(int32_t instrument_id,
+                            flat_ob::FlatOrderbook& asks_out,
+                            venue_stream_t* stream = nullptr) noexcept {
+        hft::HftOrderBook* book = get_book_fast(instrument_id);
+        if (__builtin_expect(book != nullptr, 1)) {
+            bool ok = book->read_flat_asks(asks_out);
+            if (ok) {
+                record_depth_success(instrument_id);
+            } else {
+                record_depth_miss(instrument_id, stream);
+            }
+            return ok;
         }
-        return *it->second;
+        record_depth_miss(instrument_id, stream);
+        return false;
+    }
+
+    [[gnu::hot, gnu::always_inline]]
+    bool get_flat_bids_fast(int32_t instrument_id,
+                            flat_ob::FlatOrderbook& bids_out,
+                            venue_stream_t* stream = nullptr) noexcept {
+        hft::HftOrderBook* book = get_book_fast(instrument_id);
+        if (__builtin_expect(book != nullptr, 1)) {
+            bool ok = book->read_flat_bids(bids_out);
+            if (ok) {
+                record_depth_success(instrument_id);
+            } else {
+                record_depth_miss(instrument_id, stream);
+            }
+            return ok;
+        }
+        record_depth_miss(instrument_id, stream);
+        return false;
     }
 
     // Pre-allocate and warm cache for all subscribed symbols
@@ -191,15 +291,6 @@ struct CommonState {
             if (book) {
                 volatile double touch = book->front().best_bid();
                 touch += book->front().best_ask();
-                (void)touch;
-            }
-        }
-        // Warm any books created via cold path (backward compat)
-        std::lock_guard<std::mutex> lock(books_mtx);
-        for (const auto& [sym, book_ptr] : books) {
-            if (book_ptr) {
-                volatile double touch = book_ptr->front().best_bid();
-                touch += book_ptr->front().best_ask();
                 (void)touch;
             }
         }
@@ -220,20 +311,37 @@ struct CommonState {
         return true;
     }
 
-    // Market-data resync throttle
+    // Market-data resync throttle (cycles)
     std::atomic<uint64_t> last_md_resync_ns{0};
 
     // Statistics - CACHE OPTIMIZED
     // Grouped into single cache-line aligned struct to prevent false sharing
     // between msg_count updates (hot) and ws_orders_fallback (cold)
     struct alignas(params::tuning::CACHE_LINE * 2) ConnectionStats {
-        std::atomic<uint64_t> last_activity_ns{0};
+        std::atomic<uint64_t> last_activity_cycles{0};  // cycles
+        std::atomic<uint64_t> last_rx_cycles{0};  // cycles (RX liveness)
         std::atomic<uint64_t> msg_count{0};
-        std::atomic<uint64_t> msg_count_start{0};
+        std::atomic<uint64_t> msg_count_start{0};   // cycles
         std::atomic<uint64_t> ws_orders_fallback{0};  // Count of WS->REST fallbacks
         uint64_t _pad[4]{};  // Pad to full 128 bytes (Apple Silicon cache line)
     };
     ConnectionStats conn_stats;
+
+    struct alignas(params::tuning::CACHE_LINE * 2) WsIngressStats {
+        std::atomic<uint64_t> enqueued{0};
+        std::atomic<uint64_t> dequeued{0};
+        std::atomic<uint64_t> dropped{0};
+        std::atomic<uint64_t> max_depth{0};
+        std::atomic<uint64_t> max_delay_cycles{0};
+        std::atomic<uint64_t> max_msg_len_seen{0};
+    };
+    WsIngressStats ws_ingress_stats;
+    using WsIngressRingT = WsIngressRing<params::buffers::WS_INGRESS_SLOT_BYTES,
+                                         params::buffers::WS_INGRESS_RING_SIZE>;
+    WsIngressRingT ws_ingress;
+    std::atomic<bool> ws_ingress_running{false};
+    std::thread ws_ingress_thread;
+    std::atomic<uint64_t> ws_epoch{0};
 
     // Venue health scoring for graceful degradation
     // Cache-line aligned to prevent false sharing with other CommonState fields

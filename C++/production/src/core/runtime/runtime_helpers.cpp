@@ -381,16 +381,16 @@ const runtime_ctx::venue_book *runtime_find_book(const runtime_ctx *ctx, int ven
 // =============================================================================
 
 int runtime_should_update(const matrix_t *mat, const struct provenance_entry *prov,
-                          int i0, int j0, double bid, double ask, uint64_t ts_ns) {
+                          int i0, int j0, double bid, double ask, tick_time_t ts_cycles) {
     size_t idx = matrix_idx(mat, i0, j0);
     const struct provenance_entry *p = &prov[idx];
 
-    if (p->ts_ns == 0)
+    if (p->ts_cycles == 0)
         return 1; // nothing there yet
 
-    if (ts_ns > p->ts_ns)
+    if (ts_cycles > p->ts_cycles)
         return 1;
-    if (ts_ns < p->ts_ns)
+    if (ts_cycles < p->ts_cycles)
         return 0;
 
     // Same timestamp: prefer better price
@@ -403,16 +403,16 @@ int runtime_should_update(const matrix_t *mat, const struct provenance_entry *pr
 }
 
 void runtime_update_pair_with_inverse(matrix_t *mat, struct provenance_entry *prov,
-                                       int i0, int j0, int venue_id, uint64_t ts_ns,
+                                       int i0, int j0, int venue_id, tick_time_t ts_cycles,
                                        double bid_ab, double ask_a_per_b, double ask_ab) {
     size_t k = matrix_idx(mat, i0, j0);
     size_t k_inv = matrix_idx(mat, j0, i0);
 
     if (prov) {
         prov[k].venue_id = venue_id;
-        prov[k].ts_ns = ts_ns;
+        prov[k].ts_cycles = ts_cycles;
         prov[k_inv].venue_id = venue_id;
-        prov[k_inv].ts_ns = ts_ns;
+        prov[k_inv].ts_cycles = ts_cycles;
     }
 
     // Direct: i0 -> j0

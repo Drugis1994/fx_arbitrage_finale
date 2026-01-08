@@ -31,7 +31,7 @@ extern std::unordered_map<int, OrderStreamState> g_order_stream_state;
 extern std::atomic<uint64_t> g_order_events_seen;
 extern std::atomic<uint64_t> g_order_events_terminal;
 extern std::atomic<uint64_t> g_order_events_expired;
-extern std::atomic<int64_t> g_last_order_cleanup_ns;
+extern std::atomic<int64_t> g_last_order_cleanup_cycles;
 
 // =============================================================================
 // RAII Spinlock Guard
@@ -53,8 +53,8 @@ public:
 std::string make_order_key(int venue_id, const std::string& id);
 
 // Cleanup expired order states (prevents unbounded map growth on network partition)
-// Returns number of orders cleaned up
-size_t cleanup_expired_orders(int64_t now_ns);
+// now_cycles is local monotonic cycles; returns number of orders cleaned up
+size_t cleanup_expired_orders(int64_t now_cycles);
 
 // Collect active order IDs for a venue
 void collect_active_order_ids(int venue_id, std::vector<std::string>& out);

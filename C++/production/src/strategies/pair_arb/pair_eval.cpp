@@ -25,10 +25,10 @@ void pair_arb_cache_init(PairArbCache* cache) {
         cache->pair_best_hot[i].version.store(0, std::memory_order_relaxed);
         cache->pair_best_hot[i].best_bid = 0.0;
         cache->pair_best_hot[i].best_ask = 0.0;
-        cache->pair_best_hot[i].opportunity_start_ns = 0;
-        cache->pair_best_stats[i].last_lifetime_ns = 0;
+        cache->pair_best_hot[i].opportunity_start_cycles = 0;
+        cache->pair_best_stats[i].last_lifetime_cycles = 0;
         cache->pair_best_stats[i].opportunities_count = 0;
-        cache->pair_best_stats[i].total_lifetime_ns = 0;
+        cache->pair_best_stats[i].total_lifetime_cycles = 0;
     }
 
     // Initialize pair lookup hash table (8KB vs 128KB 2D array)
@@ -69,8 +69,10 @@ void pair_arb_cache_init(PairArbCache* cache) {
     cache->min_spread_bps = params::risk::MIN_SPREAD_BPS;
     cache->max_age_ms = params::timing::MAX_QUOTE_AGE_MS;
     cache->max_skew_ms = params::timing::MAX_SKEW_MS;
-    cache->max_age_ns = params::timing::MAX_QUOTE_AGE_MS * params::timing::NS_PER_MS;
-    cache->max_skew_ns = params::timing::MAX_SKEW_MS * params::timing::NS_PER_MS;
+    cache->max_age_cycles = ticks_ns_to_cycles(
+        static_cast<uint64_t>(params::timing::MAX_QUOTE_AGE_MS * params::timing::NS_PER_MS));
+    cache->max_skew_cycles = ticks_ns_to_cycles(
+        static_cast<uint64_t>(params::timing::MAX_SKEW_MS * params::timing::NS_PER_MS));
 
     // Callback
     cache->on_signal = nullptr;
@@ -90,8 +92,10 @@ void pair_arb_cache_configure(PairArbCache* cache,
     cache->min_spread_bps = min_spread_bps;
     cache->max_age_ms = max_age_ms;
     cache->max_skew_ms = max_skew_ms;
-    cache->max_age_ns = max_age_ms * params::timing::NS_PER_MS;
-    cache->max_skew_ns = max_skew_ms * params::timing::NS_PER_MS;
+    cache->max_age_cycles = ticks_ns_to_cycles(
+        static_cast<uint64_t>(max_age_ms * params::timing::NS_PER_MS));
+    cache->max_skew_cycles = ticks_ns_to_cycles(
+        static_cast<uint64_t>(max_skew_ms * params::timing::NS_PER_MS));
 }
 
 int pair_arb_cache_add_pair(PairArbCache* cache,

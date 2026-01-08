@@ -4,9 +4,9 @@
 
 #include "base_adapter.h"
 #include "auth/jwt_es256.h"
+#include "coinbase_l2_shard_manager.h"
 #include "venue/venue_symbol_normalizer.h"
 #include <openssl/evp.h>
-#include <boost/asio/steady_timer.hpp>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -29,6 +29,12 @@ public:
     void configure_ws_client(WsClientAsync& client);
     int connect_impl(const char** symbols, size_t n_symbols, int channels);
     void on_disconnect();
+    const std::vector<const SymbolEntry*>* resolve_public_entries(std::string_view product_id) const;
+    bool allow_public_depth(std::string_view product_id, bool is_snapshot);
+    void record_ws_activity();
+    bool l2_sharding_enabled() const;
+    bool public_ws_jwt_enabled() const { return ws_public_jwt_enabled_; }
+    std::string build_public_ws_jwt();
 
     // REST trading
     int get_balances_impl(venue_balance_t* out, size_t max, size_t* n);
@@ -56,6 +62,7 @@ private:
     bool ws_debug_enabled_{false};
     int ws_debug_frames_left_{0};
     int ws_debug_frames_total_{0};
+    bool ws_public_jwt_enabled_{false};
 
     // CDP JWT creation
     std::string create_jwt(const std::string& method, const std::string& path);
@@ -74,7 +81,6 @@ private:
     std::atomic<bool> user_ws_running_{false};
     std::atomic<bool> user_ws_connected_{false};
     std::atomic<bool> user_ws_ever_connected_{false};
-    std::unique_ptr<boost::asio::steady_timer> user_ws_refresh_timer_;
     std::vector<std::string> user_ws_symbols_;
     int user_ws_refresh_sec_{params::venues::coinbase::WS_USER_REFRESH_SEC};
 
@@ -133,6 +139,9 @@ private:
     std::mutex pending_orders_mtx_;
     std::unordered_map<std::string, PendingAsyncOrder> pending_orders_;
     uint64_t pending_order_timeout_cycles_{0};  // cycles (initialized in init_extra_state)
+
+    // L2 sharding (public WS)
+    CoinbaseL2ShardManager l2_shards_;
 };
 
 template<>

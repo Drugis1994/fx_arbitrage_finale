@@ -18,6 +18,7 @@
 #include <string>
 
 #include "runtime/runtime.h"
+#include "utils/ticks.h"
 #include "engine/engine.h"
 #include "engine/matrix.h"
 #include "engine/results.h"
@@ -210,22 +211,23 @@ static int test_scenario_1_profitable_triangle() {
     // Push quotes via sync path
     result_t results[64];
     size_t n_results = 0;
+    const uint64_t now_cycles = ticks_now_cycles();
 
     // Push BTC/USDT quote (venue_id=1)
     runtime_push_tick_sync_by_indices(ctx, rp_btcusdt.i0, rp_btcusdt.j0, 1,
-                                       btc_usdt_bid, btc_usdt_ask, 0,
+                                       btc_usdt_bid, btc_usdt_ask, now_cycles,
                                        results, 64, &n_results);
     printf("\n  After BTC/USDT: %zu results\n", n_results);
 
     // Push ETH/BTC quote
     runtime_push_tick_sync_by_indices(ctx, rp_ethbtc.i0, rp_ethbtc.j0, 1,
-                                       eth_btc_bid, eth_btc_ask, 0,
+                                       eth_btc_bid, eth_btc_ask, now_cycles,
                                        results, 64, &n_results);
     printf("  After ETH/BTC: %zu results\n", n_results);
 
     // Push ETH/USDT quote - this should trigger the triangle
     runtime_push_tick_sync_by_indices(ctx, rp_ethusdt.i0, rp_ethusdt.j0, 1,
-                                       eth_usdt_bid, eth_usdt_ask, 0,
+                                       eth_usdt_bid, eth_usdt_ask, now_cycles,
                                        results, 64, &n_results);
     printf("  After ETH/USDT: %zu results\n", n_results);
 
@@ -307,10 +309,11 @@ static int test_scenario_2_unprofitable_triangle() {
 
     result_t results[64];
     size_t n_results = 0;
+    const uint64_t now_cycles = ticks_now_cycles();
 
-    runtime_push_tick_sync_by_indices(ctx, rp_btcusdt.i0, rp_btcusdt.j0, 1, btc_usdt_bid, btc_usdt_ask, 0, results, 64, &n_results);
-    runtime_push_tick_sync_by_indices(ctx, rp_ethbtc.i0, rp_ethbtc.j0, 1, eth_btc_bid, eth_btc_ask, 0, results, 64, &n_results);
-    runtime_push_tick_sync_by_indices(ctx, rp_ethusdt.i0, rp_ethusdt.j0, 1, eth_usdt_bid, eth_usdt_ask, 0, results, 64, &n_results);
+    runtime_push_tick_sync_by_indices(ctx, rp_btcusdt.i0, rp_btcusdt.j0, 1, btc_usdt_bid, btc_usdt_ask, now_cycles, results, 64, &n_results);
+    runtime_push_tick_sync_by_indices(ctx, rp_ethbtc.i0, rp_ethbtc.j0, 1, eth_btc_bid, eth_btc_ask, now_cycles, results, 64, &n_results);
+    runtime_push_tick_sync_by_indices(ctx, rp_ethusdt.i0, rp_ethusdt.j0, 1, eth_usdt_bid, eth_usdt_ask, now_cycles, results, 64, &n_results);
 
     printf("  Results returned: %zu\n", n_results);
 
@@ -382,10 +385,11 @@ static int test_scenario_3_edge_at_threshold() {
 
     result_t results[64];
     size_t n_results = 0;
+    const uint64_t now_cycles = ticks_now_cycles();
 
-    runtime_push_tick_sync_by_indices(ctx, rp_btcusdt.i0, rp_btcusdt.j0, 1, btc_usdt_bid, btc_usdt_ask, 0, results, 64, &n_results);
-    runtime_push_tick_sync_by_indices(ctx, rp_ethbtc.i0, rp_ethbtc.j0, 1, eth_btc_bid, eth_btc_ask, 0, results, 64, &n_results);
-    runtime_push_tick_sync_by_indices(ctx, rp_ethusdt.i0, rp_ethusdt.j0, 1, eth_usdt_bid, eth_usdt_ask, 0, results, 64, &n_results);
+    runtime_push_tick_sync_by_indices(ctx, rp_btcusdt.i0, rp_btcusdt.j0, 1, btc_usdt_bid, btc_usdt_ask, now_cycles, results, 64, &n_results);
+    runtime_push_tick_sync_by_indices(ctx, rp_ethbtc.i0, rp_ethbtc.j0, 1, eth_btc_bid, eth_btc_ask, now_cycles, results, 64, &n_results);
+    runtime_push_tick_sync_by_indices(ctx, rp_ethusdt.i0, rp_ethusdt.j0, 1, eth_usdt_bid, eth_usdt_ask, now_cycles, results, 64, &n_results);
 
     printf("  Results returned: %zu\n", n_results);
 
@@ -478,11 +482,12 @@ static int test_scenario_4_risk_quote_validation() {
     // Push quotes via sync path (this should populate venue_books)
     result_t results[64];
     size_t n_results = 0;
+    const uint64_t now_cycles = ticks_now_cycles();
 
     printf("  Pushing quotes...\n");
-    runtime_push_tick_sync_by_indices(ctx, rp_btcusdt.i0, rp_btcusdt.j0, venue_id, 49950.0, 50000.0, 0, results, 64, &n_results);
-    runtime_push_tick_sync_by_indices(ctx, rp_ethbtc.i0, rp_ethbtc.j0, venue_id, 0.0598, 0.0600, 0, results, 64, &n_results);
-    runtime_push_tick_sync_by_indices(ctx, rp_ethusdt.i0, rp_ethusdt.j0, venue_id, 2990.0, 3000.0, 0, results, 64, &n_results);
+    runtime_push_tick_sync_by_indices(ctx, rp_btcusdt.i0, rp_btcusdt.j0, venue_id, 49950.0, 50000.0, now_cycles, results, 64, &n_results);
+    runtime_push_tick_sync_by_indices(ctx, rp_ethbtc.i0, rp_ethbtc.j0, venue_id, 0.0598, 0.0600, now_cycles, results, 64, &n_results);
+    runtime_push_tick_sync_by_indices(ctx, rp_ethusdt.i0, rp_ethusdt.j0, venue_id, 2990.0, 3000.0, now_cycles, results, 64, &n_results);
 
     // Verify runtime_venue_best returns correct values for each pair
     double bid, ask;
@@ -552,11 +557,12 @@ static int test_scenario_5_multi_venue() {
 
     result_t results[64];
     size_t n_results = 0;
+    const uint64_t now_cycles = ticks_now_cycles();
 
     printf("  Pushing Venue 1 quotes (wider spreads)...\n");
-    runtime_push_tick_sync_by_indices(ctx, rp_btcusdt.i0, rp_btcusdt.j0, 1, 49800.0, 50200.0, 0, results, 64, &n_results);
-    runtime_push_tick_sync_by_indices(ctx, rp_ethbtc.i0, rp_ethbtc.j0, 1, 0.0590, 0.0610, 0, results, 64, &n_results);
-    runtime_push_tick_sync_by_indices(ctx, rp_ethusdt.i0, rp_ethusdt.j0, 1, 2950.0, 3050.0, 0, results, 64, &n_results);
+    runtime_push_tick_sync_by_indices(ctx, rp_btcusdt.i0, rp_btcusdt.j0, 1, 49800.0, 50200.0, now_cycles, results, 64, &n_results);
+    runtime_push_tick_sync_by_indices(ctx, rp_ethbtc.i0, rp_ethbtc.j0, 1, 0.0590, 0.0610, now_cycles, results, 64, &n_results);
+    runtime_push_tick_sync_by_indices(ctx, rp_ethusdt.i0, rp_ethusdt.j0, 1, 2950.0, 3050.0, now_cycles, results, 64, &n_results);
 
     size_t results_venue1 = n_results;
     double edge_venue1 = (n_results > 0) ? results[0].edge : -999;
@@ -564,10 +570,10 @@ static int test_scenario_5_multi_venue() {
 
     printf("  Pushing Venue 2 quotes (tighter spreads + arb opportunity)...\n");
     // Venue 2 has MUCH better prices - creates arb
-    runtime_push_tick_sync_by_indices(ctx, rp_btcusdt.i0, rp_btcusdt.j0, 2, 49990.0, 50010.0, 0, results, 64, &n_results);
-    runtime_push_tick_sync_by_indices(ctx, rp_ethbtc.i0, rp_ethbtc.j0, 2, 0.0599, 0.0601, 0, results, 64, &n_results);
+    runtime_push_tick_sync_by_indices(ctx, rp_btcusdt.i0, rp_btcusdt.j0, 2, 49990.0, 50010.0, now_cycles, results, 64, &n_results);
+    runtime_push_tick_sync_by_indices(ctx, rp_ethbtc.i0, rp_ethbtc.j0, 2, 0.0599, 0.0601, now_cycles, results, 64, &n_results);
     // This price creates arb opportunity
-    runtime_push_tick_sync_by_indices(ctx, rp_ethusdt.i0, rp_ethusdt.j0, 2, 3020.0, 3025.0, 0, results, 64, &n_results);
+    runtime_push_tick_sync_by_indices(ctx, rp_ethusdt.i0, rp_ethusdt.j0, 2, 3020.0, 3025.0, now_cycles, results, 64, &n_results);
 
     printf("  After Venue 2: %zu results\n", n_results);
 
@@ -636,7 +642,7 @@ static int test_scenario_6_data_freshness() {
     // Push quotes with CURRENT timestamp
     result_t results[64];
     size_t n_results = 0;
-    uint64_t now = ticks_now_ns();
+    uint64_t now = ticks_now_cycles();
 
     runtime_push_tick_sync_by_indices(ctx, rp_btcusdt.i0, rp_btcusdt.j0, venue_id, 49950.0, 50000.0, now, results, 64, &n_results);
     runtime_push_tick_sync_by_indices(ctx, rp_ethbtc.i0, rp_ethbtc.j0, venue_id, 0.0598, 0.0600, now, results, 64, &n_results);
@@ -649,7 +655,7 @@ static int test_scenario_6_data_freshness() {
     ASSERT_TRUE(fresh_now, "data fresh immediately");
 
     // Now push with OLD timestamp (1 second ago = 1000ms > 100ms limit)
-    uint64_t old_ts = now - 1000000000ULL;  // 1 second ago
+    uint64_t old_ts = now - ticks_ns_to_cycles(params::timing::NS_PER_SEC);  // 1 second ago
 
     runtime_push_tick_sync_by_indices(ctx, rp_btcusdt.i0, rp_btcusdt.j0, venue_id, 49950.0, 50000.0, old_ts, results, 64, &n_results);
 
@@ -674,6 +680,7 @@ int main() {
     printf("========================================\n");
     printf("  INTEGRATION DATAFLOW TEST SUITE\n");
     printf("========================================\n");
+    (void)tsc_init();
 
     int passed = 0;
     int failed = 0;

@@ -65,9 +65,13 @@
 #include "venue/venue_symbol_normalizer.h"
 #include "venue/venue_stream.h"
 #include "core/venue/instrument_id_cache.h"
+#include "adapter_state.h"
 #include "binance_adapter.h"
+#include "bybit_adapter.h"
 #include "kraken_adapter.h"
 #include "coinbase_adapter.h"
+#include "gateio_adapter.h"
+#include "kucoin_adapter.h"
 #include "okx_adapter.h"
 #include "cpu_affinity.h"
 #include "tsc_timer.h"
@@ -75,6 +79,8 @@
 #include "adapters/common/http/http_client.h"
 #include <curl/curl.h>
 #include "order_executor.h"
+#include "execution/order_executor_usockets_adapter.h"
+#include "execution/order_socket_executor.h"
 #include "trade_log.h"
 #include "order_journal.h"
 #include "adapters/order_event_bus/order_event_bus_core.h"
@@ -90,12 +96,12 @@
 #include "events/hft_eval.h"
 #include "init/startup_reconcile.h"
 #include "init/bootstrap.h"
+#include "init/venue_supervisor.h"
 #include "utils/logger.h"
 #include "utils/async_logger.h"
+#include "core/utils/thread_utils.h"
 
-// New HFT executors
-#include "trading/execution/pair_arb_executor.h"
-#include "trading/execution/order_send_wrappers.h"
+// Execution (OrderSocketExecutor-backed)
 #include "trading/risk/risk_controller.h"
 #include "trading/risk/balance_poller.h"
 
@@ -188,6 +194,7 @@ static int connect_venue(VenueCtx &v) {
 int main(int argc, char *argv[]) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+    thread_utils::set_thread_name("run_main");
     install_terminate_handler();
 
     // Initialize CURL globally BEFORE any threads are created
@@ -237,10 +244,10 @@ int main(int argc, char *argv[]) {
     }
     g_max_edge_bps = cfg.max_edge_bps;
     if (cfg.max_route_age_ms > 0.0) {
-        g_max_route_age_ns = ticks_ns_to_cycles(
+        g_max_route_age_cycles = ticks_ns_to_cycles(
             static_cast<uint64_t>(cfg.max_route_age_ms * params::timing::NS_PER_MS));
     } else if (cfg.max_snap_age_ms > 0.0) {
-        g_max_route_age_ns = ticks_ns_to_cycles(
+        g_max_route_age_cycles = ticks_ns_to_cycles(
             static_cast<uint64_t>(cfg.max_snap_age_ms * params::timing::NS_PER_MS));
     }
 
@@ -294,6 +301,16 @@ int main(int argc, char *argv[]) {
         instrument_registry_destroy(ireg);
         return 1;
     }
+
+    venue_supervisor::VenueSupervisor venue_supervisor;
+    for (const auto& v : venues) {
+        venue_supervisor::VenueConfig vcfg = venue_supervisor::VenueSupervisor::config_for(v.name);
+        if (!venue_supervisor.register_venue(v.id, v.name, vcfg)) {
+            fprintf(stderr, "⚠️  Venue supervisor registration failed for %s (id=%d)\n",
+                    v.name.c_str(), v.id);
+        }
+    }
+    set_venue_supervisor(&venue_supervisor);
 
     for (int i = 0; i < order_bus::VENUE_COUNT; ++i) {
         g_order_bus_to_cfg_id[i] = -1;
@@ -376,7 +393,7 @@ int main(int argc, char *argv[]) {
     if (readonly) {
         fprintf(stderr, "⚠️  Readonly mode - order execution disabled\n");
     } else {
-        fprintf(stderr, "⚡ Order execution: async via venue adapters (per-venue io_context)\n");
+        fprintf(stderr, "⚡ Order execution: OrderSocketExecutor (uSockets)\n");
     }
 
     // Order events are drained on the trading thread loop (non-blocking).
@@ -399,24 +416,27 @@ int main(int argc, char *argv[]) {
     fprintf(stderr, "⚡ Venue metadata preload complete\n");
 
     // ==========================================================================
-    // INITIALIZE HFT EXECUTORS (before connecting venues)
+    // INITIALIZE ORDER SOCKET EXECUTOR (before connecting venues)
     // ==========================================================================
-    // Set up venue lookup function for order send wrappers
-    auto venue_lookup = [](int venue_id, void* user) -> venue_stream_t* {
-        auto* vlist = static_cast<std::vector<VenueCtx>*>(user);
-        for (auto& v : *vlist) {
-            if (v.id == venue_id) return v.stream;
-        }
-        return nullptr;
-    };
-    order_send_set_venue_lookup(venue_lookup, &venues);
+    execution::OrderSocketExecutorConfig order_exec_cfg{};
+    for (auto& vcfg : order_exec_cfg.venues) {
+        vcfg.venue = -1;
+    }
+    const size_t venue_cap = order_exec_cfg.venues.size();
+    const size_t venue_count = std::min(venues.size(), venue_cap);
+    for (size_t i = 0; i < venue_count; ++i) {
+        order_exec_cfg.venues[i].venue = venues[i].id;
+    }
+    if (!order_socket_executor_adapter_init(order_exec_cfg)) {
+        fprintf(stderr, "⚠️  OrderSocketExecutor: init failed\n");
+    }
 
-    // Initialize pair arb executor
-    if (pair_arb_exec_init()) {
-        pair_arb_exec_set_order_functions(order_send_ioc, order_send_market_exit);
-        fprintf(stderr, "⚡ Pair arb executor: initialized\n");
-    } else {
-        fprintf(stderr, "⚠️  Pair arb executor: init failed\n");
+    bool order_exec_running = false;
+    if (!readonly) {
+        order_exec_running = order_socket_executor_adapter_start();
+        fprintf(stderr, "%s OrderSocketExecutor: %s\n",
+                order_exec_running ? "⚡" : "⚠️ ",
+                order_exec_running ? "started" : "not running");
     }
 
     fprintf(stderr, "⚡ HFT: Per-venue IO threads start on venue connect\n");
@@ -425,6 +445,7 @@ int main(int argc, char *argv[]) {
     for (auto &v : venues) {
         v.stream->attach_on_quote(v.stream, on_quote, nullptr);
         v.stream->attach_on_trade(v.stream, nullptr, nullptr);
+        v.stream->attach_on_depth(v.stream, on_depth, nullptr);
         v.stream->attach_on_balance(v.stream, on_balance, nullptr);
         v.stream->attach_on_error(v.stream, on_error, nullptr);
         v.stream->attach_on_status(v.stream, on_status, nullptr);
@@ -442,6 +463,7 @@ int main(int argc, char *argv[]) {
         if (max_venues < 0) max_venues = 0;
         fprintf(stderr, "🧪 Staged run enabled: %d stages, %ds per stage\n", max_venues, step_sec);
         stage_thread = std::thread([&venues, step_sec, max_venues]() {
+            thread_utils::set_thread_name("stage_run");
             for (int stage = 0; stage < max_venues && !g_shutdown_requested.load(std::memory_order_relaxed); ++stage) {
                 const auto &v = venues[stage];
                 fprintf(stderr, "🧪 Stage %d/%d: connecting %s\n", stage + 1, max_venues, v.name.c_str());
@@ -450,7 +472,7 @@ int main(int argc, char *argv[]) {
                 StageSnapshot start = capture_stage_snapshot();
                 uint64_t step_cycles = ticks_ns_to_cycles(
                     static_cast<uint64_t>(step_sec) * params::timing::NS_PER_SEC);
-                uint64_t end_cycles = start.ts_ns + step_cycles;
+                uint64_t end_cycles = start.ts_cycles + step_cycles;
                 while (!g_shutdown_requested.load(std::memory_order_relaxed) && now_cycles() < end_cycles) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(params::timing::BALANCE_POLLER_INTERVAL_MS));
                 }
@@ -498,7 +520,7 @@ int main(int argc, char *argv[]) {
     size_t reconciled_ok = 0;
     for (auto &v : venues) {
         bool ok = startup::reconcile_venue(v, require_open_orders);
-        if (ok && !readonly) {
+        if (ok && !readonly && order_exec_running) {
             arb_coordinator_set_trading_enabled(&coord, v.id, true);
             fprintf(stderr, "✅ reconcile: %s enabled for trading\n", v.name.c_str());
             reconciled_ok++;
@@ -508,18 +530,6 @@ int main(int argc, char *argv[]) {
     }
     if (!readonly && reconciled_ok == 0) {
         fprintf(stderr, "⛔ reconcile: no venues enabled (fail-closed). Trading halted.\n");
-    }
-
-    // ==========================================================================
-    // START HFT EXECUTORS (after venues connected and reconciled)
-    // ==========================================================================
-    bool pair_exec_running = false;
-    if (!readonly && reconciled_ok > 0) {
-        // Start pair arb executor (needs 2+ venues for cross-venue)
-        if (reconciled_ok >= params::apps::PAIR_ARB_MIN_VENUES && pair_arb_exec_start()) {
-            pair_exec_running = true;
-            fprintf(stderr, "⚡ Pair arb executor: started\n");
-        }
     }
 
     printf("🔵 Event-driven streaming active... (Ctrl+C to stop)\n");
@@ -532,7 +542,7 @@ int main(int argc, char *argv[]) {
     // ==========================================================================
     // START METRICS EXPORTER
     // ==========================================================================
-    bootstrap::register_standard_metrics();
+    bootstrap::register_standard_metrics(venues);
     bootstrap::start_metrics_server();
 
     // Main loop - poll for results and print stats
@@ -591,7 +601,7 @@ int main(int argc, char *argv[]) {
     }
 
     // Enable pair arb trading if at least 2 venues reconciled (need cross-venue)
-    if (pair_coord_ready && reconciled_ok >= params::apps::PAIR_ARB_MIN_VENUES) {
+    if (pair_coord_ready && reconciled_ok >= params::apps::PAIR_ARB_MIN_VENUES && order_exec_running) {
         pair_arb_coordinator_set_trading_enabled(&pair_coord, true);
         fprintf(stderr, "✅ Pair arb: trading enabled (%zu venues reconciled)\n", reconciled_ok);
     }
@@ -682,6 +692,7 @@ int main(int argc, char *argv[]) {
     // Background balance poller (REST) - keeps balance_cache fresh for risk gates
     // Uses event-driven wakeup: immediate fetch on order fills, else 200ms timeout
     balance_thread = std::thread([&venues]() {
+        thread_utils::set_thread_name("balance");
         std::unordered_map<int, uint64_t> last_fail_cycles;
         const uint64_t log_interval_cycles =
             ticks_ns_to_cycles(params::timing::BALANCE_LOG_INTERVAL_NS);
@@ -703,7 +714,7 @@ int main(int argc, char *argv[]) {
                 if (rc == 0) {
                     for (size_t i = 0; i < n_out; ++i) {
                         const auto &bal = balances[i];
-                        uint64_t ts = bal.ts_local ? static_cast<uint64_t>(bal.ts_local) : now;
+                        uint64_t ts = bal.ts_local_cycles ? static_cast<uint64_t>(bal.ts_local_cycles) : now;
                         balance_cache_update(v.id, bal.currency, bal.free, bal.locked, ts);
                         double total = bal.total > 0.0 ? bal.total : (bal.free + bal.locked);
                         inventory_ledger_on_balance(v.id, bal.currency, total, ts);
@@ -750,7 +761,7 @@ int main(int argc, char *argv[]) {
         uint64_t t0_poll = now_cycles();
         size_t events_drained = order_bus::drain_all(params::apps::ORDER_EVENT_DRAIN_LIMIT);
         uint64_t poll_elapsed = now_cycles() - t0_poll;
-        g_loop_poll_ns.fetch_add(poll_elapsed, std::memory_order_relaxed);
+        g_loop_poll_cycles.fetch_add(poll_elapsed, std::memory_order_relaxed);
         if (events_drained > 0) had_activity = true;
 
         // Cleanup orphaned order states (TTL-based, runs every 5s)
@@ -761,7 +772,7 @@ int main(int argc, char *argv[]) {
         uint64_t t0_coord = now_cycles();
         arb_coordinator_step(&coord);
         uint64_t coord_elapsed = now_cycles() - t0_coord;
-        g_loop_coordinator_ns.fetch_add(coord_elapsed, std::memory_order_relaxed);
+        g_loop_coordinator_cycles.fetch_add(coord_elapsed, std::memory_order_relaxed);
 
         // Poll cross-venue pair arbitrage opportunities
         // T3 Fast Path: Use pair_arb_verify_step (SIMD depth verification ~16ns)
@@ -778,7 +789,7 @@ int main(int argc, char *argv[]) {
             }
 
             uint64_t pair_elapsed = now_cycles() - t0_pair;
-            g_loop_pair_arb_ns.fetch_add(pair_elapsed, std::memory_order_relaxed);
+            g_loop_pair_arb_cycles.fetch_add(pair_elapsed, std::memory_order_relaxed);
 
             if (n_pair > 0) {
                 had_activity = true;
@@ -798,47 +809,11 @@ int main(int argc, char *argv[]) {
                     last_pair_arb_key = key;
                     last_pair_arb_print_cycles = now_print;
                 }
-                // Execute pair arb trades via HFT executor (if running) or fallback coordinator
-                bool submitted = false;
-                if (pair_exec_running) {
-                    // HFT PATH: Use lock-free SPSC executor for lowest latency
-                    pair_arb_order_t order{};
-                    order.order_id = pair_arb_exec_next_id();
-                    order.signal_ts_ns = std::max(best.buy_ts_ns, best.sell_ts_ns);
-                    order.buy_venue_id = best.buy_venue_id;
-                    order.buy_side = 1;
-                    order.buy_qty = best.quantity;
-                    order.buy_price = best.buy_price;
-                    // HFT OPTIMIZATION: memcpy + copy-once instead of 2x strncpy
-                    // strncpy scans for null and pads remaining bytes - slow for HFT
-                    {
-                        size_t len = strnlen(best.pair, PAIR_ARB_MAX_SYMBOL_LEN - 1);
-                        std::memcpy(order.buy_symbol, best.pair, len);
-                        order.buy_symbol[len] = '\0';
-                        // Copy from buy to sell - avoids reading best.pair twice
-                        std::memcpy(order.sell_symbol, order.buy_symbol, len + 1);
-                    }
-                    order.sell_venue_id = best.sell_venue_id;
-                    order.sell_side = -1;
-                    order.sell_qty = best.quantity;  // Same as buy (fees handled by executor)
-                    order.sell_price = best.sell_price;
-                    order.expected_edge_bps = best.net_spread_bps;
-                    order.notional_usd = best.quantity * best.buy_price;
-
-                    if (pair_arb_exec_submit(&order)) {
-                        fprintf(stderr, "[PAIR_ARB_HFT] Submitted %s: buy@v%d sell@v%d (id=%llu)\n",
-                                best.pair, best.buy_venue_id, best.sell_venue_id,
-                                (unsigned long long)order.order_id);
-                        submitted = true;
-                    }
-                    // If HFT submit failed (queue full), fall through to coordinator
-                }
-
-                // GRACEFUL DEGRADATION: Fall back to coordinator if HFT executor unavailable or failed
-                if (!submitted && pair_coord_ready && pair_arb_coordinator_can_accept(&pair_coord)) {
+                // Execute pair arb trades via coordinator (OrderSocketExecutor-backed)
+                if (pair_coord_ready && pair_arb_coordinator_can_accept(&pair_coord)) {
                     int exec_idx = pair_arb_coordinator_submit(&pair_coord, &best);
                     if (exec_idx >= 0) {
-                        fprintf(stderr, "[PAIR_ARB_FALLBACK] Submitted %s: buy@v%d sell@v%d\n",
+                        fprintf(stderr, "[PAIR_ARB] Submitted %s: buy@v%d sell@v%d\n",
                                 best.pair, best.buy_venue_id, best.sell_venue_id);
                     }
                 }
@@ -853,15 +828,15 @@ int main(int argc, char *argv[]) {
         // Record loop timing
         uint64_t loop_elapsed = now_cycles() - loop_start;
         g_loop_count.fetch_add(1, std::memory_order_relaxed);
-        g_loop_total_ns.fetch_add(loop_elapsed, std::memory_order_relaxed);
+        g_loop_total_cycles.fetch_add(loop_elapsed, std::memory_order_relaxed);
         if (had_activity) {
             g_loop_active_count.fetch_add(1, std::memory_order_relaxed);
         }
 
         // Update max loop time (lock-free)
-        uint64_t old_max = g_loop_max_ns.load(std::memory_order_relaxed);
+        uint64_t old_max = g_loop_max_cycles.load(std::memory_order_relaxed);
         while (loop_elapsed > old_max) {
-            if (g_loop_max_ns.compare_exchange_weak(old_max, loop_elapsed, std::memory_order_relaxed)) break;
+            if (g_loop_max_cycles.compare_exchange_weak(old_max, loop_elapsed, std::memory_order_relaxed)) break;
         }
 
         // Print HFT statistics periodically
@@ -934,13 +909,21 @@ int main(int argc, char *argv[]) {
 
             // Latency stats
             uint64_t lat_count = g_latency_count.load(std::memory_order_relaxed);
-            uint64_t lat_sum = g_latency_sum_ns.load(std::memory_order_relaxed);
-            uint64_t lat_min = g_latency_min_ns.load(std::memory_order_relaxed);
-            uint64_t lat_max = g_latency_max_ns.load(std::memory_order_relaxed);
+            uint64_t lat_sum = g_latency_sum_cycles.load(std::memory_order_relaxed);
+            uint64_t lat_min = g_latency_min_cycles.load(std::memory_order_relaxed);
+            uint64_t lat_max = g_latency_max_cycles.load(std::memory_order_relaxed);
             uint64_t lat_avg_cycles = lat_count > 0 ? (lat_sum / lat_count) : 0;
             double lat_avg_ns = lat_count > 0 ? static_cast<double>(ticks_cycles_to_ns(lat_avg_cycles)) : 0.0;
             uint64_t lat_min_ns = (lat_min == UINT64_MAX) ? 0 : ticks_cycles_to_ns(lat_min);
             uint64_t lat_max_ns = ticks_cycles_to_ns(lat_max);
+            uint64_t ingest_count = g_ingest_to_decision_count.load(std::memory_order_relaxed);
+            uint64_t ingest_sum = g_ingest_to_decision_sum_cycles.load(std::memory_order_relaxed);
+            uint64_t ingest_min = g_ingest_to_decision_min_cycles.load(std::memory_order_relaxed);
+            uint64_t ingest_max = g_ingest_to_decision_max_cycles.load(std::memory_order_relaxed);
+            uint64_t ingest_avg_cycles = ingest_count > 0 ? (ingest_sum / ingest_count) : 0;
+            double ingest_avg_ns = ingest_count > 0 ? static_cast<double>(ticks_cycles_to_ns(ingest_avg_cycles)) : 0.0;
+            uint64_t ingest_min_ns = (ingest_min == UINT64_MAX) ? 0 : ticks_cycles_to_ns(ingest_min);
+            uint64_t ingest_max_ns = ticks_cycles_to_ns(ingest_max);
 
             uint64_t edge_buckets[EDGE_BUCKETS];
             for (int b = 0; b < EDGE_BUCKETS; ++b) {
@@ -953,6 +936,12 @@ int main(int argc, char *argv[]) {
             for (int b = 0; b < N_BUCKETS; ++b) buckets[b] = g_latency_buckets[b].load(std::memory_order_relaxed);
             uint64_t bucket_total = 0;
             for (int b = 0; b < N_BUCKETS; ++b) bucket_total += buckets[b];
+            uint64_t ingest_buckets[N_BUCKETS];
+            for (int b = 0; b < N_BUCKETS; ++b) {
+                ingest_buckets[b] = g_ingest_to_decision_buckets[b].load(std::memory_order_relaxed);
+            }
+            uint64_t ingest_bucket_total = 0;
+            for (int b = 0; b < N_BUCKETS; ++b) ingest_bucket_total += ingest_buckets[b];
 
             // Find p50 and p99 bucket thresholds (use params + UINT64_MAX sentinel)
             static const uint64_t bucket_thresh[] = {
@@ -965,14 +954,29 @@ int main(int argc, char *argv[]) {
                 params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[6],
                 UINT64_MAX  // Sentinel for everything beyond last threshold
             };
-            uint64_t p50_ns = 0, p99_ns = 0;
+            uint64_t p50_ns = 0, p99_ns = 0, p999_ns = 0;
             uint64_t cumsum = 0;
             const uint64_t p50_target = (bucket_total * params::tuning::PERCENTILE_P50) / params::tuning::PERCENTILE_P100;
             const uint64_t p99_target = (bucket_total * params::tuning::PERCENTILE_P99) / params::tuning::PERCENTILE_P100;
+            const uint64_t p999_target = (bucket_total * 999) / 1000;
             for (int b = 0; b < N_BUCKETS; ++b) {
                 cumsum += buckets[b];
                 if (p50_ns == 0 && cumsum >= p50_target) p50_ns = bucket_thresh[b];
                 if (p99_ns == 0 && cumsum >= p99_target) p99_ns = bucket_thresh[b];
+                if (p999_ns == 0 && cumsum >= p999_target) p999_ns = bucket_thresh[b];
+            }
+            uint64_t ingest_p50_ns = 0, ingest_p99_ns = 0, ingest_p999_ns = 0;
+            uint64_t ingest_cumsum = 0;
+            const uint64_t ingest_p50_target =
+                (ingest_bucket_total * params::tuning::PERCENTILE_P50) / params::tuning::PERCENTILE_P100;
+            const uint64_t ingest_p99_target =
+                (ingest_bucket_total * params::tuning::PERCENTILE_P99) / params::tuning::PERCENTILE_P100;
+            const uint64_t ingest_p999_target = (ingest_bucket_total * 999) / 1000;
+            for (int b = 0; b < N_BUCKETS; ++b) {
+                ingest_cumsum += ingest_buckets[b];
+                if (ingest_p50_ns == 0 && ingest_cumsum >= ingest_p50_target) ingest_p50_ns = bucket_thresh[b];
+                if (ingest_p99_ns == 0 && ingest_cumsum >= ingest_p99_target) ingest_p99_ns = bucket_thresh[b];
+                if (ingest_p999_ns == 0 && ingest_cumsum >= ingest_p999_target) ingest_p999_ns = bucket_thresh[b];
             }
 
             fprintf(stderr, "📊 HFT Stats: evals=%llu tri_opps=%llu (raw=%llu drop=%llu) pair_opps=%llu | quotes=%llu (invalid=%llu)\n",
@@ -988,7 +992,7 @@ int main(int argc, char *argv[]) {
                     (unsigned long long)drop_edge,
                     (unsigned long long)drop_nan,
                     g_max_edge_bps,
-                    (unsigned long long)(tsc_to_ns(g_max_route_age_ns) / NS_PER_MS));
+                    (unsigned long long)(tsc_to_ns(g_max_route_age_cycles) / NS_PER_MS));
 
             engine_stats_t eng_stats{};
             runtime_engine_stats(g_ctx, &eng_stats);
@@ -1015,9 +1019,34 @@ int main(int argc, char *argv[]) {
             }
             fprintf(stderr, "\n");
 
+            // WS ingress queue stats (enqueue/dequeue/drop + max depth/latency)
+            fprintf(stderr, "📥 WS ingress: ");
+            first = true;
+            for (const auto &v : venues) {
+                if (!v.stream || !v.stream->get_adapter_state) continue;
+                auto* st = static_cast<adapter::CommonState*>(v.stream->get_adapter_state(v.stream));
+                if (!st) continue;
+                if (!first) fprintf(stderr, " ");
+                const uint64_t enq = st->ws_ingress_stats.enqueued.load(std::memory_order_relaxed);
+                const uint64_t deq = st->ws_ingress_stats.dequeued.load(std::memory_order_relaxed);
+                const uint64_t drop = st->ws_ingress_stats.dropped.load(std::memory_order_relaxed);
+                const uint64_t max_depth = st->ws_ingress_stats.max_depth.load(std::memory_order_relaxed);
+                const uint64_t max_delay_cycles = st->ws_ingress_stats.max_delay_cycles.load(std::memory_order_relaxed);
+                const double max_delay_us = tsc_to_ns(max_delay_cycles) / 1000.0;
+                fprintf(stderr, "%s=e%llu d%llu drop%llu md%llu qmax=%.1fus",
+                        v.name.c_str(),
+                        (unsigned long long)enq,
+                        (unsigned long long)deq,
+                        (unsigned long long)drop,
+                        (unsigned long long)max_depth,
+                        max_delay_us);
+                first = false;
+            }
+            fprintf(stderr, "\n");
+
             // IO context heartbeat and venue last-quote age for debugging
             uint64_t hb_count = g_ioc_heartbeat.load(std::memory_order_relaxed);
-            uint64_t hb_last = g_ioc_last_heartbeat_ns.load(std::memory_order_relaxed);
+            uint64_t hb_last = g_ioc_last_heartbeat_cycles.load(std::memory_order_relaxed);
             // Safe subtraction: avoid underflow when last > now (clock drift, NTP adjustment)
             uint64_t hb_age_ms = (hb_last > 0 && now >= hb_last)
                 ? tsc_to_ns(now - hb_last) / NS_PER_MS
@@ -1063,12 +1092,21 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "📘 Order journal: dropped=%llu\n",
                     (unsigned long long)order_journal_drop);
 
-            fprintf(stderr, "⏱️  Latency: avg=%.0fns p50<=%lluns p99<=%lluns | min=%lluns max=%lluns\n",
+            fprintf(stderr, "⏱️  Latency: avg=%.0fns p50<=%lluns p99<=%lluns p999<=%lluns | min=%lluns max=%lluns\n",
                     lat_avg_ns,
                     (unsigned long long)p50_ns,
                     (unsigned long long)p99_ns,
+                    (unsigned long long)p999_ns,
                     (unsigned long long)lat_min_ns,
                     (unsigned long long)lat_max_ns);
+            fprintf(stderr,
+                    "⏱️  Ingest->Decision: avg=%.0fns p50<=%lluns p99<=%lluns p999<=%lluns | min=%lluns max=%lluns\n",
+                    ingest_avg_ns,
+                    (unsigned long long)ingest_p50_ns,
+                    (unsigned long long)ingest_p99_ns,
+                    (unsigned long long)ingest_p999_ns,
+                    (unsigned long long)ingest_min_ns,
+                    (unsigned long long)ingest_max_ns);
             fprintf(stderr, "🧮 Edge buckets (bps): <0=%llu 0-1=%llu 1-5=%llu 5-10=%llu 10-25=%llu 25-50=%llu 50-100=%llu 100-500=%llu >=500=%llu\n",
                     (unsigned long long)edge_buckets[0],
                     (unsigned long long)edge_buckets[1],
@@ -1082,11 +1120,11 @@ int main(int argc, char *argv[]) {
 
             // Main loop timing stats
             uint64_t loop_cnt = g_loop_count.load(std::memory_order_relaxed);
-            uint64_t loop_total = g_loop_total_ns.load(std::memory_order_relaxed);
-            uint64_t loop_poll = g_loop_poll_ns.load(std::memory_order_relaxed);
-            uint64_t loop_coord = g_loop_coordinator_ns.load(std::memory_order_relaxed);
-            uint64_t loop_pair = g_loop_pair_arb_ns.load(std::memory_order_relaxed);
-            uint64_t loop_max = g_loop_max_ns.load(std::memory_order_relaxed);
+            uint64_t loop_total = g_loop_total_cycles.load(std::memory_order_relaxed);
+            uint64_t loop_poll = g_loop_poll_cycles.load(std::memory_order_relaxed);
+            uint64_t loop_coord = g_loop_coordinator_cycles.load(std::memory_order_relaxed);
+            uint64_t loop_pair = g_loop_pair_arb_cycles.load(std::memory_order_relaxed);
+            uint64_t loop_max = g_loop_max_cycles.load(std::memory_order_relaxed);
             uint64_t loop_active = g_loop_active_count.load(std::memory_order_relaxed);
 
             if (loop_cnt > 0) {
@@ -1113,10 +1151,10 @@ int main(int argc, char *argv[]) {
             if (hft_eval::g_pair_arb_enabled) {
                 uint64_t t3_verified = g_t3_signals_verified.load(std::memory_order_relaxed);
                 uint64_t t3_rejected = g_t3_signals_rejected.load(std::memory_order_relaxed);
-                uint64_t t3_queue_lat_sum = g_t3_queue_latency_sum_ns.load(std::memory_order_relaxed);
+                uint64_t t3_queue_lat_sum = g_t3_queue_latency_sum_cycles.load(std::memory_order_relaxed);
                 uint64_t t3_queue_lat_cnt = g_t3_queue_latency_count.load(std::memory_order_relaxed);
-                uint64_t t3_queue_lat_max = g_t3_queue_latency_max_ns.load(std::memory_order_relaxed);
-                uint64_t t3_verify_sum = g_t3_verify_latency_sum_ns.load(std::memory_order_relaxed);
+                uint64_t t3_queue_lat_max = g_t3_queue_latency_max_cycles.load(std::memory_order_relaxed);
+                uint64_t t3_verify_sum = g_t3_verify_latency_sum_cycles.load(std::memory_order_relaxed);
                 uint64_t t3_verify_cnt = g_t3_verify_latency_count.load(std::memory_order_relaxed);
                 uint64_t t3_queue_max = g_t3_queue_depth_max.load(std::memory_order_relaxed);
 
@@ -1248,12 +1286,11 @@ int main(int argc, char *argv[]) {
     }
 
     // ==========================================================================
-    // STOP HFT EXECUTORS (before venue disconnect)
+    // STOP ORDER SOCKET EXECUTOR (before venue disconnect)
     // ==========================================================================
-    if (pair_exec_running) {
-        fprintf(stderr, "⚡ Stopping pair arb executor...\n");
-        pair_arb_exec_stop();
-        pair_arb_exec_destroy();
+    if (order_exec_running) {
+        fprintf(stderr, "⚡ Stopping OrderSocketExecutor...\n");
+        order_socket_executor_adapter_stop();
     }
 
     // Per-venue IO: each adapter owns its io_context and stops it in disconnect()

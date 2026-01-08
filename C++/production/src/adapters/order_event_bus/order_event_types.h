@@ -201,9 +201,9 @@ struct alignas(params::tuning::ORDER_EVENT_ALIGNMENT) OrderEvent {
     double  commission{0.0};
     double  cumulative_quote{0.0};    // Total quote asset traded
 
-    // Timestamps (nanoseconds)
-    int64_t ts_exchange{0};           // Exchange timestamp
-    int64_t ts_local{0};              // Local receive timestamp
+    // Timestamps
+    int64_t ts_exchange_ns{0};           // Exchange timestamp (ns)
+    int64_t ts_local_cycles{0};              // Local receive timestamp (cycles)
 };
 
 static_assert(sizeof(OrderEvent) == 192, "OrderEvent should be 192 bytes (3 cache lines)");

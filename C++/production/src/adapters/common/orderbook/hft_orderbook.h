@@ -20,10 +20,13 @@
 // - Readers NEVER block
 
 #include "orderbook/flat_orderbook.h"
+#include "orderbook/orderbook_core.h"
 #include "seqlock.h"
 #include "trading/planning/flat_orderbook.h"  // SIMD-optimized FlatOrderbook for T3
-#include "utils/timer.h"                       // mono_ns_fast() for timestamps
+#include "utils/timer.h"
+#include "utils/ticks.h"                       // ticks_now_cycles() for timestamps
 #include "core/config/params.h"
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -56,6 +59,7 @@ struct alignas(CACHE_LINE) TopLevels {
         std::memset(ask_sizes, 0, sizeof(ask_sizes));
         bid_count = 0;
         ask_count = 0;
+        update_id = 0;
     }
 
     // Best bid/ask accessors
@@ -83,28 +87,16 @@ struct alignas(CACHE_LINE) TopLevels {
 };
 
 // =============================================================================
-// Full Order Book - SoA Layout for Cache Efficiency
+// Full Order Book - AoS truth + SoA scratch
 // =============================================================================
-// Replaces boost::flat_map with pure SoA arrays for:
-// 1. Better cache locality on bulk operations
-// 2. SIMD-friendly memory layout
-// 3. Zero-copy conversion to TopLevels/FlatOrderbook
-// 4. Predictable memory access patterns
+// AoS truth: SideBook keeps sorted levels in one contiguous array.
+// SoA scratch: adapters parse into ScratchSide before applying updates.
 
-constexpr size_t FULL_BOOK_MAX_LEVELS = params::buffers::ORDERBOOK_CAPACITY;
+constexpr size_t FULL_BOOK_MAX_LEVELS = ob::MAX_LEVELS;
 
 struct alignas(CACHE_LINE) FullBook {
-    // SoA arrays - prices and quantities stored separately
-    // Bids: sorted descending (index 0 = best bid = highest price)
-    alignas(CACHE_LINE) double bid_prices[FULL_BOOK_MAX_LEVELS];
-    alignas(CACHE_LINE) double bid_qtys[FULL_BOOK_MAX_LEVELS];
-
-    // Asks: sorted ascending (index 0 = best ask = lowest price)
-    alignas(CACHE_LINE) double ask_prices[FULL_BOOK_MAX_LEVELS];
-    alignas(CACHE_LINE) double ask_qtys[FULL_BOOK_MAX_LEVELS];
-
-    uint32_t bid_count{0};
-    uint32_t ask_count{0};
+    ob::SideBook bids;
+    ob::SideBook asks;
     uint64_t update_id{0};
     bool ready{false};
 
@@ -113,115 +105,100 @@ struct alignas(CACHE_LINE) FullBook {
     }
 
     void clear() {
-        bid_count = 0;
-        ask_count = 0;
+        bids.clear();
+        asks.clear();
         update_id = 0;
         ready = false;
     }
 
-    // Copy from another book - SIMD-friendly memcpy
     void copy_from(const FullBook& other) {
-        std::memcpy(bid_prices, other.bid_prices, other.bid_count * sizeof(double));
-        std::memcpy(bid_qtys, other.bid_qtys, other.bid_count * sizeof(double));
-        std::memcpy(ask_prices, other.ask_prices, other.ask_count * sizeof(double));
-        std::memcpy(ask_qtys, other.ask_qtys, other.ask_count * sizeof(double));
-        bid_count = other.bid_count;
-        ask_count = other.ask_count;
+        if (other.bids.count > 0) {
+            std::memcpy(bids.levels, other.bids.levels, other.bids.count * sizeof(ob::Level));
+        }
+        if (other.asks.count > 0) {
+            std::memcpy(asks.levels, other.asks.levels, other.asks.count * sizeof(ob::Level));
+        }
+        bids.count = other.bids.count;
+        asks.count = other.asks.count;
         update_id = other.update_id;
         ready = other.ready;
     }
 
     // Best price accessors
-    double best_bid() const { return bid_count > 0 ? bid_prices[0] : 0.0; }
-    double best_ask() const { return ask_count > 0 ? ask_prices[0] : 0.0; }
+    double best_bid() const { return bids.best_price(); }
+    double best_ask() const { return asks.best_price(); }
     double best_bid_price() const { return best_bid(); }
     double best_ask_price() const { return best_ask(); }
-    double best_bid_size() const { return bid_count > 0 ? bid_qtys[0] : 0.0; }
-    double best_ask_size() const { return ask_count > 0 ? ask_qtys[0] : 0.0; }
+    double best_bid_size() const { return bids.best_qty(); }
+    double best_ask_size() const { return asks.best_qty(); }
 
     // Insert/update bid (maintains descending sort)
     void set_bid(double price, double qty) {
-        if (qty <= 0.0) {
-            erase_bid(price);
-            return;
-        }
-
-        // Binary search for position (descending order)
-        uint32_t pos = 0;
-        while (pos < bid_count && bid_prices[pos] > price) ++pos;
-
-        if (pos < bid_count && bid_prices[pos] == price) {
-            // Update existing level
-            bid_qtys[pos] = qty;
-        } else if (bid_count < FULL_BOOK_MAX_LEVELS) {
-            // Insert new level - shift elements right
-            if (pos < bid_count) {
-                std::memmove(&bid_prices[pos + 1], &bid_prices[pos], (bid_count - pos) * sizeof(double));
-                std::memmove(&bid_qtys[pos + 1], &bid_qtys[pos], (bid_count - pos) * sizeof(double));
-            }
-            bid_prices[pos] = price;
-            bid_qtys[pos] = qty;
-            ++bid_count;
-        }
+        bids.set_bid(price, qty);
     }
 
     // Insert/update ask (maintains ascending sort)
     void set_ask(double price, double qty) {
-        if (qty <= 0.0) {
-            erase_ask(price);
-            return;
-        }
-
-        // Binary search for position (ascending order)
-        uint32_t pos = 0;
-        while (pos < ask_count && ask_prices[pos] < price) ++pos;
-
-        if (pos < ask_count && ask_prices[pos] == price) {
-            // Update existing level
-            ask_qtys[pos] = qty;
-        } else if (ask_count < FULL_BOOK_MAX_LEVELS) {
-            // Insert new level - shift elements right
-            if (pos < ask_count) {
-                std::memmove(&ask_prices[pos + 1], &ask_prices[pos], (ask_count - pos) * sizeof(double));
-                std::memmove(&ask_qtys[pos + 1], &ask_qtys[pos], (ask_count - pos) * sizeof(double));
-            }
-            ask_prices[pos] = price;
-            ask_qtys[pos] = qty;
-            ++ask_count;
-        }
+        asks.set_ask(price, qty);
     }
 
-    // Erase bid level
-    void erase_bid(double price) {
-        for (uint32_t i = 0; i < bid_count; ++i) {
-            if (bid_prices[i] == price) {
-                if (i + 1 < bid_count) {
-                    std::memmove(&bid_prices[i], &bid_prices[i + 1], (bid_count - i - 1) * sizeof(double));
-                    std::memmove(&bid_qtys[i], &bid_qtys[i + 1], (bid_count - i - 1) * sizeof(double));
-                }
-                --bid_count;
-                return;
-            }
+    // Snapshot load (assumes input sorted best->worst)
+    template<typename Range, typename LevelParser>
+    uint32_t load_snapshot_bids(Range&& levels, LevelParser&& parse_level,
+                                size_t max_levels = FULL_BOOK_MAX_LEVELS) {
+        ob::ScratchSide scratch;
+        scratch.reset();
+        uint32_t limit = static_cast<uint32_t>(max_levels);
+        if (limit > FULL_BOOK_MAX_LEVELS) {
+            limit = FULL_BOOK_MAX_LEVELS;
         }
+        for (auto&& lvl : levels) {
+            if (scratch.count >= limit) break;
+            double px = 0.0, qty = 0.0;
+            if (!parse_level(lvl, px, qty)) continue;
+            if (qty <= 0.0) continue;
+            scratch.prices[scratch.count] = px;
+            scratch.qtys[scratch.count] = qty;
+            ++scratch.count;
+        }
+        return bids.load_snapshot_bid(scratch);
     }
 
-    // Erase ask level
-    void erase_ask(double price) {
-        for (uint32_t i = 0; i < ask_count; ++i) {
-            if (ask_prices[i] == price) {
-                if (i + 1 < ask_count) {
-                    std::memmove(&ask_prices[i], &ask_prices[i + 1], (ask_count - i - 1) * sizeof(double));
-                    std::memmove(&ask_qtys[i], &ask_qtys[i + 1], (ask_count - i - 1) * sizeof(double));
-                }
-                --ask_count;
-                return;
-            }
+    template<typename Range, typename LevelParser>
+    uint32_t load_snapshot_asks(Range&& levels, LevelParser&& parse_level,
+                                size_t max_levels = FULL_BOOK_MAX_LEVELS) {
+        ob::ScratchSide scratch;
+        scratch.reset();
+        uint32_t limit = static_cast<uint32_t>(max_levels);
+        if (limit > FULL_BOOK_MAX_LEVELS) {
+            limit = FULL_BOOK_MAX_LEVELS;
         }
+        for (auto&& lvl : levels) {
+            if (scratch.count >= limit) break;
+            double px = 0.0, qty = 0.0;
+            if (!parse_level(lvl, px, qty)) continue;
+            if (qty <= 0.0) continue;
+            scratch.prices[scratch.count] = px;
+            scratch.qtys[scratch.count] = qty;
+            ++scratch.count;
+        }
+        return asks.load_snapshot_ask(scratch);
+    }
+
+    // Apply parsed updates (SoA scratch)
+    void apply_snapshot(const ob::ScratchBook& scratch) noexcept {
+        bids.load_snapshot_bid(scratch.bids);
+        asks.load_snapshot_ask(scratch.asks);
+    }
+
+    void apply_delta(const ob::ScratchBook& scratch) noexcept {
+        bids.apply_delta_bid(scratch.bids);
+        asks.apply_delta_ask(scratch.asks);
     }
 
     // Compatibility: check if empty
-    bool bids_empty() const { return bid_count == 0; }
-    bool asks_empty() const { return ask_count == 0; }
+    bool bids_empty() const { return bids.empty(); }
+    bool asks_empty() const { return asks.empty(); }
 };
 
 // =============================================================================
@@ -262,15 +239,34 @@ public:
         // Update pre-computed top levels
         update_top_levels(back);
 
-        // T3 OPTIMIZATION: Update pre-computed FlatOrderbook for SIMD verification
-        // This eliminates ~50ns per T3 signal by moving computation to write path
-        update_flat_orderbook(back, mono_ns_fast());
+        // T3 OPTIMIZATION: FlatOrderbook updates can be batched; TOB always updates
+        if (flat_enabled_.load(std::memory_order_relaxed)) {
+            bool do_update = false;
+            if (flat_dirty_.exchange(false, std::memory_order_relaxed)) {
+                flat_update_counter_ = 0;
+                do_update = true;
+            } else {
+                uint32_t stride = flat_update_stride_.load(std::memory_order_relaxed);
+                if (stride <= 1) {
+                    do_update = true;
+                } else {
+                    ++flat_update_counter_;
+                    if (flat_update_counter_ >= stride) {
+                        flat_update_counter_ = 0;
+                        do_update = true;
+                    }
+                }
+            }
+            if (do_update) {
+                update_flat_orderbook(back, ticks_now_cycles());
+            }
+        }
 
         // Atomic swap: back becomes front
         active_idx_.store(back_idx, std::memory_order_release);
     }
 
-    // Convenience: update a single bid level (SoA)
+    // Convenience: update a single bid level (AoS)
     void update_bid(double price, double qty) {
         FullBook& back = begin_write();
         back.set_bid(price, qty);
@@ -279,7 +275,7 @@ public:
         end_write();
     }
 
-    // Convenience: update a single ask level (SoA)
+    // Convenience: update a single ask level (AoS)
     void update_ask(double price, double qty) {
         FullBook& back = begin_write();
         back.set_ask(price, qty);
@@ -288,7 +284,7 @@ public:
         end_write();
     }
 
-    // Batch update (more efficient for snapshots) - SoA optimized
+    // Batch update (non-hot path)
     template<typename BidUpdates, typename AskUpdates>
     void batch_update(const BidUpdates& bid_updates, const AskUpdates& ask_updates,
                       bool is_snapshot = false) {
@@ -311,6 +307,30 @@ public:
         end_write();
     }
 
+    // Parsed snapshot apply (SoA scratch -> AoS truth)
+    void apply_snapshot(const ob::ScratchBook& scratch, uint64_t base_seq, uint64_t ts_cycles) {
+        FullBook& back = begin_write();
+        back.clear();
+        back.apply_snapshot(scratch);
+        if (base_seq > 0) {
+            back.update_id = base_seq;
+        }
+        back.ready = (back.bids.count > 0 && back.asks.count > 0);
+        end_write();
+        mark_snapshot(base_seq, ts_cycles);
+    }
+
+    // Parsed delta apply (SoA scratch -> AoS truth)
+    void apply_delta(const ob::ScratchBook& scratch, uint64_t seq_to, uint64_t ts_cycles) {
+        FullBook& back = begin_write();
+        back.apply_delta(scratch);
+        if (seq_to > 0) {
+            back.update_id = seq_to;
+        }
+        end_write();
+        mark_delta(seq_to, ts_cycles);
+    }
+
     // Clear the book (e.g., on reconnect)
     void clear() {
         FullBook& back = begin_write();
@@ -324,6 +344,10 @@ public:
         seqlock_write_begin(&top_lock_);
         top_.clear();
         seqlock_write_end(&top_lock_);
+
+        uint64_t now = ticks_now_cycles();
+        mark_gap(now);
+        health_.last_seq.store(0, std::memory_order_relaxed);
     }
 
     // -------------------------------------------------------------------------
@@ -345,15 +369,12 @@ public:
     // Lock-free read of BBO only (even faster)
     [[nodiscard]] bool read_bbo(double& bid, double& bid_size,
                                  double& ask, double& ask_size) const {
-        uint64_t seq;
-        do {
-            seq = seqlock_read_begin(&top_lock_);
-            bid = top_.bid_prices[0];
-            bid_size = top_.bid_sizes[0];
-            ask = top_.ask_prices[0];
-            ask_size = top_.ask_sizes[0];
-        } while (seqlock_read_retry(&top_lock_, seq));
-
+        const auto& book = front();
+        if (book.bids.count == 0 || book.asks.count == 0) return false;
+        bid = book.bids.levels[0].price;
+        bid_size = book.bids.levels[0].qty;
+        ask = book.asks.levels[0].price;
+        ask_size = book.asks.levels[0].qty;
         return bid > 0.0 && ask > 0.0;
     }
 
@@ -408,19 +429,101 @@ public:
         return front().update_id;
     }
 
+    // Toggle flat orderbook updates (for venues that never use VWAP sizing)
+    void set_flat_enabled(bool enable) {
+        flat_enabled_.store(enable, std::memory_order_relaxed);
+        flat_update_counter_ = 0;
+        flat_dirty_.store(false, std::memory_order_relaxed);
+        if (!enable) {
+            seqlock_write_begin(&flat_lock_);
+            flat_asks_.n_levels = 0;
+            flat_bids_.n_levels = 0;
+            flat_asks_.total_qty = 0.0;
+            flat_bids_.total_qty = 0.0;
+            flat_asks_.total_cost = 0.0;
+            flat_bids_.total_cost = 0.0;
+            flat_asks_.best_price = 0.0;
+            flat_bids_.best_price = 0.0;
+            seqlock_write_end(&flat_lock_);
+        }
+    }
+
+    void set_flat_update_stride(uint32_t stride) {
+        if (stride == 0) stride = 1;
+        flat_update_stride_.store(stride, std::memory_order_relaxed);
+    }
+
+    void mark_flat_dirty() noexcept {
+        flat_dirty_.store(true, std::memory_order_relaxed);
+    }
+
+    // ---------------------------------------------------------------------
+    // Health + sequencing (adapter-owned updates)
+    // ---------------------------------------------------------------------
+    [[nodiscard]] ob::BookHealth read_health() const noexcept {
+        ob::BookHealth out{};
+        out.synced = health_.synced.load(std::memory_order_relaxed);
+        out.degraded = health_.degraded.load(std::memory_order_relaxed);
+        out.last_seq = health_.last_seq.load(std::memory_order_relaxed);
+        out.last_update_cycles = health_.last_update_cycles.load(std::memory_order_relaxed);
+        out.last_gap_cycles = health_.last_gap_cycles.load(std::memory_order_relaxed);
+        out.checksum_ok = health_.checksum_ok.load(std::memory_order_relaxed);
+        return out;
+    }
+
+    void mark_gap(uint64_t ts_cycles) noexcept {
+        health_.degraded.store(true, std::memory_order_relaxed);
+        health_.synced.store(false, std::memory_order_relaxed);
+        health_.last_seq.store(0, std::memory_order_relaxed);
+        health_.last_gap_cycles.store(ts_cycles, std::memory_order_relaxed);
+        health_.last_update_cycles.store(ts_cycles, std::memory_order_relaxed);
+    }
+
+    void mark_snapshot(uint64_t seq, uint64_t ts_cycles) noexcept {
+        health_.synced.store(true, std::memory_order_relaxed);
+        health_.degraded.store(false, std::memory_order_relaxed);
+        health_.last_update_cycles.store(ts_cycles, std::memory_order_relaxed);
+        if (seq > 0) {
+            health_.last_seq.store(seq, std::memory_order_relaxed);
+        }
+    }
+
+    void mark_delta(uint64_t seq, uint64_t ts_cycles) noexcept {
+        health_.last_update_cycles.store(ts_cycles, std::memory_order_relaxed);
+        if (seq > 0) {
+            health_.last_seq.store(seq, std::memory_order_relaxed);
+        }
+    }
+
+    void set_checksum_ok(bool ok) noexcept {
+        health_.checksum_ok.store(ok, std::memory_order_relaxed);
+    }
+
 private:
-    // Update pre-computed top levels from full book (SoA-to-SoA copy)
+    struct HealthState {
+        std::atomic<uint64_t> last_seq{0};
+        std::atomic<uint64_t> last_update_cycles{0};
+        std::atomic<uint64_t> last_gap_cycles{0};
+        std::atomic<bool> synced{false};
+        std::atomic<bool> degraded{false};
+        std::atomic<bool> checksum_ok{true};
+    };
+
+    // Update pre-computed top levels from full book (AoS->SoA)
     void update_top_levels(const FullBook& book) {
         seqlock_write_begin(&top_lock_);
 
-        // SoA-to-SoA: direct memcpy for top levels
-        uint8_t bid_n = static_cast<uint8_t>(std::min(static_cast<size_t>(book.bid_count), TOP_LEVELS));
-        uint8_t ask_n = static_cast<uint8_t>(std::min(static_cast<size_t>(book.ask_count), TOP_LEVELS));
+        uint8_t bid_n = static_cast<uint8_t>(std::min(static_cast<size_t>(book.bids.count), TOP_LEVELS));
+        uint8_t ask_n = static_cast<uint8_t>(std::min(static_cast<size_t>(book.asks.count), TOP_LEVELS));
 
-        std::memcpy(top_.bid_prices, book.bid_prices, bid_n * sizeof(double));
-        std::memcpy(top_.bid_sizes, book.bid_qtys, bid_n * sizeof(double));
-        std::memcpy(top_.ask_prices, book.ask_prices, ask_n * sizeof(double));
-        std::memcpy(top_.ask_sizes, book.ask_qtys, ask_n * sizeof(double));
+        for (uint8_t i = 0; i < bid_n; ++i) {
+            top_.bid_prices[i] = book.bids.levels[i].price;
+            top_.bid_sizes[i] = book.bids.levels[i].qty;
+        }
+        for (uint8_t i = 0; i < ask_n; ++i) {
+            top_.ask_prices[i] = book.asks.levels[i].price;
+            top_.ask_sizes[i] = book.asks.levels[i].qty;
+        }
 
         top_.bid_count = bid_n;
         top_.ask_count = ask_n;
@@ -430,19 +533,20 @@ private:
     }
 
     // =========================================================================
-    // T3 OPTIMIZATION: Pre-compute SIMD-optimized FlatOrderbook (SoA-to-SoA)
+    // T3 OPTIMIZATION: Pre-compute SIMD-optimized FlatOrderbook (AoS->SoA)
     // =========================================================================
     // Called in end_write() to prepare depth data for T3 pair arb verification.
-    // Now uses SoA-to-SoA copy + SIMD cumulative computation.
-    void update_flat_orderbook(const FullBook& book, uint64_t ts) {
+    // Now uses AoS->SoA copy + cumulative computation.
+    void update_flat_orderbook(const FullBook& book, uint64_t ts_cycles) {
         seqlock_write_begin(&flat_lock_);
 
         // === ASKS (buy side - we pay these prices) ===
-        uint32_t ask_n = std::min(static_cast<uint32_t>(book.ask_count), static_cast<uint32_t>(flat_ob::MAX_LEVELS));
+        uint32_t ask_n = std::min(static_cast<uint32_t>(book.asks.count), static_cast<uint32_t>(flat_ob::MAX_LEVELS));
 
-        // SoA-to-SoA: direct memcpy for prices and quantities
-        std::memcpy(flat_asks_.prices, book.ask_prices, ask_n * sizeof(double));
-        std::memcpy(flat_asks_.quantities, book.ask_qtys, ask_n * sizeof(double));
+        for (uint32_t i = 0; i < ask_n; ++i) {
+            flat_asks_.prices[i] = book.asks.levels[i].price;
+            flat_asks_.quantities[i] = book.asks.levels[i].qty;
+        }
 
         // Compute cumulative values (could be SIMD vectorized)
         double cum_q = 0.0, cum_c = 0.0;
@@ -456,14 +560,15 @@ private:
         flat_asks_.total_qty = cum_q;
         flat_asks_.total_cost = cum_c;
         flat_asks_.best_price = (ask_n > 0) ? flat_asks_.prices[0] : 0.0;
-        flat_asks_.ts_ns = ts;
+        flat_asks_.ts_cycles = ts_cycles;
 
         // === BIDS (sell side - we receive these prices) ===
-        uint32_t bid_n = std::min(static_cast<uint32_t>(book.bid_count), static_cast<uint32_t>(flat_ob::MAX_LEVELS));
+        uint32_t bid_n = std::min(static_cast<uint32_t>(book.bids.count), static_cast<uint32_t>(flat_ob::MAX_LEVELS));
 
-        // SoA-to-SoA: direct memcpy for prices and quantities
-        std::memcpy(flat_bids_.prices, book.bid_prices, bid_n * sizeof(double));
-        std::memcpy(flat_bids_.quantities, book.bid_qtys, bid_n * sizeof(double));
+        for (uint32_t i = 0; i < bid_n; ++i) {
+            flat_bids_.prices[i] = book.bids.levels[i].price;
+            flat_bids_.quantities[i] = book.bids.levels[i].qty;
+        }
 
         // Compute cumulative values
         cum_q = 0.0;
@@ -478,7 +583,7 @@ private:
         flat_bids_.total_qty = cum_q;
         flat_bids_.total_cost = cum_c;
         flat_bids_.best_price = (bid_n > 0) ? flat_bids_.prices[0] : 0.0;
-        flat_bids_.ts_ns = ts;
+        flat_bids_.ts_cycles = ts_cycles;
 
         seqlock_write_end(&flat_lock_);
     }
@@ -486,6 +591,7 @@ private:
     // Double-buffered full books
     FullBook books_[2];
     alignas(CACHE_LINE) std::atomic<int> active_idx_{0};
+    alignas(CACHE_LINE) HealthState health_{};
 
     // Pre-computed top levels with seqlock
     mutable seqlock_t top_lock_{};
@@ -495,6 +601,10 @@ private:
     mutable seqlock_t flat_lock_{};
     flat_ob::FlatOrderbook flat_asks_{};  // Asks (buy side - we pay these)
     flat_ob::FlatOrderbook flat_bids_{};  // Bids (sell side - we receive these)
+    std::atomic<bool> flat_enabled_{true};
+    std::atomic<uint32_t> flat_update_stride_{1};
+    std::atomic<bool> flat_dirty_{false};
+    uint32_t flat_update_counter_{0};
 };
 
 // =============================================================================

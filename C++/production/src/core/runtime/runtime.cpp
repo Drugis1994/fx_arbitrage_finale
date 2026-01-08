@@ -446,7 +446,7 @@ int runtime_venue_book_count(const runtime_ctx *ctx) {
 }
 
 int runtime_venue_best(const runtime_ctx *ctx, int venue_id, int from_idx, int to_idx,
-                       double *bid, double *ask, uint64_t *ts_ns) {
+                       double *bid, double *ask, tick_time_t *ts_cycles) {
     if (!ctx || from_idx < 0 || to_idx < 0 || from_idx >= ctx->n_ccy || to_idx >= ctx->n_ccy) [[unlikely]]
         return 0;
     const auto *b = runtime_find_book(ctx, venue_id);
@@ -469,7 +469,7 @@ int runtime_venue_best(const runtime_ctx *ctx, int venue_id, int from_idx, int t
         size_t k = matrix_idx(&b->mat, from_idx, to_idx);
         double bval = b->mat.BID[k];
         double aval = b->mat.ASK[k];
-        uint64_t t = b->prov ? b->prov[k].ts_ns : 0;
+        tick_time_t t = b->prov ? b->prov[k].ts_cycles : 0;
 
         uint64_t v2 = b->version.load(std::memory_order_acquire);
 
@@ -480,8 +480,8 @@ int runtime_venue_best(const runtime_ctx *ctx, int venue_id, int from_idx, int t
                 *bid = bval;
             if (ask)
                 *ask = aval;
-            if (ts_ns)
-                *ts_ns = t;
+            if (ts_cycles)
+                *ts_cycles = t;
             return 1;
         }
     }
@@ -506,8 +506,8 @@ void runtime_audit_update_quote(runtime_ctx *ctx, const venue_quote_t *quote) {
     audit_quote_entry *entry = &book->audit[idx];
     entry->bid = quote->bid;
     entry->ask = quote->ask;
-    entry->ts_local = quote->ts_local;
-    entry->ts_exchange = quote->ts_exchange;
+    entry->ts_local_cycles = quote->ts_local_cycles;
+    entry->ts_exchange_cycles = quote->ts_exchange_cycles;
     entry->source = quote->source;
     book->version.fetch_add(1, std::memory_order_release);
 }
@@ -540,8 +540,8 @@ int runtime_audit_get(const runtime_ctx *ctx, int venue_id, int base_idx, int qu
         const audit_quote_entry *entry = &book->audit[idx];
         double bid = entry->bid;
         double ask = entry->ask;
-        uint64_t ts_local = entry->ts_local;
-        uint64_t ts_exchange = entry->ts_exchange;
+        tick_time_t ts_local = entry->ts_local_cycles;
+        tick_time_t ts_exchange = entry->ts_exchange_cycles;
         uint8_t source = entry->source;
 
         uint64_t v2 = book->version.load(std::memory_order_acquire);
@@ -550,8 +550,8 @@ int runtime_audit_get(const runtime_ctx *ctx, int venue_id, int base_idx, int qu
                 return 0;
             out->bid = bid;
             out->ask = ask;
-            out->ts_local = ts_local;
-            out->ts_exchange = ts_exchange;
+            out->ts_local_cycles = ts_local;
+            out->ts_exchange_cycles = ts_exchange;
             out->source = source;
             return 1;
         }

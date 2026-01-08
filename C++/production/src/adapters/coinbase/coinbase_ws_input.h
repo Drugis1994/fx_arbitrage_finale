@@ -17,8 +17,6 @@ class CoinbaseAdapter;
 class CoinbaseWsIn {
 public:
     static void handle_message(CoinbaseAdapter& adapter, std::string_view msg);
-
-private:
     static void handle_cdp_message(CoinbaseAdapter& adapter, simdjson::dom::element& doc);
 };
 

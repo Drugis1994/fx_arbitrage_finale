@@ -27,7 +27,7 @@
 static inline uint64_t currency_to_key(const char* currency) {
     uint64_t key = 0;
     // Pack up to 8 chars into uint64_t (little-endian, zero-padded)
-    for (int i = 0; i < params::buffers::CURRENCY_SYMBOL_SIZE && currency[i]; ++i) {
+    for (size_t i = 0; i < params::buffers::CURRENCY_SYMBOL_SIZE && currency[i]; ++i) {
         key |= static_cast<uint64_t>(static_cast<unsigned char>(currency[i])) << (i * 8);
     }
     return key;
@@ -50,7 +50,7 @@ struct alignas(params::tuning::CACHE_LINE) SeqlockBalanceEntry {
     double locked;
     double total;
     double reserved;
-    uint64_t ts_updated_ns;
+    uint64_t ts_updated_cycles;
     int valid;
     // Note: entry size exceeds one cache line; keep alignas for predictable placement
 };
@@ -60,7 +60,7 @@ struct alignas(params::tuning::CACHE_LINE) VenueCache {
     int venue_id;
     std::atomic<int> fetch_pending{0};      // Atomic CAS for fetch coordination
     std::atomic<int> rate_limited{0};       // Atomic flag
-    std::atomic<uint64_t> last_fetch_ns{0}; // Atomic for cross-thread visibility
+    std::atomic<uint64_t> last_fetch_cycles{0}; // Atomic for cross-thread visibility
     std::atomic<size_t> n_entries{0};       // Atomic entry count
     std::atomic<uint64_t> fills_applied{0}; // Stats counter
 
@@ -78,6 +78,10 @@ static balance_cache_config_t g_config = {
     .min_balance_buffer = params::risk::BALANCE_BUFFER_DEFAULT,
     .auto_fetch_on_miss = params::risk::BALANCE_AUTO_FETCH_ON_MISS
 };
+
+static uint64_t g_min_fetch_interval_cycles = 0;
+static uint64_t g_backoff_interval_cycles = 0;
+static uint64_t g_stale_threshold_cycles = 0;
 
 static VenueCache g_venues[BALANCE_CACHE_MAX_VENUES];
 static CacheLineAtomic<int> g_n_venues{0};
@@ -126,13 +130,18 @@ void balance_cache_init(const balance_cache_config_t* config)
         g_config = *config;
     }
 
+    g_min_fetch_interval_cycles = ticks_ns_to_cycles(g_config.min_fetch_interval_ns);
+    g_backoff_interval_cycles = ticks_ns_to_cycles(
+        g_config.min_fetch_interval_ns + g_config.rate_limit_backoff_ns);
+    g_stale_threshold_cycles = ticks_ns_to_cycles(g_config.stale_threshold_ns);
+
     // Zero all venue caches and O(1) lookup table
     init_venue_to_slot();
     for (int i = 0; i < BALANCE_CACHE_MAX_VENUES; ++i) {
         g_venues[i].venue_id = -1;  // Mark as unused
         g_venues[i].fetch_pending.store(0, std::memory_order_relaxed);
         g_venues[i].rate_limited.store(0, std::memory_order_relaxed);
-        g_venues[i].last_fetch_ns.store(0, std::memory_order_relaxed);
+        g_venues[i].last_fetch_cycles.store(0, std::memory_order_relaxed);
         g_venues[i].n_entries.store(0, std::memory_order_relaxed);
         g_venues[i].fills_applied.store(0, std::memory_order_relaxed);
 
@@ -147,6 +156,11 @@ void balance_cache_init(const balance_cache_config_t* config)
 balance_cache_config_t balance_cache_get_config(void)
 {
     return g_config;
+}
+
+uint64_t balance_cache_stale_threshold_cycles(void)
+{
+    return g_stale_threshold_cycles;
 }
 
 // =============================================================================
@@ -184,7 +198,7 @@ void balance_cache_register_venue(int venue_id)
 
     g_venues[slot].venue_id = venue_id;
     g_venues[slot].n_entries.store(0, std::memory_order_relaxed);
-    g_venues[slot].last_fetch_ns.store(0, std::memory_order_relaxed);
+    g_venues[slot].last_fetch_cycles.store(0, std::memory_order_relaxed);
     g_venues[slot].fetch_pending.store(0, std::memory_order_relaxed);
     g_venues[slot].rate_limited.store(0, std::memory_order_relaxed);
 
@@ -260,7 +274,7 @@ static int seqlock_read_entry(const SeqlockBalanceEntry* entry,
         double free = entry->free;
         double total = entry->total;
         double reserved = entry->reserved;
-        uint64_t ts = entry->ts_updated_ns;
+        uint64_t ts = entry->ts_updated_cycles;
         int valid = entry->valid;
 
         // Memory fence to ensure reads complete before version check
@@ -301,7 +315,7 @@ static void seqlock_write_entry(SeqlockBalanceEntry* entry,
     entry->locked = locked;
     entry->total = free + locked;
     entry->reserved = reserved;
-    entry->ts_updated_ns = ts;
+    entry->ts_updated_cycles = ts;
     entry->valid = 1;
 
     // Memory fence to ensure writes complete before version update
@@ -348,7 +362,7 @@ int balance_cache_get(int venue_id, const char* currency,
 
 int balance_cache_get_with_age(int venue_id, const char* currency,
                                double* out_free, double* out_total,
-                               uint64_t* out_stale_ns)
+                               uint64_t* out_stale_cycles)
 {
     if (!currency || !out_free || !out_total) [[unlikely]]
         return 0;
@@ -369,9 +383,9 @@ int balance_cache_get_with_age(int venue_id, const char* currency,
             if (seqlock_read_entry(&vc->entries[i], &free, &total, &reserved, &ts)) [[likely]] {
                 *out_free = free - reserved;
                 *out_total = total;
-                if (out_stale_ns) {
-                    uint64_t now = ticks_now_ns();
-                    *out_stale_ns = (now > ts) ? (now - ts) : 0;
+                if (out_stale_cycles) {
+                    uint64_t now = ticks_now_cycles();
+                    *out_stale_cycles = (now > ts) ? (now - ts) : 0;
                 }
                 return 1;
             }
@@ -383,7 +397,7 @@ int balance_cache_get_with_age(int venue_id, const char* currency,
 }
 
 void balance_cache_update(int venue_id, const char* currency,
-                          double free, double locked, uint64_t now_ns)
+                          double free, double locked, uint64_t now_cycles)
 {
     if (!currency)
         return;
@@ -407,8 +421,8 @@ void balance_cache_update(int venue_id, const char* currency,
     double current_reserved = 0.0;
     seqlock_read_entry(&vc->entries[entry_idx], nullptr, nullptr, &current_reserved, nullptr);
 
-    seqlock_write_entry(&vc->entries[entry_idx], free, locked, current_reserved, now_ns);
-    vc->last_fetch_ns.store(now_ns, std::memory_order_release);
+    seqlock_write_entry(&vc->entries[entry_idx], free, locked, current_reserved, now_cycles);
+    vc->last_fetch_cycles.store(now_cycles, std::memory_order_release);
 }
 
 // =============================================================================
@@ -444,7 +458,7 @@ int balance_cache_reserve(int venue_id, const char* currency, double amount)
 
                 double free = entry->free;
                 double reserved = entry->reserved;
-                uint64_t ts = entry->ts_updated_ns;
+                uint64_t ts = entry->ts_updated_cycles;
                 double locked = entry->locked;
 
                 std::atomic_thread_fence(std::memory_order_acquire);
@@ -502,7 +516,7 @@ void balance_cache_release(int venue_id, const char* currency, double amount)
 
                 free = entry->free;
                 reserved = entry->reserved;
-                ts = entry->ts_updated_ns;
+                ts = entry->ts_updated_cycles;
                 double locked = entry->locked;
 
                 std::atomic_thread_fence(std::memory_order_acquire);
@@ -559,7 +573,7 @@ void balance_cache_apply_fill(int venue_id, const char* currency,
                     double new_reserved = reserved - reserved_amount;
                     if (new_reserved < 0) new_reserved = 0;
 
-                    seqlock_write_entry(entry, new_free, locked, new_reserved, ticks_now_ns());
+                    seqlock_write_entry(entry, new_free, locked, new_reserved, ticks_now_cycles());
                     vc->fills_applied.fetch_add(1, std::memory_order_relaxed);
                     return;
                 }
@@ -591,7 +605,7 @@ void balance_cache_invalidate(int venue_id, const char* currency)
 
             // Set timestamp to 0 to force refetch
             uint64_t v = entry->version.fetch_add(1, std::memory_order_acquire);
-            entry->ts_updated_ns = 0;
+            entry->ts_updated_cycles = 0;
             std::atomic_thread_fence(std::memory_order_release);
             entry->version.store(v + 2, std::memory_order_release);
             return;
@@ -627,7 +641,7 @@ void balance_cache_fetch_done(int venue_id, int was_rate_limited)
         return;
 
     VenueCache* vc = &g_venues[slot];
-    vc->last_fetch_ns.store(ticks_now_ns(), std::memory_order_release);
+    vc->last_fetch_cycles.store(ticks_now_cycles(), std::memory_order_release);
 
     if (was_rate_limited) {
         vc->rate_limited.store(1, std::memory_order_release);
@@ -638,7 +652,7 @@ void balance_cache_fetch_done(int venue_id, int was_rate_limited)
     }
 }
 
-int balance_cache_should_fetch(int venue_id, uint64_t now_ns)
+int balance_cache_should_fetch(int venue_id, uint64_t now_cycles)
 {
     int slot = find_venue_slot(venue_id);
     if (slot < 0)
@@ -648,9 +662,9 @@ int balance_cache_should_fetch(int venue_id, uint64_t now_ns)
 
     // If rate-limited, check if backoff expired
     if (vc->rate_limited.load(std::memory_order_acquire)) [[unlikely]] {
-        uint64_t last = vc->last_fetch_ns.load(std::memory_order_relaxed);
-        uint64_t interval = g_config.min_fetch_interval_ns + g_config.rate_limit_backoff_ns;
-        if (last > 0 && (now_ns - last) < interval)
+        uint64_t last = vc->last_fetch_cycles.load(std::memory_order_relaxed);
+        uint64_t interval = g_backoff_interval_cycles;
+        if (last > 0 && (now_cycles - last) < interval)
             return 0;
 
         // Backoff expired - clear rate limit and pending
@@ -663,8 +677,9 @@ int balance_cache_should_fetch(int venue_id, uint64_t now_ns)
         return 0;
 
     // Check minimum interval
-    uint64_t last = vc->last_fetch_ns.load(std::memory_order_relaxed);
-    if (last > 0 && (now_ns - last) < g_config.min_fetch_interval_ns) [[unlikely]]
+    uint64_t last = vc->last_fetch_cycles.load(std::memory_order_relaxed);
+    uint64_t min_interval = g_min_fetch_interval_cycles;
+    if (last > 0 && (now_cycles - last) < min_interval) [[unlikely]]
         return 0;
 
     return 1;
@@ -681,7 +696,7 @@ void balance_cache_force_refetch(int venue_id)
     // Clear all flags to allow immediate fetch
     vc->rate_limited.store(0, std::memory_order_relaxed);
     vc->fetch_pending.store(0, std::memory_order_relaxed);
-    vc->last_fetch_ns.store(0, std::memory_order_release);
+    vc->last_fetch_cycles.store(0, std::memory_order_release);
 }
 
 // =============================================================================
@@ -700,13 +715,13 @@ balance_cache_stats_t balance_cache_get_stats(int venue_id)
     VenueCache* vc = &g_venues[slot];
 
     stats.n_currencies = vc->n_entries.load(std::memory_order_relaxed);
-    stats.last_fetch_ns = vc->last_fetch_ns.load(std::memory_order_relaxed);
+    stats.last_fetch_cycles = vc->last_fetch_cycles.load(std::memory_order_relaxed);
     stats.fetch_pending = vc->fetch_pending.load(std::memory_order_relaxed);
     stats.rate_limited = vc->rate_limited.load(std::memory_order_relaxed);
     stats.fills_applied = vc->fills_applied.load(std::memory_order_relaxed);
 
     // Calculate totals and find oldest
-    stats.oldest_entry_ns = UINT64_MAX;
+    stats.oldest_entry_cycles = UINT64_MAX;
     stats.total_reserved = 0.0;
     stats.reserve_count = 0;
 
@@ -714,8 +729,8 @@ balance_cache_stats_t balance_cache_get_stats(int venue_id)
         double free, total, reserved;
         uint64_t ts;
         if (seqlock_read_entry(&vc->entries[i], &free, &total, &reserved, &ts)) {
-            if (ts < stats.oldest_entry_ns && ts > 0) {
-                stats.oldest_entry_ns = ts;
+            if (ts < stats.oldest_entry_cycles && ts > 0) {
+                stats.oldest_entry_cycles = ts;
             }
             if (reserved > 0) {
                 stats.total_reserved += reserved;
@@ -724,8 +739,8 @@ balance_cache_stats_t balance_cache_get_stats(int venue_id)
         }
     }
 
-    if (stats.oldest_entry_ns == UINT64_MAX)
-        stats.oldest_entry_ns = 0;
+    if (stats.oldest_entry_cycles == UINT64_MAX)
+        stats.oldest_entry_cycles = 0;
 
     return stats;
 }
@@ -744,16 +759,17 @@ void balance_cache_dump(int venue_id)
     fprintf(stderr, "=== Balance Cache: Venue %d ===\n", venue_id);
     fprintf(stderr, "  fetch_pending: %d\n", vc->fetch_pending.load(std::memory_order_relaxed));
     fprintf(stderr, "  rate_limited: %d\n", vc->rate_limited.load(std::memory_order_relaxed));
-    fprintf(stderr, "  last_fetch_ns: %llu\n", (unsigned long long)vc->last_fetch_ns.load(std::memory_order_relaxed));
+    fprintf(stderr, "  last_fetch_cycles: %llu\n",
+            (unsigned long long)tsc_to_ns(vc->last_fetch_cycles.load(std::memory_order_relaxed)));
     fprintf(stderr, "  entries: %zu\n", n);
 
     for (size_t i = 0; i < n; ++i) {
         double free, total, reserved;
         uint64_t ts;
         if (seqlock_read_entry(&vc->entries[i], &free, &total, &reserved, &ts)) {
-            uint64_t now = ticks_now_ns();
+            uint64_t now = ticks_now_cycles();
             // Safe subtraction: avoid underflow when ts > now
-            uint64_t age_ms = (now >= ts) ? (now - ts) / params::timing::NS_PER_MS : 0;
+            uint64_t age_ms = (now >= ts) ? tsc_to_ns(now - ts) / params::timing::NS_PER_MS : 0;
             fprintf(stderr, "    [%zu] %s: free=%.8f reserved=%.8f total=%.8f age=%llums\n",
                     i, vc->entries[i].currency, free, reserved, total, (unsigned long long)age_ms);
         }

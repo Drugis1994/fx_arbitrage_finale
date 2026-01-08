@@ -32,7 +32,7 @@ using OrderEventPublishFn = void(*)(const OrderEvent& ev, void* user);
 void set_callback(OrderEventCallback cb, void* user);
 
 /**
- * Install a per-venue publish router (e.g., post to a specific io_context).
+ * Install a per-venue publish router (e.g., post to a specific loop).
  * Passing nullptr clears the router.
  */
 void set_publish_router(int venue_id, OrderEventPublishFn fn, void* user);

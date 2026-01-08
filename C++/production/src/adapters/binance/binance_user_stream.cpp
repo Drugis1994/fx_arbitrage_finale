@@ -9,10 +9,12 @@
 #include "http/http_helpers.h"
 #include "http/rest_helpers.h"
 #include "parsing/simdjson_helpers.h"
-#include "websocket/ws_constants.h"
+#include "Websocket/ws_constants.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
+#include "utils/ticks.h"
 #include "utils/units.h"
+#include "core/utils/thread_utils.h"
 #include <chrono>
 #include <thread>
 
@@ -27,6 +29,7 @@ constexpr size_t kMaxWsMessageBytes = ws::DEFAULT_MAX_MESSAGE_BYTES;
 // User Stream Handler
 // =============================================================================
 void BinanceAdapter::handle_user_stream(std::string_view event_type, dom::element& data) {
+    TRACE_ONCE("ws_user_stream", "adapter=binance");
     // Helper lambdas for simdjson DOM access
     auto get_str = [](dom::element& e, const char* key) -> std::string {
         std::string_view sv;
@@ -61,7 +64,7 @@ void BinanceAdapter::handle_user_stream(std::string_view event_type, dom::elemen
                 bal.free = fast_json::dom_get_double_str(b, "f");
                 bal.locked = fast_json::dom_get_double_str(b, "l");
                 bal.total = bal.free + bal.locked;
-                bal.ts_local = tsc_cycles();
+                bal.ts_local_cycles = tsc_cycles();
                 state_.cb_balance(&bal, state_.cb_balance_user);
             }
         }
@@ -79,7 +82,7 @@ void BinanceAdapter::handle_user_stream(std::string_view event_type, dom::elemen
             order.price = fast_json::dom_get_double_str(data, "p");
             order.size = fast_json::dom_get_double_str(data, "q");
             order.filled = fast_json::dom_get_double_str(data, "z");
-            order.ts_local = tsc_cycles();
+            order.ts_local_cycles = tsc_cycles();
             state_.cb_order(&order, state_.cb_order_user);
         }
 
@@ -95,8 +98,8 @@ void BinanceAdapter::handle_user_stream(std::string_view event_type, dom::elemen
             fill.size = fast_json::dom_get_double_str(data, "l");
             fill.commission = fast_json::dom_get_double_str(data, "n");
             rest_helpers::safe_strcpy(fill.commission_asset, get_str(data, "N"));
-            fill.ts_exchange = get_u64(data, "T") * NS_PER_MS;
-            fill.ts_local = tsc_cycles();
+            fill.ts_exchange_ns = get_u64(data, "T") * NS_PER_MS;
+            fill.ts_local_cycles = tsc_cycles();
             state_.cb_fill(&fill, state_.cb_fill_user);
         }
 
@@ -127,7 +130,7 @@ void BinanceAdapter::handle_user_stream(std::string_view event_type, dom::elemen
 
         OrderEvent ev{};
         ev.venue_id = state_.venue_id;
-        ev.ts_ns_local = mono_ns_fast();
+        ev.ts_local_cycles = ticks_now_cycles();
         if (!symbol.empty()) ev.symbol = symbol;
         if (!client_id.empty()) ev.client_order_id = client_id;
         if (!venue_id_str.empty()) ev.venue_order_id = venue_id_str;
@@ -144,23 +147,89 @@ void BinanceAdapter::handle_user_stream(std::string_view event_type, dom::elemen
         }
         uint64_t event_time = 0;
         if (!data["E"].get_uint64().get(event_time)) {
-            ev.ts_ns_exchange = static_cast<int64_t>(event_time) * static_cast<int64_t>(NS_PER_MS);
+            ev.ts_exchange_ns = static_cast<int64_t>(event_time) * static_cast<int64_t>(NS_PER_MS);
         }
 
+        enum class ExecType : uint8_t {
+            kNew,
+            kRejected,
+            kCanceled,
+            kTrade,
+            kReplaced,
+            kOther
+        };
+        enum class StatusType : uint8_t {
+            kNew,
+            kPendingNew,
+            kRejected,
+            kCanceled,
+            kExpired,
+            kFilled,
+            kOther
+        };
+        auto parse_exec = [](std::string_view s) -> ExecType {
+            if (s.empty()) return ExecType::kOther;
+            switch (s[0]) {
+                case 'N': return (s == "NEW") ? ExecType::kNew : ExecType::kOther;
+                case 'R':
+                    if (s == "REJECTED") return ExecType::kRejected;
+                    if (s == "REPLACED") return ExecType::kReplaced;
+                    return ExecType::kOther;
+                case 'C': return (s == "CANCELED") ? ExecType::kCanceled : ExecType::kOther;
+                case 'T': return (s == "TRADE") ? ExecType::kTrade : ExecType::kOther;
+                default: return ExecType::kOther;
+            }
+        };
+        auto parse_status = [](std::string_view s) -> StatusType {
+            if (s.empty()) return StatusType::kOther;
+            switch (s[0]) {
+                case 'N': return (s == "NEW") ? StatusType::kNew : StatusType::kOther;
+                case 'P': return (s == "PENDING_NEW") ? StatusType::kPendingNew : StatusType::kOther;
+                case 'R': return (s == "REJECTED") ? StatusType::kRejected : StatusType::kOther;
+                case 'C': return (s == "CANCELED") ? StatusType::kCanceled : StatusType::kOther;
+                case 'E': return (s == "EXPIRED") ? StatusType::kExpired : StatusType::kOther;
+                case 'F': return (s == "FILLED") ? StatusType::kFilled : StatusType::kOther;
+                default: return StatusType::kOther;
+            }
+        };
+        const ExecType exec = parse_exec(exec_type);
+        const StatusType st = parse_status(status);
+
         bool publish = true;
-        if (exec_type == "NEW" || status == "NEW" || status == "PENDING_NEW") {
-            ev.type = OrderEventType::ACKED;
-        } else if (exec_type == "REJECTED" || status == "REJECTED") {
-            ev.type = OrderEventType::REJECTED;
-            ev.error_code = -1;
-        } else if (exec_type == "CANCELED" || status == "CANCELED" || status == "EXPIRED") {
-            ev.type = OrderEventType::CANCELED;
-        } else if (exec_type == "TRADE") {
-            ev.type = (status == "FILLED") ? OrderEventType::FILLED : OrderEventType::PARTIAL;
-        } else if (exec_type == "REPLACED") {
-            ev.type = OrderEventType::ACKED;
-        } else {
-            publish = false;
+        switch (st) {
+            case StatusType::kNew:
+            case StatusType::kPendingNew:
+                ev.type = OrderEventType::ACKED;
+                break;
+            case StatusType::kRejected:
+                ev.type = OrderEventType::REJECTED;
+                ev.error_code = -1;
+                break;
+            case StatusType::kCanceled:
+            case StatusType::kExpired:
+                ev.type = OrderEventType::CANCELED;
+                break;
+            default:
+                switch (exec) {
+                    case ExecType::kNew:
+                    case ExecType::kReplaced:
+                        ev.type = OrderEventType::ACKED;
+                        break;
+                    case ExecType::kRejected:
+                        ev.type = OrderEventType::REJECTED;
+                        ev.error_code = -1;
+                        break;
+                    case ExecType::kCanceled:
+                        ev.type = OrderEventType::CANCELED;
+                        break;
+                    case ExecType::kTrade:
+                        ev.type = (st == StatusType::kFilled) ? OrderEventType::FILLED : OrderEventType::PARTIAL;
+                        break;
+                    default:
+                        publish = false;
+                        break;
+                }
+                break;
         }
 
         if (publish) {
@@ -247,6 +316,7 @@ bool BinanceAdapter::close_listen_key(const std::string& listen_key) {
 void BinanceAdapter::start_user_ws_keepalive() {
     if (user_ws_keepalive_running_.exchange(true, std::memory_order_relaxed)) return;
     user_ws_keepalive_thread_ = std::thread([this]() {
+        thread_utils::set_thread_name("bn_userka");
         while (user_ws_keepalive_running_.load(std::memory_order_relaxed)) {
             for (int i = 0; i < user_ws_keepalive_sec_; ++i) {
                 if (!user_ws_keepalive_running_.load(std::memory_order_relaxed)) return;
@@ -278,8 +348,8 @@ void BinanceAdapter::stop_user_ws_keepalive() {
 
 void BinanceAdapter::start_user_ws() {
     if (user_ws_running_.exchange(true, std::memory_order_relaxed)) return;
-    if (!state_.ioc) {
-        log_event("binance", "user_ws_skip", "no io_context");
+    if (!state_.loop) {
+        log_event("binance", "user_ws_skip", "no loop");
         user_ws_running_.store(false, std::memory_order_relaxed);
         return;
     }
@@ -306,7 +376,7 @@ void BinanceAdapter::start_user_ws() {
 
     std::string ws_url = build_user_ws_url(listen_key);
     user_ws_client_ = std::make_shared<WsClientAsync>(
-        *state_.ioc,
+        *state_.loop,
         ws_url,
         [this](std::string_view msg) { handle_ws_message(msg); },
         [this](std::string_view err) {

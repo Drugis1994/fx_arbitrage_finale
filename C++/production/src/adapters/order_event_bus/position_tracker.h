@@ -13,6 +13,7 @@
 
 #include "order_event_types.h"
 #include "core/config/params.h"
+#include "utils/ticks.h"
 #include <array>
 #include <cstring>
 #include <cmath>
@@ -55,7 +56,7 @@ struct Position {
     double unrealized_pnl{0.0};   // Open P&L (needs mark price update)
     double total_commission{0.0};
     double total_volume{0.0};     // Cumulative traded volume
-    int64_t last_update_ns{0};
+    int64_t last_update_cycles{0};    // cycles
     uint32_t fill_count{0};
 
     bool is_flat() const { return std::abs(qty) < params::tuning::FLOAT_COMPARE_EPSILON; }
@@ -156,7 +157,7 @@ public:
         pos->total_commission += commission;
         pos->total_volume += qty * price;
         pos->fill_count++;
-        pos->last_update_ns = mono_ns_fast();
+        pos->last_update_cycles = ticks_now_cycles();
     }
 
     /**

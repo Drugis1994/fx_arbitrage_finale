@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "config/params.h"
+#include "utils/ticks.h"
 
 #ifdef __cplusplus
 extern "C"
@@ -13,8 +14,8 @@ extern "C"
     // Removed fields (can be computed if needed):
     // - pct: edge * 100.0
     // - final_base: start_qty * (1 + edge)
-    // - leg*_ts_ns: only needed for oldest_leg_age_ns (computed at emit time)
-    // - snap_tick_ts_ns: only needed for ingest_to_decision_ns (computed at emit time)
+    // - leg*_ts_cycles: only needed for oldest_leg_age_cycles (computed at emit time)
+    // - snap_tick_ts_cycles: only needed for ingest_to_decision_cycles (computed at emit time)
     //
     // Flags layout (bit 0 = LSB):
     //   bit 0: leg1_inverted
@@ -27,12 +28,12 @@ extern "C"
         // Hot data: filtering and sorting (24 bytes)
         double pnl;                    // 8 bytes
         double edge;                   // 8 bytes - (final/start) - 1
-        uint64_t ts_ns;                // 8 bytes - evaluation timestamp
+        tick_time_t ts_cycles;         // 8 bytes - evaluation timestamp (cycles)
 
         // Latency tracking (16 bytes)
-        uint64_t ingest_to_decision_ns;// 8 bytes - snap_tick to eval time
-        uint64_t oldest_leg_age_ns;    // 8 bytes - age of oldest leg
-                                       // NOTE: Only meaningful if tick ts_ns uses local time
+        tick_time_t ingest_to_decision_cycles; // 8 bytes - snap_tick to eval time (cycles)
+        tick_time_t oldest_leg_age_cycles;     // 8 bytes - age of oldest leg (cycles)
+                                       // NOTE: Only meaningful if tick ts_cycles uses local cycles
                                        // Trading bot should filter: if > threshold, skip trade
 
         // Route identification (8 bytes)
@@ -42,10 +43,11 @@ extern "C"
         uint8_t leg1_venue_id;         // 1 byte - start -> mid venue
         uint8_t leg2_venue_id;         // 1 byte - mid -> end venue
         uint8_t leg3_venue_id;         // 1 byte - end -> start venue
+        uint8_t ingest_venue_id;       // 1 byte - venue id for ingest tick (0xFF = unknown)
         uint8_t flags;                 // 1 byte - packed inverted/executable flags
 
         // Padding to 64 bytes
-        uint8_t _padding[16];          // 16 bytes
+        uint8_t _padding[15];          // 15 bytes
     } result_t;
 
     // Static assertion to verify size

@@ -8,6 +8,7 @@
 
 #include "venue/venue_types.h"
 #include "utils/timer.h"
+#include "utils/ticks.h"
 #include "config/params.h"
 
 #include <atomic>
@@ -42,7 +43,7 @@ struct WsConfigBase {
     int ping_interval_sec{params::network::DEFAULT_PING_SEC};
     int reconnect_delay_ms{params::network::WS_BACKOFF_INITIAL_MS};
     int max_reconnect_attempts{params::network::WS_MAX_RECONNECT_ATTEMPTS};
-    bool compression_enabled{false};  // permessage-deflate (recommended for Coinbase, OKX)
+    bool compression_enabled{false};  // permessage-deflate (negotiated at handshake)
 };
 
 // =============================================================================
@@ -51,29 +52,29 @@ struct WsConfigBase {
 struct WsStats {
     std::atomic<bool> connected{false};
     std::atomic<uint64_t> msg_count{0};
-    std::atomic<uint64_t> last_activity_ns{0};
+    std::atomic<uint64_t> last_activity_cycles{0};  // cycles
     std::atomic<uint64_t> reconnect_count{0};
     std::atomic<uint64_t> error_count{0};
-    uint64_t msg_count_start_ns{0};
+    uint64_t msg_count_start_cycles{0};  // cycles
 
     void reset() {
         connected.store(false, std::memory_order_relaxed);
         msg_count.store(0, std::memory_order_relaxed);
-        last_activity_ns.store(0, std::memory_order_relaxed);
+        last_activity_cycles.store(0, std::memory_order_relaxed);
         reconnect_count.store(0, std::memory_order_relaxed);
         error_count.store(0, std::memory_order_relaxed);
-        msg_count_start_ns = 0;
+        msg_count_start_cycles = 0;
     }
 
     void on_message() {
         msg_count.fetch_add(1, std::memory_order_relaxed);
-        last_activity_ns.store(mono_ns_fast(), std::memory_order_relaxed);
+        last_activity_cycles.store(ticks_now_cycles(), std::memory_order_relaxed);
     }
 
     void on_connect() {
         connected.store(true, std::memory_order_relaxed);
-        if (msg_count_start_ns == 0) {
-            msg_count_start_ns = mono_ns_fast();
+        if (msg_count_start_cycles == 0) {
+            msg_count_start_cycles = ticks_now_cycles();
         }
     }
 
@@ -91,8 +92,9 @@ struct WsStats {
 
     double messages_per_sec() const {
         uint64_t count = msg_count.load(std::memory_order_relaxed);
-        if (count == 0 || msg_count_start_ns == 0) return 0.0;
-        uint64_t elapsed_ns = mono_ns_fast() - msg_count_start_ns;
+        if (count == 0 || msg_count_start_cycles == 0) return 0.0;
+        uint64_t now = ticks_now_cycles();
+        uint64_t elapsed_ns = (now > msg_count_start_cycles) ? tsc_to_ns(now - msg_count_start_cycles) : 0;
         if (elapsed_ns == 0) return 0.0;
         return static_cast<double>(count) * params::timing::NS_TO_SEC_DIVISOR / static_cast<double>(elapsed_ns);
     }
@@ -116,8 +118,8 @@ struct OrderResult {
     double last_fill_price{0.0};
     double commission{0.0};
     char commission_asset[params::buffers::WS_COMMISSION_ASSET_SIZE]{};
-    int64_t ts_exchange{0};
-    int64_t ts_local{0};
+    int64_t ts_exchange_ns{0};
+    int64_t ts_local_cycles{0};  // cycles
     int error_code{0};
     const char* error_msg{nullptr};
 
@@ -141,7 +143,8 @@ struct WsOutputConfig : WsConfigBase {
     std::string api_secret;
     std::string passphrase;           // For OKX, Coinbase
     int order_timeout_ms{static_cast<int>(params::timing::ORDER_TIMEOUT_NS / params::timing::NS_PER_MS)};
-    bool use_dedicated_thread{true};  // Run on separate io_context
+    bool use_dedicated_thread{true};  // Run on separate loop
+    std::string thread_name;          // Optional: override IO thread name
 };
 
 // =============================================================================

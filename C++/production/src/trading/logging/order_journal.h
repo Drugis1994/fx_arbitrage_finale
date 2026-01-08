@@ -14,7 +14,7 @@ typedef enum order_journal_type_t {
 
 typedef struct order_journal_event_t {
     uint64_t ts_epoch_ms;     // Wall clock (ms since epoch)
-    uint64_t ts_ns;           // Monotonic time (ns)
+    uint64_t ts_cycles;       // Monotonic time (cycles)
     int64_t ts_exchange_ns;   // Exchange timestamp (ns, if available)
     int venue_id;
     order_journal_type_t type;

@@ -187,8 +187,8 @@ typedef struct unwind_request_t {
     double max_cost_bps;             // Maximum acceptable cost (for path selection)
 
     // Timing
-    uint64_t imbalance_ts_ns;        // When imbalance was detected
-    uint64_t deadline_ns;            // Hard deadline (0 = no deadline)
+    uint64_t imbalance_ts_cycles;        // When imbalance was detected (cycles)
+    uint64_t deadline_cycles;            // Hard deadline (0 = no deadline, cycles)
 
     // Callbacks
     void* user_data;                 // User context for callbacks
@@ -225,10 +225,10 @@ typedef struct unwind_result_t {
     double cost_bps;                 // Total cost including fees
 
     // Timing
-    uint64_t start_ts_ns;            // Execution start
-    uint64_t end_ts_ns;              // Execution end
-    uint64_t first_fill_ts_ns;       // First fill received
-    uint64_t last_fill_ts_ns;        // Last fill received
+    uint64_t start_ts_cycles;            // Execution start (cycles)
+    uint64_t end_ts_cycles;              // Execution end (cycles)
+    uint64_t first_fill_ts_cycles;       // First fill received (cycles)
+    uint64_t last_fill_ts_cycles;        // Last fill received (cycles)
 
     // Order details (for debugging)
     char order_ids[UNWIND_MAX_SLICES][UNWIND_ORDER_ID_LEN];
@@ -259,7 +259,7 @@ typedef struct unwind_result_t {
  * Unwind executor configuration.
  */
 typedef struct unwind_config_t {
-    // Timing thresholds
+    // Timing thresholds (ns input; convert to cycles)
     uint64_t urgent_after_ns;        // Escalate to urgent after this time
     uint64_t critical_after_ns;      // Escalate to critical after this time
     uint64_t order_timeout_ns;       // Per-order timeout
@@ -349,27 +349,27 @@ int unwind_cancel(uint64_t unwind_id);
  * Automatically select best unwind mode based on conditions.
  *
  * @param req              Unwind request
- * @param elapsed_ns       Time since imbalance detected
+ * @param elapsed_cycles       Time since imbalance detected (cycles)
  * @param spread_bps       Current bid-ask spread
  * @param position_pct     Position as % of top-of-book
  * @return Recommended mode
  */
 unwind_mode_t unwind_select_mode(
     const unwind_request_t* req,
-    uint64_t elapsed_ns,
+    uint64_t elapsed_cycles,
     double spread_bps,
     double position_pct);
 
 /**
  * Calculate urgency based on time elapsed and market conditions.
  *
- * @param imbalance_ts_ns  When imbalance was detected
+ * @param imbalance_ts_cycles  When imbalance was detected (cycles)
  * @param adverse_move_bps Price moved against us (positive = bad)
  * @param spread_widened   1 if spread has widened significantly
  * @return Urgency level
  */
 unwind_urgency_t unwind_calculate_urgency(
-    uint64_t imbalance_ts_ns,
+    uint64_t imbalance_ts_cycles,
     double adverse_move_bps,
     int spread_widened);
 
@@ -394,10 +394,10 @@ typedef struct unwind_stats_t {
     double best_slippage_bps;
 
     // Timing
-    uint64_t total_execution_ns;
-    uint64_t min_execution_ns;
-    uint64_t max_execution_ns;
-    uint64_t avg_execution_ns;
+    uint64_t total_execution_cycles;  // cycles
+    uint64_t min_execution_cycles;    // cycles
+    uint64_t max_execution_cycles;    // cycles
+    uint64_t avg_execution_cycles;    // cycles
 
     // Fill rates
     double avg_fill_ratio;
@@ -574,7 +574,7 @@ public:
     UnwindRequestBuilder& urgency(unwind_urgency_t u) { req_.urgency = u; return *this; }
     UnwindRequestBuilder& max_slippage(double bps) { req_.max_slippage_bps = bps; return *this; }
     UnwindRequestBuilder& max_cost(double bps) { req_.max_cost_bps = bps; return *this; }
-    UnwindRequestBuilder& deadline(uint64_t ns) { req_.deadline_ns = ns; return *this; }
+    UnwindRequestBuilder& deadline(uint64_t cycles) { req_.deadline_cycles = cycles; return *this; }
 
     UnwindRequestBuilder& original_path(int16_t start, int16_t mid, int16_t end) {
         req_.original_path[0] = start;

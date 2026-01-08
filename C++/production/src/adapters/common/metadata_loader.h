@@ -24,7 +24,6 @@
 #include "parsing/simdjson_helpers.h"
 #include "utils/logger.h"
 #include "core/config/params.h"
-#include <nlohmann/json.hpp>
 #include <unordered_set>
 #include <vector>
 #include <string>
@@ -41,15 +40,6 @@ namespace metadata {
 // Note: always_inline removed - init-time only
 inline double parse_double_field(simdjson::dom::element& item, const char* key) {
     return fast_json::dom_get_double_str(item, key);
-}
-
-// Parse double from nlohmann::json string field
-// Note: always_inline removed - init-time only, uses std::stod()
-inline double parse_double_field(const nlohmann::json& item, const char* key) {
-    if (item.contains(key)) {
-        return std::stod(item[key].get<std::string>());
-    }
-    return 0.0;
 }
 
 // =============================================================================

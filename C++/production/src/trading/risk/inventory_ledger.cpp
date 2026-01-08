@@ -14,13 +14,14 @@
 #include "registry/instrument_registry.h"
 #include "risk/risk_controller.h"
 #include "utils/logger.h"
+#include "utils/ticks.h"
 
 typedef struct inventory_entry_t {
     char currency[params::buffers::CURRENCY_BUFFER_SIZE];
     double baseline_total;
     double delta;
-    uint64_t last_balance_ns;
-    uint64_t last_event_ns;
+    uint64_t last_balance_cycles;
+    uint64_t last_event_cycles;
     int valid;
 } inventory_entry_t;
 
@@ -38,11 +39,11 @@ static inventory_ledger_config_t g_cfg = {
     .max_abs_diff = params::risk::MAX_ABS_DIFF,
     .max_rel_diff = params::risk::MAX_REL_DIFF,
     .persist_path = nullptr,
-    .persist_interval_ns = 0
+    .persist_interval_cycles = 0
 };
 static std::string g_persist_path;
-static uint64_t g_persist_interval_ns = 0;
-static std::atomic<uint64_t> g_last_persist_ns{0};
+static uint64_t g_persist_interval_cycles = 0;
+static std::atomic<uint64_t> g_last_persist_cycles{0};
 static std::atomic<uint64_t> g_dirty_seq{0};
 static std::atomic<uint64_t> g_last_persist_seq{0};
 
@@ -122,12 +123,12 @@ void inventory_ledger_init(const inventory_ledger_config_t* cfg)
         g_cfg.max_abs_diff = params::risk::MAX_ABS_DIFF;
         g_cfg.max_rel_diff = params::risk::MAX_REL_DIFF;
         g_cfg.persist_path = nullptr;
-        g_cfg.persist_interval_ns = 0;
+        g_cfg.persist_interval_cycles = 0;
     }
 
     g_persist_path = (g_cfg.persist_path && g_cfg.persist_path[0]) ? g_cfg.persist_path : "";
-    g_persist_interval_ns = g_cfg.persist_interval_ns;
-    g_last_persist_ns.store(0, std::memory_order_relaxed);
+    g_persist_interval_cycles = g_cfg.persist_interval_cycles;
+    g_last_persist_cycles.store(0, std::memory_order_relaxed);
     g_dirty_seq.store(0, std::memory_order_relaxed);
     g_last_persist_seq.store(0, std::memory_order_relaxed);
 
@@ -143,7 +144,7 @@ void inventory_ledger_init(const inventory_ledger_config_t* cfg)
     }
 }
 
-void inventory_ledger_on_balance(int venue_id, const char* currency, double total, uint64_t ts_ns)
+void inventory_ledger_on_balance(int venue_id, const char* currency, double total, uint64_t ts_cycles)
 {
     if (!currency || !(total >= 0.0))
         return;
@@ -155,7 +156,7 @@ void inventory_ledger_on_balance(int venue_id, const char* currency, double tota
     if (!e)
         return;
 
-    if (e->last_balance_ns != 0) {
+    if (e->last_balance_cycles != 0) {
         double expected = e->baseline_total + e->delta;
         double diff = total - expected;
         double abs_diff = fabs(diff);
@@ -171,14 +172,14 @@ void inventory_ledger_on_balance(int venue_id, const char* currency, double tota
 
     e->baseline_total = total;
     e->delta = 0.0;
-    e->last_balance_ns = ts_ns;
+    e->last_balance_cycles = ts_cycles;
     e->valid = 1;
     mark_dirty();
 }
 
 void inventory_ledger_on_fill(int venue_id, const char* symbol, int8_t side,
                               double fill_qty, double fill_price, double commission,
-                              uint64_t ts_ns)
+                              uint64_t ts_cycles)
 {
     if (!symbol || !(fill_qty > 0.0) || !(fill_price > 0.0))
         return;
@@ -207,7 +208,7 @@ void inventory_ledger_on_fill(int venue_id, const char* symbol, int8_t side,
     inventory_entry_t* quote_entry = get_or_create_entry(v, quote);
     if (base_entry) {
         base_entry->delta += base_delta;
-        base_entry->last_event_ns = ts_ns;
+        base_entry->last_event_cycles = ts_cycles;
         base_entry->valid = 1;
     }
     if (quote_entry) {
@@ -216,7 +217,7 @@ void inventory_ledger_on_fill(int venue_id, const char* symbol, int8_t side,
             // Commission asset is unknown in events; assume quote currency for safety.
             quote_entry->delta -= commission;
         }
-        quote_entry->last_event_ns = ts_ns;
+        quote_entry->last_event_cycles = ts_cycles;
         quote_entry->valid = 1;
     }
     mark_dirty();
@@ -276,8 +277,8 @@ int inventory_ledger_load(const char* path)
                 continue;
             e->baseline_total = baseline;
             e->delta = delta;
-            e->last_balance_ns = (uint64_t)last_balance;
-            e->last_event_ns = (uint64_t)last_event;
+            e->last_balance_cycles = (uint64_t)last_balance;
+            e->last_event_cycles = (uint64_t)last_event;
             e->valid = valid ? 1 : 0;
             count++;
         }
@@ -312,7 +313,7 @@ int inventory_ledger_flush(const char* path)
     }
 
     fprintf(f, "#inventory_ledger_v1\n");
-    fprintf(f, "venue_id,currency,baseline_total,delta,last_balance_ns,last_event_ns,valid\n");
+    fprintf(f, "venue_id,currency,baseline_total,delta,last_balance_cycles,last_event_cycles,valid\n");
 
     size_t count = 0;
     {
@@ -330,8 +331,8 @@ int inventory_ledger_flush(const char* path)
                         e.currency,
                         e.baseline_total,
                         e.delta,
-                        (unsigned long long)e.last_balance_ns,
-                        (unsigned long long)e.last_event_ns,
+                        (unsigned long long)e.last_balance_cycles,
+                        (unsigned long long)e.last_event_cycles,
                         e.valid ? 1 : 0);
                 count++;
             }
@@ -356,22 +357,22 @@ int inventory_ledger_flush(const char* path)
     return 1;
 }
 
-void inventory_ledger_maybe_flush(uint64_t now_ns)
+void inventory_ledger_maybe_flush(uint64_t now_cycles)
 {
-    if (g_persist_interval_ns == 0 || g_persist_path.empty())
+    if (g_persist_interval_cycles == 0 || g_persist_path.empty())
         return;
     uint64_t seq = g_dirty_seq.load(std::memory_order_acquire);
     uint64_t last_seq = g_last_persist_seq.load(std::memory_order_relaxed);
     if (seq == last_seq)
         return;
-    uint64_t last = g_last_persist_ns.load(std::memory_order_relaxed);
-    if (last != 0 && now_ns - last < g_persist_interval_ns)
+    uint64_t last = g_last_persist_cycles.load(std::memory_order_relaxed);
+    if (last != 0 && now_cycles - last < g_persist_interval_cycles)
         return;
     if (inventory_ledger_flush(nullptr)) {
         uint64_t seq_after = g_dirty_seq.load(std::memory_order_relaxed);
         if (seq_after == seq) {
             g_last_persist_seq.store(seq_after, std::memory_order_relaxed);
-            g_last_persist_ns.store(now_ns, std::memory_order_relaxed);
+            g_last_persist_cycles.store(now_cycles, std::memory_order_relaxed);
         }
     }
 }

@@ -3,16 +3,13 @@
 
 #include "coinbase_adapter.h"
 #include "http/http_client.h"
-#include "parsing/json_helpers.h"
 #include "http/http_helpers.h"
+#include "parsing/fast_parser.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 #include "utils/units.h"
 #include "core/config/params.h"
-#include <nlohmann/json.hpp>
 #include <unordered_set>
-
-using json = nlohmann::json;
 
 namespace adapter {
 
@@ -59,64 +56,68 @@ void CoinbaseAdapter::load_exchange_info(const std::vector<std::string>& symbols
     }
     decay_backoff();
 
-    try {
-        auto j = json::parse(resp.body);
+    auto& parser = fast_json::get_dom_parser();
+    simdjson::padded_string padded(resp.body);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc)) {
+        log_event("coinbase", "products_parse_error", "invalid json");
+        return;
+    }
 
-        // Build set of wanted symbols (converted to Coinbase format)
-        std::unordered_set<std::string> wanted;
-        for (const auto& sym : symbols) {
-            wanted.insert(symbol_to_venue(sym));
+    // Build set of wanted symbols (converted to Coinbase format)
+    std::unordered_set<std::string> wanted;
+    for (const auto& sym : symbols) {
+        wanted.insert(symbol_to_venue(sym));
+    }
+
+    simdjson::dom::array products;
+    if (doc["products"].get_array().get(products)) {
+        if (doc.get_array().get(products)) {
+            log_event("coinbase", "products_parse_error", "missing products array");
+            return;
         }
+    }
 
-        // Parse products array (response shape can vary)
-        json products_array;
-        if (j.contains("products")) {
-            products_array = j["products"];
-        } else if (j.is_array()) {
-            products_array = j;
-        }
-
-        std::lock_guard<std::mutex> lock(state_.meta_mtx);
-        size_t found = 0;
-        for (const auto& product : products_array) {
-            std::string product_id;
-            if (product.contains("product_id")) {
-                product_id = product["product_id"].get<std::string>();
-            } else if (product.contains("id")) {
-                product_id = product["id"].get<std::string>();
-            }
-
-            if (product_id.empty()) continue;
-
-            // Check if this is a product we want
-            if (!wanted.empty() && wanted.find(product_id) == wanted.end()) continue;
-
-            CommonState::InstrumentMeta m;
-
-            // Parse trading constraints
-            if (product.contains("base_min_size"))
-                m.min_qty = std::stod(product["base_min_size"].get<std::string>());
-            if (product.contains("base_max_size"))
-                m.max_qty = std::stod(product["base_max_size"].get<std::string>());
-            if (product.contains("base_increment"))
-                m.lot_step = std::stod(product["base_increment"].get<std::string>());
-            if (product.contains("quote_increment"))
-                m.price_tick = std::stod(product["quote_increment"].get<std::string>());
-
-            state_.meta[product_id] = m;
-            found++;
-        }
-
-        log_event("coinbase", "metadata_loaded", "n=%zu wanted=%zu", found, wanted.size());
-
-        // Warn about missing products
-        for (const auto& w : wanted) {
-            if (state_.meta.find(w) == state_.meta.end()) {
-                log_event("coinbase", "product_not_found", "%s", w.c_str());
+    std::lock_guard<std::mutex> lock(state_.meta_mtx);
+    size_t found = 0;
+    for (simdjson::dom::element product : products) {
+        std::string_view product_id_sv;
+        if (product["product_id"].get_string().get(product_id_sv)) {
+            if (product["id"].get_string().get(product_id_sv)) {
+                continue;
             }
         }
-    } catch (const std::exception& e) {
-        log_event("coinbase", "products_parse_error", "%s", e.what());
+        if (product_id_sv.empty()) continue;
+
+        std::string product_id(product_id_sv);
+        if (!wanted.empty() && wanted.find(product_id) == wanted.end()) continue;
+
+        CommonState::InstrumentMeta m;
+
+        simdjson::dom::element field;
+        if (!product["base_min_size"].get(field)) {
+            m.min_qty = fast_json::get_double(field);
+        }
+        if (!product["base_max_size"].get(field)) {
+            m.max_qty = fast_json::get_double(field);
+        }
+        if (!product["base_increment"].get(field)) {
+            m.lot_step = fast_json::get_double(field);
+        }
+        if (!product["quote_increment"].get(field)) {
+            m.price_tick = fast_json::get_double(field);
+        }
+
+        state_.meta[product_id] = m;
+        found++;
+    }
+
+    log_event("coinbase", "metadata_loaded", "n=%zu wanted=%zu", found, wanted.size());
+
+    for (const auto& w : wanted) {
+        if (state_.meta.find(w) == state_.meta.end()) {
+            log_event("coinbase", "product_not_found", "%s", w.c_str());
+        }
     }
 }
 
@@ -159,21 +160,25 @@ void CoinbaseAdapter::load_trading_fees() {
         return;
     }
 
-    try {
-        auto j = json::parse(resp.body);
-        if (j.contains("fee_tier")) {
-            auto& tier = j["fee_tier"];
-            if (tier.contains("taker_fee_rate")) {
-                double rate = std::stod(tier["taker_fee_rate"].get<std::string>());
-                state_.taker_fee_bps = rate * BPS_SCALE;
-            }
-            if (tier.contains("maker_fee_rate")) {
-                double rate = std::stod(tier["maker_fee_rate"].get<std::string>());
-                state_.maker_fee_bps = rate * BPS_SCALE;
-            }
+    auto& parser = fast_json::get_dom_parser();
+    simdjson::padded_string padded(resp.body);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc)) {
+        log_event("coinbase", "fees_parse_error", "invalid json");
+        return;
+    }
+
+    simdjson::dom::element tier;
+    if (!doc["fee_tier"].get(tier)) {
+        simdjson::dom::element field;
+        if (!tier["taker_fee_rate"].get(field)) {
+            double rate = fast_json::get_double(field);
+            state_.taker_fee_bps = rate * BPS_SCALE;
         }
-    } catch (const std::exception& e) {
-        log_event("coinbase", "fees_parse_error", "%s", e.what());
+        if (!tier["maker_fee_rate"].get(field)) {
+            double rate = fast_json::get_double(field);
+            state_.maker_fee_bps = rate * BPS_SCALE;
+        }
     }
     if (state_.taker_fee_bps > 0.0) {
         log_event("coinbase", "fees_loaded", "taker=%.1f maker=%.1f bps (CDP)",
@@ -199,20 +204,36 @@ int64_t CoinbaseAdapter::fetch_server_time_ms() {
     }
     uint64_t t1 = timer::wall_ms();
 
-    try {
-        auto j = json::parse(resp.body);
-        int64_t server_ms = 0;
+    auto& parser = fast_json::get_dom_parser();
+    simdjson::padded_string padded(resp.body);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc)) {
+        return 0;
+    }
 
-        if (j.contains("epochMillis")) {
-            server_ms = std::stoll(j["epochMillis"].get<std::string>());
-        } else if (j.contains("epochSeconds")) {
-            server_ms = std::stoll(j["epochSeconds"].get<std::string>()) * params::timing::MS_PER_SEC;
+    int64_t server_ms = 0;
+    simdjson::dom::element field;
+    if (!doc["epochMillis"].get(field)) {
+        if (field.get_int64().get(server_ms)) {
+            std::string_view sv;
+            if (!field.get_string().get(sv)) {
+                fast_parse::parse_int64(sv, server_ms);
+            }
         }
+    } else if (!doc["epochSeconds"].get(field)) {
+        int64_t server_sec = 0;
+        if (field.get_int64().get(server_sec)) {
+            std::string_view sv;
+            if (!field.get_string().get(sv)) {
+                fast_parse::parse_int64(sv, server_sec);
+            }
+        }
+        server_ms = server_sec * params::timing::MS_PER_SEC;
+    }
 
-        if (server_ms > 0) {
-            return server_ms + (int64_t)(t1 - t0) / 2;
-        }
-    } catch (...) {}
+    if (server_ms > 0) {
+        return server_ms + (int64_t)(t1 - t0) / 2;
+    }
     return 0;
 }
 

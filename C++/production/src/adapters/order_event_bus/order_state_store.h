@@ -10,6 +10,7 @@
 
 #include "order_event_types.h"
 #include "infra/tsc_timer.h"
+#include "utils/ticks.h"
 #include "core/config/params.h"
 #include <array>
 #include <cstring>
@@ -79,11 +80,11 @@ struct alignas(params::tuning::CACHE_LINE) OrderState {
     double avg_price{0.0};
     double commission{0.0};
 
-    // Timestamps (nanoseconds)
-    int64_t submit_time_ns{0};
-    int64_t ack_time_ns{0};
-    int64_t last_fill_time_ns{0};
-    int64_t complete_time_ns{0};
+    // Timestamps (cycles)
+    int64_t submit_time_cycles{0};
+    int64_t ack_time_cycles{0};
+    int64_t last_fill_time_cycles{0};
+    int64_t complete_time_cycles{0};
 
     // Methods
     bool is_active() const { return status != OrderStatus::EMPTY && !is_terminal(status); }
@@ -158,7 +159,7 @@ public:
         state->original_qty = qty;
         state->remaining_qty = qty;
         state->status = OrderStatus::PENDING;
-        state->submit_time_ns = tsc_cycles();
+        state->submit_time_cycles = tsc_cycles();
         stores_[venue_id].active_count++;
 
         return state;
@@ -190,13 +191,13 @@ public:
         }
 
         // Apply event
-        int64_t now = ev.ts_local > 0 ? static_cast<int64_t>(tsc_to_ns_fast(static_cast<uint64_t>(ev.ts_local))) : mono_ns_fast();
+        int64_t now = (ev.ts_local_cycles > 0) ? ev.ts_local_cycles : static_cast<int64_t>(ticks_now_cycles());
 
         switch (ev.type) {
             case EventType::ACKED:
                 if (state->status == OrderStatus::PENDING) {
                     state->status = OrderStatus::ACKED;
-                    state->ack_time_ns = now;
+                    state->ack_time_cycles = now;
                     copy_str(ev.venue_order_id, state->venue_order_id, sizeof(state->venue_order_id));
                 }
                 break;
@@ -207,7 +208,7 @@ public:
                 state->remaining_qty = ev.remaining_qty > 0 ? ev.remaining_qty : (state->original_qty - ev.filled_qty);
                 state->avg_price = ev.avg_price;
                 state->commission += ev.commission;
-                state->last_fill_time_ns = now;
+                state->last_fill_time_cycles = now;
                 break;
 
             case EventType::FILLED:
@@ -216,8 +217,8 @@ public:
                 state->remaining_qty = 0.0;
                 state->avg_price = ev.avg_price;
                 state->commission += ev.commission;
-                state->last_fill_time_ns = now;
-                state->complete_time_ns = now;
+                state->last_fill_time_cycles = now;
+                state->complete_time_cycles = now;
                 stores_[ev.venue_id].active_count--;
                 break;
 
@@ -228,32 +229,32 @@ public:
                 state->remaining_qty = 0.0;
                 state->avg_price = ev.avg_price;
                 state->commission += ev.commission;
-                state->complete_time_ns = now;
+                state->complete_time_cycles = now;
                 stores_[ev.venue_id].active_count--;
                 break;
 
             case EventType::REJECTED:
                 state->status = OrderStatus::REJECTED;
                 state->error_code = ev.error_code;
-                state->complete_time_ns = now;
+                state->complete_time_cycles = now;
                 stores_[ev.venue_id].active_count--;
                 break;
 
             case EventType::CANCELED:
                 state->status = OrderStatus::CANCELED;
-                state->complete_time_ns = now;
+                state->complete_time_cycles = now;
                 stores_[ev.venue_id].active_count--;
                 break;
 
             case EventType::EXPIRED:
                 state->status = OrderStatus::EXPIRED;
-                state->complete_time_ns = now;
+                state->complete_time_cycles = now;
                 stores_[ev.venue_id].active_count--;
                 break;
 
             case EventType::TIMEOUT:
                 state->status = OrderStatus::TIMEOUT;
-                state->complete_time_ns = now;
+                state->complete_time_cycles = now;
                 stores_[ev.venue_id].active_count--;
                 break;
 
@@ -261,7 +262,7 @@ public:
                 // Self-trade prevention triggered (Binance)
                 state->status = OrderStatus::EXPIRED;
                 state->error_code = -2;  // STP indicator
-                state->complete_time_ns = now;
+                state->complete_time_cycles = now;
                 stores_[ev.venue_id].active_count--;
                 break;
 

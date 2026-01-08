@@ -10,10 +10,12 @@
  */
 
 #include "execution/order_executor.h"
+#include "execution/order_executor_usockets_adapter.h"
 #include "logging/order_journal.h"
 #include "utils/ticks.h"
 #include "utils/math_utils.h"
 #include "core/config/params.h"
+#include "utils/logger.h"
 
 #include <cstdio>
 #include <cstring>
@@ -68,7 +70,7 @@ static order_handle_t* pool_acquire_handle() noexcept {
             // Reset fields
             h->venue_order = nullptr;
             h->valid_qty = 0.0;
-            h->submit_ns = 0;
+            h->submit_cycles = 0;
             h->from_heap = false;  // Pool-allocated
             std::memset(&h->request, 0, sizeof(h->request));
             // Reset event-driven signal fields
@@ -226,192 +228,9 @@ static inline double calc_directional_slippage_bps(double expected, double actua
 // =============================================================================
 
 order_result_t order_execute(const order_request_t* req) {
-    order_result_t result = {};  // Zero-init, no memset needed
-
-    // 1. Validate request parameters (fast early-out with branch hints)
-    if (!req) [[unlikely]] {
-        result.rc = ORDER_ERR_INVALID_REQ;
-        result.error_msg = "NULL request";
-        return result;
-    }
-
-    if (!req->venue) [[unlikely]] {
-        result.rc = ORDER_ERR_INVALID_REQ;
-        result.error_msg = "NULL venue";
-        return result;
-    }
-
-    if (!req->symbol || !req->symbol[0]) [[unlikely]] {
-        result.rc = ORDER_ERR_INVALID_REQ;
-        result.error_msg = "Empty symbol";
-        return result;
-    }
-
-    if (!req->side || !req->side[0]) [[unlikely]] {
-        result.rc = ORDER_ERR_INVALID_REQ;
-        result.error_msg = "Empty side";
-        return result;
-    }
-
-    if (!(req->qty > 0.0)) [[unlikely]] {
-        result.rc = ORDER_ERR_INVALID_REQ;
-        result.error_msg = "Invalid quantity";
-        return result;
-    }
-
-    // 2. LOT_SIZE rounding (if step_size provided)
-    double valid_qty = round_qty_down(req->qty, req->step_size);
-    if (req->step_size > 0.0 && !(valid_qty > 0.0)) {
-        result.rc = ORDER_ERR_QTY_ZERO;
-        result.error_msg = "Quantity rounds to zero";
-        return result;
-    }
-    result.valid_qty = valid_qty;
-
-    // 3. MIN_NOTIONAL check
-    // For MARKET orders, use plan_price since req->price is not set
-    double check_price = (req->type == ORDER_TYPE_MARKET) ? req->plan_price : req->price;
-    if (req->min_notional > 0.0 && check_price > 0.0) {
-        double notional = valid_qty * check_price;
-        if (notional < req->min_notional) {
-            result.rc = ORDER_ERR_MIN_NOTIONAL;
-            result.error_msg = "Below minimum notional";
-            return result;
-        }
-    }
-
-    order_journal_log_submit(req, valid_qty, false);
-    auto log_result = [&]() {
-        order_journal_log_result(req, &result, valid_qty, false);
-    };
-
-    // 4. Place order based on type
-    g_orders_sent.fetch_add(1, std::memory_order_relaxed);
-    uint64_t t0 = ticks_now_ns();
-    int rc = 0;
-
-    switch (req->type) {
-        case ORDER_TYPE_MARKET:
-            if (req->venue->place_market) {
-                rc = req->venue->place_market(req->venue, req->symbol, req->side,
-                                               valid_qty, &result.fill);
-            } else {
-                result.rc = ORDER_ERR_VENUE_FAIL;
-                result.error_msg = "Venue does not support market orders";
-                g_orders_failed.fetch_add(1, std::memory_order_relaxed);
-                log_result();
-                return result;
-            }
-            break;
-
-        case ORDER_TYPE_LIMIT:
-            if (req->venue->place_limit) {
-                venue_order_t order = {};
-                rc = req->venue->place_limit(req->venue, req->symbol, req->side,
-                                              valid_qty, req->price, &order);
-                // Convert order to fill (limit may not fill immediately)
-                if (rc == 0) {
-                    // Use safe_copy_str helper (cleaner, same perf)
-                    safe_copy_str(result.fill.order_id, sizeof(result.fill.order_id), order.order_id);
-                    safe_copy_str(result.fill.symbol, sizeof(result.fill.symbol), order.symbol);
-                    safe_copy_str(result.fill.side, sizeof(result.fill.side), order.side);
-                    result.fill.price = order.avg_price;
-                    result.fill.size = order.filled;
-                    result.fill.venue_id = order.venue_id;
-                }
-            } else {
-                result.rc = ORDER_ERR_VENUE_FAIL;
-                result.error_msg = "Venue does not support limit orders";
-                g_orders_failed.fetch_add(1, std::memory_order_relaxed);
-                log_result();
-                return result;
-            }
-            break;
-
-        case ORDER_TYPE_IOC:
-            if (req->venue->place_ioc) {
-                rc = req->venue->place_ioc(req->venue, req->symbol, req->side,
-                                            valid_qty, req->price, &result.fill);
-            } else {
-                result.rc = ORDER_ERR_VENUE_FAIL;
-                result.error_msg = "Venue does not support IOC orders";
-                g_orders_failed.fetch_add(1, std::memory_order_relaxed);
-                log_result();
-                return result;
-            }
-            break;
-
-        case ORDER_TYPE_FOK:
-            if (req->venue->place_fok) {
-                rc = req->venue->place_fok(req->venue, req->symbol, req->side,
-                                            valid_qty, req->price, &result.fill);
-            } else {
-                result.rc = ORDER_ERR_VENUE_FAIL;
-                result.error_msg = "Venue does not support FOK orders";
-                g_orders_failed.fetch_add(1, std::memory_order_relaxed);
-                log_result();
-                return result;
-            }
-            break;
-
-        default:
-            result.rc = ORDER_ERR_INVALID_REQ;
-            result.error_msg = "Unknown order type";
-            g_orders_failed.fetch_add(1, std::memory_order_relaxed);
-            log_result();
-            return result;
-    }
-
-    // 5. Calculate RTT
-    uint64_t t1 = ticks_now_ns();
-    result.rtt_ms = (double)(t1 - t0) / params::timing::NS_TO_MS_DIVISOR;
-    g_last_rtt_us.store((double)(t1 - t0) / params::timing::NS_TO_US_DIVISOR, std::memory_order_relaxed);
-    record_rtt_sample(result.rtt_ms);
-
-    // 6. Check venue result
-    if (rc != 0) {
-        result.rc = ORDER_ERR_VENUE_FAIL;
-        result.error_msg = "Venue rejected order";
-        g_orders_failed.fetch_add(1, std::memory_order_relaxed);
-        log_result();
-        return result;
-    }
-
-    // 7. Verify we got a valid fill (checks NaN/Inf and positive values)
-    if (!fill_valid_strict(result.fill.price, result.fill.size)) {
-        result.rc = ORDER_ERR_NO_FILL;
-        result.error_msg = "No valid fill received (NaN/Inf or non-positive)";
-        g_orders_failed.fetch_add(1, std::memory_order_relaxed);
-        log_result();
-        return result;
-    }
-
-    // 8. Calculate directional slippage (if plan_price provided)
-    // Positive slippage = unfavorable for trader (paid more on buy, received less on sell)
-    if (req->plan_price > 0.0) {
-        result.slip_bps = calc_directional_slippage_bps(req->plan_price, result.fill.price, req->side);
-
-        // 9. Check slippage against max allowed (if specified)
-        // IMPORTANT: Order is already placed at this point!
-        // We still mark success but set slip_bps so caller can decide to unwind
-        if (req->max_slip_bps > 0.0 && result.slip_bps > req->max_slip_bps) {
-            result.rc = ORDER_ERR_SLIPPAGE;
-            result.error_msg = "Slippage exceeded (order placed, may need unwind)";
-            // Note: Count as failed for stats, but fill data is valid
-            g_orders_failed.fetch_add(1, std::memory_order_relaxed);
-            log_result();
-            return result;
-        }
-    }
-
-    // Success
-    result.rc = ORDER_OK;
-    result.error_msg = nullptr;
-    g_orders_filled.fetch_add(1, std::memory_order_relaxed);
-
-    log_result();
-    return result;
+    return order_execute_usockets(req);
 }
+
 
 // =============================================================================
 // Convenience Functions
@@ -527,8 +346,9 @@ static void on_venue_order_complete(async_order_t* venue_order, void* ctx_ptr) {
     order_result_t result = {};
     result.valid_qty = ctx->handle->valid_qty;
 
-    uint64_t now = ticks_now_ns();
-    result.rtt_ms = static_cast<double>(now - ctx->handle->submit_ns) / params::timing::NS_TO_MS_DIVISOR;
+    uint64_t now = ticks_now_cycles();
+    uint64_t rtt_cycles = now - ctx->handle->submit_cycles;
+    result.rtt_ms = ticks_cycles_to_ms_f(rtt_cycles);
     record_rtt_sample(result.rtt_ms);
 
     if (async_order_status_load(venue_order) == ASYNC_ORDER_FILLED) [[likely]] {
@@ -594,110 +414,16 @@ order_handle_t* order_execute_async(
     order_async_cb cb,
     void* user
 ) {
+    (void)cb;
+    (void)user;
     g_last_error = nullptr;
-
-    // Validate request (same as sync path)
-    if (!req) {
-        g_last_error = "NULL request";
-        return nullptr;
+    order_handle_t* handle = order_execute_async_usockets(req);
+    if (!handle) {
+        g_last_error = order_execute_usockets_last_error();
     }
-
-    if (!req->venue) {
-        g_last_error = "NULL venue";
-        return nullptr;
-    }
-
-    if (!req->symbol || !req->symbol[0]) {
-        g_last_error = "Empty symbol";
-        return nullptr;
-    }
-
-    if (!req->side || !req->side[0]) {
-        g_last_error = "Empty side";
-        return nullptr;
-    }
-
-    if (!(req->qty > 0.0)) {
-        g_last_error = "Invalid quantity";
-        return nullptr;
-    }
-
-    // Check if venue supports async
-    if (!req->venue->place_market_async) {
-        g_last_error = "Venue does not support async orders";
-        return nullptr;
-    }
-
-    // LOT_SIZE rounding
-    double valid_qty = req->qty;
-    if (req->step_size > 0.0) {
-        valid_qty = round_qty_down(req->qty, req->step_size);
-        if (!(valid_qty > 0.0)) {
-            g_last_error = "Quantity rounds to zero";
-            return nullptr;
-        }
-    }
-
-    // MIN_NOTIONAL check
-    double check_price = (req->type == ORDER_TYPE_MARKET) ? req->plan_price : req->price;
-    if (req->min_notional > 0.0 && check_price > 0.0) {
-        double notional = valid_qty * check_price;
-        if (notional < req->min_notional) {
-            g_last_error = "Below minimum notional";
-            return nullptr;
-        }
-    }
-
-    // Create handle from pool (eliminates heap allocation overhead)
-    order_handle_t* handle = pool_acquire_handle();
-    handle->request = *req;  // Copy request for later slippage calc
-    handle->valid_qty = valid_qty;
-    handle->submit_ns = ticks_now_ns();
-
-    // Create async context (from pool to avoid heap allocation)
-    auto* ctx = ctx_pool_acquire();
-    ctx->handle = handle;
-    ctx->callback = cb;
-    ctx->user = user;
-    ctx->request = *req;
-
-    // Submit to venue
-    g_orders_sent.fetch_add(1, std::memory_order_relaxed);
-
-    async_order_t* venue_order = nullptr;
-    switch (req->type) {
-        case ORDER_TYPE_MARKET:
-            venue_order = req->venue->place_market_async(
-                req->venue, req->symbol, req->side, valid_qty,
-                on_venue_order_complete, ctx);
-            break;
-
-        case ORDER_TYPE_IOC:
-            venue_order = req->venue->place_ioc_async(
-                req->venue, req->symbol, req->side, valid_qty, req->price,
-                on_venue_order_complete, ctx);
-            break;
-
-        default:
-            g_last_error = "Order type not supported for async";
-            ctx_pool_release(ctx);
-            pool_release_handle(handle);
-            return nullptr;
-    }
-
-    if (!venue_order) {
-        g_last_error = "Venue rejected async order";
-        g_orders_failed.fetch_add(1, std::memory_order_relaxed);
-        ctx_pool_release(ctx);
-        pool_release_handle(handle);
-        return nullptr;
-    }
-
-    order_journal_log_submit(req, valid_qty, true);
-
-    handle->venue_order = venue_order;
     return handle;
 }
+
 
 int order_poll_async(order_handle_t* handle) {
     if (!handle || !handle->venue_order) return ASYNC_ORDER_ERROR;
@@ -716,8 +442,8 @@ order_result_t order_await(order_handle_t* handle, uint32_t timeout_ms) {
     // Adaptive wait: tight spin initially, then exponential backoff
     // Phase 1: ~1-5µs tight spin with PAUSE (catches sub-10µs responses)
     // Phase 2: Exponential backoff 10µs → 100µs → 1ms (efficient for slower responses)
-    uint64_t start = ticks_now_ns();
-    uint64_t timeout_ns = static_cast<uint64_t>(timeout_ms) * params::timing::NS_PER_MS;
+    uint64_t start = ticks_now_cycles();
+    uint64_t timeout_cycles = timeout_ms > 0 ? ticks_ms_to_cycles(timeout_ms) : 0;
 
     // Phase 1: Tight spin with PAUSE instruction (~50 iterations = ~1-2µs)
     for (int i = 0; i < params::tuning::ORDER_EXECUTOR_TIGHT_SPINS; ++i) {
@@ -736,7 +462,7 @@ order_result_t order_await(order_handle_t* handle, uint32_t timeout_ms) {
     {
         int spin_count = 0;
         while (async_order_status_load(handle->venue_order) == ASYNC_ORDER_PENDING) {
-            if (timeout_ms > 0 && (ticks_now_ns() - start) > timeout_ns) {
+            if (timeout_ms > 0 && (ticks_now_cycles() - start) > timeout_cycles) {
                 result.rc = ORDER_ERR_TIMEOUT;
                 result.error_msg = "Async order timeout";
                 return result;
@@ -776,7 +502,8 @@ done:
 
     // Build result
     result.valid_qty = handle->valid_qty;
-    result.rtt_ms = static_cast<double>(handle->venue_order->complete_time_ns - handle->submit_ns) / params::timing::NS_TO_MS_DIVISOR;
+    uint64_t rtt_cycles = handle->venue_order->complete_time_cycles - handle->submit_cycles;
+    result.rtt_ms = ticks_cycles_to_ms_f(rtt_cycles);
     record_rtt_sample(result.rtt_ms);
 
     const int final_status = async_order_status_load(handle->venue_order);

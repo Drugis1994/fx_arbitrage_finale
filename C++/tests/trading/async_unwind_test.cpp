@@ -68,8 +68,8 @@ static async_order_t* fake_place_market_async(venue_stream_t* self, const char* 
     async_order_t* order = new async_order_t{};
     order->id = st->next_order_id.fetch_add(1, std::memory_order_relaxed);
     order->venue_id = self->venue_id;
-    order->submit_time_ns = ticks_now_ns();
-    order->complete_time_ns = order->submit_time_ns + 1000000ULL;
+    order->submit_time_cycles = ticks_now_cycles();
+    order->complete_time_cycles = order->submit_time_cycles + ticks_ns_to_cycles(1000000ULL);
     order->fill.price = 0.0005;  // price doesn't need to be realistic for the test
     if (call_num == 1 && !st->partial_on_first) {
         order->fill.size = size;
@@ -123,6 +123,7 @@ static void init_fake_venue(FakeVenueState* st, int venue_id) {
 int main() {
     TEST_HEADER("Async Unwind Test (Partial Fill)");
     TestResults results;
+    (void)tsc_init();
 
     const int venue_id = 1;
     const char* instruments[] = {"USD/BTC", "BTC/ETH", "ETH/USD"};
@@ -151,12 +152,13 @@ int main() {
     int eth = runtime_get_ccy_index(rt, "ETH");
 
     // Push both directions so exit planning and runtime_venue_best succeed.
-    runtime_push_tick_by_indices(rt, usd, btc, venue_id, 0.0005, 0.0006, 0);
-    runtime_push_tick_by_indices(rt, btc, usd, venue_id, 2000.0, 2100.0, 0);
-    runtime_push_tick_by_indices(rt, btc, eth, venue_id, 15.0, 16.0, 0);
-    runtime_push_tick_by_indices(rt, eth, btc, venue_id, 0.06, 0.07, 0);
-    runtime_push_tick_by_indices(rt, eth, usd, venue_id, 2000.0, 2010.0, 0);
-    runtime_push_tick_by_indices(rt, usd, eth, venue_id, 0.00049, 0.0005, 0);
+    uint64_t now_cycles = ticks_now_cycles();
+    runtime_push_tick_by_indices(rt, usd, btc, venue_id, 0.0005, 0.0006, now_cycles);
+    runtime_push_tick_by_indices(rt, btc, usd, venue_id, 2000.0, 2100.0, now_cycles);
+    runtime_push_tick_by_indices(rt, btc, eth, venue_id, 15.0, 16.0, now_cycles);
+    runtime_push_tick_by_indices(rt, eth, btc, venue_id, 0.06, 0.07, now_cycles);
+    runtime_push_tick_by_indices(rt, eth, usd, venue_id, 2000.0, 2010.0, now_cycles);
+    runtime_push_tick_by_indices(rt, usd, eth, venue_id, 0.00049, 0.0005, now_cycles);
 
     FakeVenueState venue{};
     init_fake_venue(&venue, venue_id);
@@ -180,7 +182,7 @@ int main() {
             return;
         }
 
-        uint64_t now = ticks_now_ns();
+        uint64_t now = ticks_now_cycles();
         balance_cache_update(venue_id, "USD", 100000.0, 0.0, now);
         balance_cache_update(venue_id, "BTC", 100000.0, 0.0, now);
         balance_cache_update(venue_id, "ETH", 100000.0, 0.0, now);

@@ -83,8 +83,7 @@ bool async_get_bid_checked(TradingBot *bot, int from_idx, int to_idx, double *ou
     uint64_t ts = 0;
     if (!runtime_venue_best(bot->rt, bot->venue_id, from_idx, to_idx, &bid, &ask, &ts))
         return false;
-    double age_ms = 0.0;
-    if (is_quote_stale(ts, ticks_now_ns(), bot->cfg.max_snap_age_ms, &age_ms))
+    if (is_quote_stale(ts, ticks_now_cycles(), bot->timing.max_snap_age_cycles, nullptr))
         return false;
     if (!(bid > 0.0))
         return false;
@@ -156,19 +155,19 @@ bool reserve_balance_for_leg(const TradingBot *bot,
     if (!(reserve_amt > 0.0)) [[unlikely]]
         return false;
 
-    balance_cache_config_t bcfg = balance_cache_get_config();
     double free = 0.0, total = 0.0;
-    uint64_t age_ns = 0;
-    if (!balance_cache_get_with_age(bot->venue_id, ccy, &free, &total, &age_ns)) {
+    uint64_t age_cycles = 0;
+    if (!balance_cache_get_with_age(bot->venue_id, ccy, &free, &total, &age_cycles)) {
         log_warn("trading", "balance_missing", "v%d: no balance cache for %s",
                  bot->venue_id, ccy);
         balance_cache_force_refetch(bot->venue_id);
         return false;
     }
-    if (bcfg.stale_threshold_ns > 0 && age_ns > bcfg.stale_threshold_ns) {
+    uint64_t stale_cycles = balance_cache_stale_threshold_cycles();
+    if (stale_cycles > 0 && age_cycles > stale_cycles) {
         log_warn("trading", "balance_stale", "v%d: %s balance stale (%.1fms > %.1fms)",
                  bot->venue_id, ccy,
-                 (double)age_ns / params::timing::NS_TO_MS_DIVISOR, (double)bcfg.stale_threshold_ns / params::timing::NS_TO_MS_DIVISOR);
+                 ticks_cycles_to_ms_f(age_cycles), ticks_cycles_to_ms_f(stale_cycles));
         balance_cache_force_refetch(bot->venue_id);
         return false;
     }
@@ -241,17 +240,26 @@ bool estimate_start_usd(TradingBot *bot, double amount, double *out_usd) {
 
     double best = 0.0;
 
-    // Direct conversion: START -> USD stable
+    // Direct conversion: START -> USD stable (filter -> compact)
+    double direct_bid[params::buffers::USD_TARGETS_MAX];
+    int n_direct = 0;
     for (int i = 0; i < n_targets; ++i) {
         double bid = 0.0;
         if (!async_get_bid_checked(bot, bot->start_idx, target_idx[i], &bid))
             continue;
-        double est = amount * bid;
+        direct_bid[n_direct] = bid;
+        ++n_direct;
+    }
+    for (int i = 0; i < n_direct; ++i) {
+        double est = amount * direct_bid[i];
         if (est > best)
             best = est;
     }
 
-    // Two-hop conversion: START -> MID -> USD stable
+    // Two-hop conversion: START -> MID -> USD stable (filter -> compact)
+    int mid_idx_buf[params::buffers::MAX_CURRENCIES];
+    double mid_bid[params::buffers::MAX_CURRENCIES];
+    int n_mid = 0;
     int n_ccy = runtime_ccy_count(bot->rt);
     for (int mid_idx = 0; mid_idx < n_ccy; ++mid_idx) {
         if (mid_idx == bot->start_idx)
@@ -261,6 +269,15 @@ bool estimate_start_usd(TradingBot *bot, double amount, double *out_usd) {
             continue;
         if (!(bid1 > 0.0))
             continue;
+        mid_idx_buf[n_mid] = mid_idx;
+        mid_bid[n_mid] = bid1;
+        ++n_mid;
+    }
+    for (int mi = 0; mi < n_mid; ++mi) {
+        int mid_idx = mid_idx_buf[mi];
+        double bid1 = mid_bid[mi];
+        double hop_bid[params::buffers::USD_TARGETS_MAX];
+        int n_hop = 0;
         for (int i = 0; i < n_targets; ++i) {
             int to_idx = target_idx[i];
             if (to_idx == mid_idx)
@@ -268,7 +285,11 @@ bool estimate_start_usd(TradingBot *bot, double amount, double *out_usd) {
             double bid2 = 0.0;
             if (!async_get_bid_checked(bot, mid_idx, to_idx, &bid2))
                 continue;
-            double est = amount * bid1 * bid2;
+            hop_bid[n_hop] = bid2;
+            ++n_hop;
+        }
+        for (int i = 0; i < n_hop; ++i) {
+            double est = amount * bid1 * hop_bid[i];
             if (est > best)
                 best = est;
         }
@@ -301,7 +322,7 @@ void emit_trade_log(const TradingBot *bot, trade_log_type_t type,
 
     trade_log_event_t ev{};
     ev.type = type;
-    ev.ts_ns = ticks_now_ns();
+    ev.ts_cycles = ticks_now_cycles();
     ev.venue_id = bot->venue_id;
     ev.route_id = route_id;
     ev.is_async = is_async ? 1 : 0;
@@ -357,18 +378,22 @@ int fetch_depth_snapshot(const TradingBot *bot, const char *instrument, int inve
         return 0;
 
     if (n_bids > out->max_bids) [[unlikely]] {
-        fprintf(stderr, "trading_bot: WARNING depth overflow bids %zu -> %zu\n", n_bids, out->max_bids);
+        if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+            fprintf(stderr, "trading_bot: WARNING depth overflow bids %zu -> %zu\n", n_bids, out->max_bids);
+        }
         n_bids = out->max_bids;
     }
     if (n_asks > out->max_asks) [[unlikely]] {
-        fprintf(stderr, "trading_bot: WARNING depth overflow asks %zu -> %zu\n", n_asks, out->max_asks);
+        if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+            fprintf(stderr, "trading_bot: WARNING depth overflow asks %zu -> %zu\n", n_asks, out->max_asks);
+        }
         n_asks = out->max_asks;
     }
 
     out->n_bids = n_bids;
     out->n_asks = n_asks;
     out->ready = (n_bids > 0 && n_asks > 0) ? 1 : 0;
-    out->ts_ns = ticks_now_ns();
+    out->ts_cycles = ticks_now_cycles();
 
     size_t len = strlen(instrument);
     size_t copy_len = len < sizeof(out->pair) - 1 ? len : sizeof(out->pair) - 1;

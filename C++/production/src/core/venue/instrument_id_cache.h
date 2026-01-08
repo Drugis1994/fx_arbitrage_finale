@@ -12,6 +12,7 @@
  */
 
 #include <cstdint>
+#include <limits>
 #include <atomic>
 #include "core/engine/engine.h"  // ENGINE_MAX_VENUES
 #include "config/params.h"
@@ -25,8 +26,8 @@ static constexpr int MAX_CCY = params::buffers::PAIR_ARB_MAX_CCY;  // Maximum cu
 /**
  * Global instrument_id cache.
  *
- * Storage: [venue_id][i0][j0] = instrument_id
- * Size: ~16 venues * 256 ccys * 256 ccys * 4 bytes = 4MB
+ * Storage: [venue_id][i0][j0] = (generation, instrument_id)
+ * Size: ~16 venues * 256 ccys * 256 ccys * 8 bytes = 8MB
  *
  * Lock-free: single writer per (venue, pair), many readers.
  * Uses relaxed atomics for store/load (no ordering dependency).
@@ -34,9 +35,11 @@ static constexpr int MAX_CCY = params::buffers::PAIR_ARB_MAX_CCY;  // Maximum cu
 struct alignas(params::tuning::CACHE_LINE * 2) InstrumentIdCache {
     // -1 means not cached
     static constexpr int32_t NOT_CACHED = -1;
+    static constexpr uint64_t NOT_CACHED_VAL = std::numeric_limits<uint64_t>::max();
 
-    // 3D array: [venue][base_ccy][quote_ccy] -> instrument_id
-    std::atomic<int32_t> ids[MAX_VENUES][MAX_CCY][MAX_CCY];
+    // 3D array: [venue][base_ccy][quote_ccy] -> packed (generation, instrument_id)
+    std::atomic<uint64_t> ids[MAX_VENUES][MAX_CCY][MAX_CCY];
+    std::atomic<uint32_t> generations[MAX_VENUES];
 
     // Statistics
     alignas(params::tuning::CACHE_LINE) std::atomic<uint64_t> hits{0};
@@ -48,15 +51,21 @@ struct alignas(params::tuning::CACHE_LINE * 2) InstrumentIdCache {
      */
     void init() noexcept {
         for (int v = 0; v < MAX_VENUES; ++v) {
+            generations[v].store(0, std::memory_order_relaxed);
             for (int i = 0; i < MAX_CCY; ++i) {
                 for (int j = 0; j < MAX_CCY; ++j) {
-                    ids[v][i][j].store(NOT_CACHED, std::memory_order_relaxed);
+                    ids[v][i][j].store(NOT_CACHED_VAL, std::memory_order_relaxed);
                 }
             }
         }
         hits.store(0, std::memory_order_relaxed);
         misses.store(0, std::memory_order_relaxed);
         updates.store(0, std::memory_order_relaxed);
+    }
+
+    void bump_generation(int venue_id) noexcept {
+        if (venue_id < 0 || venue_id >= MAX_VENUES) [[unlikely]] return;
+        generations[venue_id].fetch_add(1, std::memory_order_relaxed);
     }
 
     /**
@@ -72,11 +81,15 @@ struct alignas(params::tuning::CACHE_LINE * 2) InstrumentIdCache {
     void store(int venue_id, int i0, int j0, int32_t id) noexcept {
         if (venue_id < 0 || venue_id >= MAX_VENUES) [[unlikely]] return;
         if (i0 < 0 || i0 >= MAX_CCY || j0 < 0 || j0 >= MAX_CCY) [[unlikely]] return;
+        if (id < 0) [[unlikely]] return;
+
+        uint32_t gen = generations[venue_id].load(std::memory_order_relaxed);
+        uint64_t packed = (static_cast<uint64_t>(gen) << 32) | static_cast<uint32_t>(id);
 
         // Only update if different (reduces cache line invalidation)
         auto& slot = ids[venue_id][i0][j0];
-        if (slot.load(std::memory_order_relaxed) != id) {
-            slot.store(id, std::memory_order_relaxed);
+        if (slot.load(std::memory_order_relaxed) != packed) {
+            slot.store(packed, std::memory_order_relaxed);
             updates.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -95,7 +108,14 @@ struct alignas(params::tuning::CACHE_LINE * 2) InstrumentIdCache {
         if (venue_id < 0 || venue_id >= MAX_VENUES) [[unlikely]] return NOT_CACHED;
         if (i0 < 0 || i0 >= MAX_CCY || j0 < 0 || j0 >= MAX_CCY) [[unlikely]] return NOT_CACHED;
 
-        return ids[venue_id][i0][j0].load(std::memory_order_relaxed);
+        uint64_t packed = ids[venue_id][i0][j0].load(std::memory_order_relaxed);
+        if (packed == NOT_CACHED_VAL) return NOT_CACHED;
+
+        uint32_t gen = static_cast<uint32_t>(packed >> 32);
+        if (gen != generations[venue_id].load(std::memory_order_relaxed)) {
+            return NOT_CACHED;
+        }
+        return static_cast<int32_t>(packed & 0xFFFFFFFFu);
     }
 
     /**
@@ -118,6 +138,10 @@ inline InstrumentIdCache g_instrument_id_cache;
 // Convenience functions
 inline void instrument_id_cache_init() {
     g_instrument_id_cache.init();
+}
+
+inline void instrument_id_cache_bump_generation(int venue_id) {
+    g_instrument_id_cache.bump_generation(venue_id);
 }
 
 [[gnu::always_inline, gnu::hot]]

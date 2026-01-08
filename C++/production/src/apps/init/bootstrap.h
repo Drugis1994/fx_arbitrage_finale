@@ -34,12 +34,11 @@ bool init_balance_infrastructure(const AppConfig& cfg);
 // Health & Metrics
 // =============================================================================
 
-// Initialize health checker and metrics exporter
-// n_venues: number of venues for health monitoring
-void init_health_metrics(size_t n_venues);
+// Initialize health checker and metrics exporter using config venue order
+void init_health_metrics(const AppConfig& cfg);
 
 // Register standard metrics with the exporter
-void register_standard_metrics();
+void register_standard_metrics(const std::vector<VenueCtx>& venues);
 
 // Start metrics HTTP server
 // Returns true on success

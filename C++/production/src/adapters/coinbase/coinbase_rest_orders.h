@@ -54,7 +54,7 @@ struct CoinbasePendingAsyncOrder {
     std::string side;
     double ref_price{0.0};
     double qty{0.0};
-    uint64_t deadline_ns{0};
+    uint64_t deadline_cycles{0};
 };
 
 struct CoinbaseRestOrderResponse {

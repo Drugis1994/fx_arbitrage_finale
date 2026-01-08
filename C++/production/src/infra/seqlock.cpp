@@ -2,18 +2,15 @@
 #include "core/config/params.h"
 
 void seqlock_write_begin(seqlock_t *lock) {
-    // Increment sequence to odd number (write in progress)
-    // Use release barrier - ensures all prior stores complete before sequence update
-    // OPTIMIZATION: Single atomic RMW (fetch_add) instead of load+store (2 ops)
-    // Reduces false sharing window and cache coherency traffic
-    lock->sequence.fetch_add(1, std::memory_order_release);
+    // Increment local writer counter and publish odd sequence (write in progress)
+    // OPTIMIZATION: Avoid atomic RMW by keeping a writer-owned counter
+    lock->write_seq += 2;
+    lock->sequence.store(lock->write_seq - 1, std::memory_order_release);
 }
 
 void seqlock_write_end(seqlock_t *lock) {
-    // Increment sequence to even number (write complete)
-    // Use release barrier - makes all writes visible to readers
-    // OPTIMIZATION: Single atomic RMW instead of load+store
-    lock->sequence.fetch_add(1, std::memory_order_release);
+    // Publish even sequence (write complete)
+    lock->sequence.store(lock->write_seq, std::memory_order_release);
 }
 
 uint64_t seqlock_read_begin(const seqlock_t *lock) {

@@ -5,6 +5,7 @@
 #include "health_check.h"
 #include "metrics.h"
 #include "utils/timer.h"
+#include "utils/ticks.h"
 #include "config/params.h"
 
 #include <cstdio>
@@ -26,8 +27,8 @@
 
 struct venue_health {
     std::atomic<bool> connected;
-    std::atomic<uint64_t> last_quote_ns;
-    std::atomic<uint64_t> last_heartbeat_ns;
+    std::atomic<uint64_t> last_quote_cycles;
+    std::atomic<uint64_t> last_heartbeat_cycles;
     char name[params::buffers::PAIR_STR_SIZE];
 };
 
@@ -39,6 +40,9 @@ struct circuit_breaker_window {
 
 struct health_checker {
     health_checker_config_t cfg;
+    uint64_t quote_stale_threshold_cycles;
+    uint64_t heartbeat_stale_threshold_cycles;
+    uint64_t circuit_breaker_window_cycles;
 
     // Venue health
     venue_health venues[HEALTH_MAX_VENUES];
@@ -54,7 +58,7 @@ struct health_checker {
     std::atomic<int> recovery_status;
 
     // Initialization timestamp
-    uint64_t start_ns;
+    uint64_t start_cycles;
 };
 
 // =============================================================================
@@ -101,6 +105,9 @@ health_checker_t* health_checker_create(const health_checker_config_t* cfg) {
     } else {
         checker->cfg = health_checker_config_default();
     }
+    checker->quote_stale_threshold_cycles = ticks_ns_to_cycles(checker->cfg.quote_stale_threshold_ns);
+    checker->heartbeat_stale_threshold_cycles = ticks_ns_to_cycles(checker->cfg.heartbeat_stale_threshold_ns);
+    checker->circuit_breaker_window_cycles = ticks_ns_to_cycles(checker->cfg.circuit_breaker_window_ns);
 
     checker->n_venues = checker->cfg.n_venues;
     if (checker->n_venues > HEALTH_MAX_VENUES) {
@@ -110,8 +117,8 @@ health_checker_t* health_checker_create(const health_checker_config_t* cfg) {
     // Initialize venues
     for (size_t i = 0; i < checker->n_venues; i++) {
         checker->venues[i].connected.store(false, std::memory_order_relaxed);
-        checker->venues[i].last_quote_ns.store(0, std::memory_order_relaxed);
-        checker->venues[i].last_heartbeat_ns.store(0, std::memory_order_relaxed);
+        checker->venues[i].last_quote_cycles.store(0, std::memory_order_relaxed);
+        checker->venues[i].last_heartbeat_cycles.store(0, std::memory_order_relaxed);
 
         const char* name = (checker->cfg.venue_names && checker->cfg.venue_names[i])
                            ? checker->cfg.venue_names[i]
@@ -126,7 +133,7 @@ health_checker_t* health_checker_create(const health_checker_config_t* cfg) {
     // Initialize state
     checker->state_store_healthy.store(true, std::memory_order_relaxed);
     checker->recovery_status.store(0, std::memory_order_relaxed);
-    checker->start_ns = timer::mono_ns();
+    checker->start_cycles = ticks_now_cycles();
 
     fprintf(stderr, "[health_check] Created with %zu venues\n", checker->n_venues);
     return checker;
@@ -177,19 +184,24 @@ void health_checker_set_venue_connected(health_checker_t* checker,
     if (!checker || venue_id < 0 || (size_t)venue_id >= checker->n_venues) return;
     checker->venues[venue_id].connected.store(connected, std::memory_order_relaxed);
 
-    // Update metrics
-    auto* venue = metrics_venue(venue_id);
-    venue->connected.store(connected ? 1 : 0, std::memory_order_relaxed);
+    // Update aggregate connected venue gauge
+    int connected_count = 0;
+    for (size_t i = 0; i < checker->n_venues; ++i) {
+        if (checker->venues[i].connected.load(std::memory_order_relaxed)) {
+            ++connected_count;
+        }
+    }
+    metrics::set_connected_venues(connected_count);
 }
 
 void health_checker_record_quote(health_checker_t* checker, int venue_id) {
     if (!checker || venue_id < 0 || (size_t)venue_id >= checker->n_venues) return;
-    checker->venues[venue_id].last_quote_ns.store(timer::mono_ns(), std::memory_order_relaxed);
+    checker->venues[venue_id].last_quote_cycles.store(ticks_now_cycles(), std::memory_order_relaxed);
 }
 
 void health_checker_record_heartbeat(health_checker_t* checker, int venue_id) {
     if (!checker || venue_id < 0 || (size_t)venue_id >= checker->n_venues) return;
-    checker->venues[venue_id].last_heartbeat_ns.store(timer::mono_ns(), std::memory_order_relaxed);
+    checker->venues[venue_id].last_heartbeat_cycles.store(ticks_now_cycles(), std::memory_order_relaxed);
 }
 
 void health_checker_record_circuit_breaker_trip(health_checker_t* checker) {
@@ -197,7 +209,7 @@ void health_checker_record_circuit_breaker_trip(health_checker_t* checker) {
 
     auto& window = checker->cb_window;
     size_t head = window.head.fetch_add(1, std::memory_order_relaxed) % params::health::CB_RING_BUFFER_SIZE;
-    window.trip_timestamps[head].store(timer::mono_ns(), std::memory_order_relaxed);
+    window.trip_timestamps[head].store(ticks_now_cycles(), std::memory_order_relaxed);
     window.count.fetch_add(1, std::memory_order_relaxed);
 
     // Also update metrics
@@ -240,10 +252,11 @@ uint64_t health_checker_ns_since_quote(health_checker_t* checker, int venue_id) 
     if (!checker || venue_id < 0 || (size_t)venue_id >= checker->n_venues) {
         return UINT64_MAX;
     }
-    uint64_t last = checker->venues[venue_id].last_quote_ns.load(std::memory_order_relaxed);
+    uint64_t last = checker->venues[venue_id].last_quote_cycles.load(std::memory_order_relaxed);
     if (last == 0) return UINT64_MAX;
-    uint64_t now = timer::mono_ns();
-    return (now > last) ? (now - last) : 0;
+    uint64_t now = ticks_now_cycles();
+    if (now <= last) return 0;
+    return tsc_to_ns(now - last);
 }
 
 health_status_t health_checker_status(health_checker_t* checker) {
@@ -293,8 +306,12 @@ size_t health_checker_report(health_checker_t* checker, char* out_json, size_t c
 
     health_status_t overall = health_checker_status(checker);
 
+    uint64_t now_cycles = ticks_now_cycles();
+    uint64_t uptime_ns = (now_cycles > checker->start_cycles)
+        ? tsc_to_ns(now_cycles - checker->start_cycles)
+        : 0;
     APPEND("{\"status\":\"%s\",\"uptime_ns\":%" PRIu64 ",\"checks\":{",
-           health_status_name(overall), timer::mono_ns() - checker->start_ns);
+           health_status_name(overall), uptime_ns);
 
     // Venues
     APPEND("\"venues\":{\"connected\":%d,\"total\":%zu,\"details\":[",
@@ -335,7 +352,7 @@ size_t health_checker_report(health_checker_t* checker, char* out_json, size_t c
 
 void health_check_venues(void* ctx, health_result_t* result) {
     auto* checker = static_cast<health_checker_t*>(ctx);
-    result->last_check_ns = timer::mono_ns();
+    result->last_check_cycles = ticks_now_cycles();
 
     if (!checker) {
         result->status = HEALTH_UNHEALTHY;
@@ -363,7 +380,7 @@ void health_check_venues(void* ctx, health_result_t* result) {
 
 void health_check_data_freshness(void* ctx, health_result_t* result) {
     auto* checker = static_cast<health_checker_t*>(ctx);
-    result->last_check_ns = timer::mono_ns();
+    result->last_check_cycles = ticks_now_cycles();
 
     if (!checker) {
         result->status = HEALTH_UNHEALTHY;
@@ -371,8 +388,8 @@ void health_check_data_freshness(void* ctx, health_result_t* result) {
         return;
     }
 
-    uint64_t now = timer::mono_ns();
-    uint64_t threshold = checker->cfg.quote_stale_threshold_ns;
+    uint64_t now = ticks_now_cycles();
+    uint64_t threshold = checker->quote_stale_threshold_cycles;
     int fresh_count = 0;
     int stale_count = 0;
     int connected_count = 0;
@@ -383,10 +400,10 @@ void health_check_data_freshness(void* ctx, health_result_t* result) {
         }
         connected_count++;
 
-        uint64_t last = checker->venues[i].last_quote_ns.load(std::memory_order_relaxed);
+        uint64_t last = checker->venues[i].last_quote_cycles.load(std::memory_order_relaxed);
         if (last == 0) {
             stale_count++;
-        } else if (now - last > threshold) {
+        } else if (now >= last && now - last > threshold) {
             stale_count++;
         } else {
             fresh_count++;
@@ -413,7 +430,7 @@ void health_check_data_freshness(void* ctx, health_result_t* result) {
 
 void health_check_circuit_breaker(void* ctx, health_result_t* result) {
     auto* checker = static_cast<health_checker_t*>(ctx);
-    result->last_check_ns = timer::mono_ns();
+    result->last_check_cycles = ticks_now_cycles();
 
     if (!checker) {
         result->status = HEALTH_UNHEALTHY;
@@ -422,8 +439,8 @@ void health_check_circuit_breaker(void* ctx, health_result_t* result) {
     }
 
     // Count trips in window
-    uint64_t now = timer::mono_ns();
-    uint64_t window = checker->cfg.circuit_breaker_window_ns;
+    uint64_t now = ticks_now_cycles();
+    uint64_t window = checker->circuit_breaker_window_cycles;
     size_t recent_trips = 0;
 
     auto& cb_window = checker->cb_window;
@@ -460,7 +477,7 @@ void health_check_circuit_breaker(void* ctx, health_result_t* result) {
 
 void health_check_state_store(void* ctx, health_result_t* result) {
     auto* checker = static_cast<health_checker_t*>(ctx);
-    result->last_check_ns = timer::mono_ns();
+    result->last_check_cycles = ticks_now_cycles();
 
     if (!checker) {
         result->status = HEALTH_UNHEALTHY;
@@ -491,7 +508,7 @@ void health_check_state_store(void* ctx, health_result_t* result) {
 
 void health_check_memory(void* ctx, health_result_t* result) {
     auto* checker = static_cast<health_checker_t*>(ctx);
-    result->last_check_ns = timer::mono_ns();
+    result->last_check_cycles = ticks_now_cycles();
 
     if (!checker) {
         result->status = HEALTH_OK;
@@ -534,7 +551,7 @@ void health_check_memory(void* ctx, health_result_t* result) {
 
 void health_check_recovery(void* ctx, health_result_t* result) {
     auto* checker = static_cast<health_checker_t*>(ctx);
-    result->last_check_ns = timer::mono_ns();
+    result->last_check_cycles = ticks_now_cycles();
 
     if (!checker) {
         result->status = HEALTH_OK;

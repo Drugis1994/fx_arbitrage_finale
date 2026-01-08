@@ -51,6 +51,11 @@ public:
         return true;
     }
 
+    void reset() {
+        head_.store(0, std::memory_order_relaxed);
+        tail_.store(0, std::memory_order_relaxed);
+    }
+
     size_t head() const { return head_.load(std::memory_order_acquire); }
     size_t tail() const { return tail_.load(std::memory_order_acquire); }
     static constexpr size_t capacity() { return N; }

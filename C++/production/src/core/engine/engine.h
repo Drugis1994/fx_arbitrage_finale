@@ -30,7 +30,7 @@ extern "C"
     // requires that only ONE thread calls engine_push_tick at any time.
     // Multiple producers will cause data corruption.
     // Returns: 1 on success, 0 if queue is full (tick dropped)
-    int engine_push_tick(engine_t *e, int i_1b, int j_1b, int venue_id, double bid, double ask, uint64_t ts_ns);
+    int engine_push_tick(engine_t *e, int i_1b, int j_1b, int venue_id, double bid, double ask, tick_time_t ts_cycles);
 
     // Pop results (non-blocking): returns 1 if popped, else 0
     // THREADING: SINGLE-CONSUMER only. The underlying SPSC ring buffer
@@ -84,9 +84,9 @@ extern "C"
     // enabled: true to enable, false to disable
     void engine_set_single_venue_mode(engine_t *e, int venue_id, bool enabled);
 
-    // Set stale data threshold in nanoseconds (default: 1ms = 1000000ns)
+    // Set stale data threshold in cycles (use ticks_ns_to_cycles())
     // Results with any leg older than this are counted in stats.stale_ticks_seen
-    void engine_set_stale_threshold_ns(engine_t *e, uint64_t threshold_ns);
+    void engine_set_stale_threshold_cycles(engine_t *e, tick_time_t threshold_cycles);
 
     // ============================================================
     // SYNCHRONOUS (INLINE) EVALUATION API - Sub-microsecond latency
@@ -99,7 +99,7 @@ extern "C"
     //
     // i_1b, j_1b: 1-based currency indices for the tick
     // bid, ask: price quotes
-    // ts_ns: optional timestamp (0 to use current time)
+    // ts_cycles: timestamp in cycles (must be non-zero; caller should pass ticks_now_cycles())
     // out: pre-allocated result buffer
     // cap: capacity of result buffer
     // out_n: number of results written
@@ -107,7 +107,7 @@ extern "C"
     // Returns: 1 on success, 0 on failure
     // ============================================================
     int engine_eval_tick_sync(engine_t *e, int i_1b, int j_1b, int venue_id,
-                              double bid, double ask, uint64_t ts_ns,
+                              double bid, double ask, tick_time_t ts_cycles,
                               result_t *out, size_t cap, size_t *out_n);
 
 #ifdef __cplusplus

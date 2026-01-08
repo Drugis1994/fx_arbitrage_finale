@@ -29,10 +29,10 @@ namespace md {
 //   adapter.init_quote(quote, sym, entry);
 //   quote.bid = bid; quote.bid_size = bid_size;
 //   quote.ask = ask; quote.ask_size = ask_size;
-//   quote.ts_local = tsc_cycles();
+//   quote.ts_local_cycles = tsc_cycles();
 //   adapter.state_.cb_quote(&quote, adapter.state_.cb_quote_user);
 
-// Timestamp batching: pass ts_ns=0 to call mono_ns() internally, or pass pre-computed timestamp
+// Timestamp batching: pass ts_cycles=0 to use local cycles internally, or pass pre-computed cycles timestamp
 template<typename Adapter>
 [[gnu::always_inline]]
 inline void emit_quote(Adapter& adapter,
@@ -40,7 +40,7 @@ inline void emit_quote(Adapter& adapter,
                        const SymbolEntry* entry,
                        double bid, double bid_size,
                        double ask, double ask_size,
-                       uint64_t ts_ns = 0) {
+                       uint64_t ts_cycles = 0) {
     auto& state = adapter.get_state();
     if (!state.cb_quote) [[unlikely]] return;
 
@@ -51,7 +51,7 @@ inline void emit_quote(Adapter& adapter,
     quote.bid_size = bid_size;
     quote.ask = ask;
     quote.ask_size = ask_size;
-    quote.ts_local = ts_ns ? ts_ns : tsc_cycles();
+    quote.ts_local_cycles = ts_cycles ? ts_cycles : tsc_cycles();
     state.cb_quote(&quote, state.cb_quote_user);
 }
 
@@ -63,8 +63,8 @@ inline void emit_quote(Adapter& adapter,
                        const SymbolEntry* entry,
                        double bid, double bid_size,
                        double ask, double ask_size,
-                       uint64_t ts_ns = 0) {
-    emit_quote(adapter, std::string_view(symbol), entry, bid, bid_size, ask, ask_size, ts_ns);
+                       uint64_t ts_cycles = 0) {
+    emit_quote(adapter, std::string_view(symbol), entry, bid, bid_size, ask, ask_size, ts_cycles);
 }
 
 // =============================================================================
@@ -76,17 +76,17 @@ inline void emit_quote(Adapter& adapter,
 //   trade.price = price;
 //   trade.size = size;
 //   trade.is_buy = is_buy ? 1 : 0;
-//   trade.ts_local = tsc_cycles();
+//   trade.ts_local_cycles = tsc_cycles();
 //   adapter.state_.cb_trade(&trade, adapter.state_.cb_trade_user);
 
-// Timestamp batching: pass ts_ns=0 to call mono_ns() internally, or pass pre-computed timestamp
+// Timestamp batching: pass ts_cycles=0 to use local cycles internally, or pass pre-computed cycles timestamp
 template<typename Adapter>
 [[gnu::always_inline]]
 inline void emit_trade(Adapter& adapter,
                        std::string_view symbol,
                        const SymbolEntry* entry,
                        double price, double size, bool is_buy,
-                       uint64_t ts_ns = 0) {
+                       uint64_t ts_cycles = 0) {
     auto& state = adapter.get_state();
     if (!state.cb_trade) [[unlikely]] return;
 
@@ -95,7 +95,7 @@ inline void emit_trade(Adapter& adapter,
     trade.price = price;
     trade.size = size;
     trade.is_buy = is_buy ? 1 : 0;
-    trade.ts_local = ts_ns ? ts_ns : tsc_cycles();
+    trade.ts_local_cycles = ts_cycles ? ts_cycles : tsc_cycles();
     state.cb_trade(&trade, state.cb_trade_user);
 }
 
@@ -106,8 +106,8 @@ inline void emit_trade(Adapter& adapter,
                        const std::string& symbol,
                        const SymbolEntry* entry,
                        double price, double size, bool is_buy,
-                       uint64_t ts_ns = 0) {
-    emit_trade(adapter, std::string_view(symbol), entry, price, size, is_buy, ts_ns);
+                       uint64_t ts_cycles = 0) {
+    emit_trade(adapter, std::string_view(symbol), entry, price, size, is_buy, ts_cycles);
 }
 
 // =============================================================================
@@ -121,18 +121,18 @@ inline void emit_trade(Adapter& adapter,
 //       quote.bid_size = updated.best_bid_size();
 //       quote.ask = updated.best_ask_price();
 //       quote.ask_size = updated.best_ask_size();
-//       quote.ts_local = tsc_cycles();
+//       quote.ts_local_cycles = tsc_cycles();
 //       adapter.state_.cb_quote(&quote, adapter.state_.cb_quote_user);
 //   }
 
-// Timestamp batching: pass ts_ns=0 to call mono_ns() internally, or pass pre-computed timestamp
+// Timestamp batching: pass ts_cycles=0 to use local cycles internally, or pass pre-computed timestamp
 template<typename Adapter, typename Book>
 [[gnu::always_inline]]
 inline bool emit_quote_from_book(Adapter& adapter,
                                  std::string_view symbol,
                                  const SymbolEntry* entry,
                                  const Book& book,
-                                 uint64_t ts_ns = 0) {
+                                 uint64_t ts_cycles = 0) {
     auto& state = adapter.get_state();
     if (!state.cb_quote) [[unlikely]] return false;
     if (!book.ready || book.bids_empty() || book.asks_empty()) [[unlikely]] return false;
@@ -144,7 +144,7 @@ inline bool emit_quote_from_book(Adapter& adapter,
     quote.bid_size = book.best_bid_size();
     quote.ask = book.best_ask_price();
     quote.ask_size = book.best_ask_size();
-    quote.ts_local = ts_ns ? ts_ns : tsc_cycles();
+    quote.ts_local_cycles = ts_cycles ? ts_cycles : tsc_cycles();
     state.cb_quote(&quote, state.cb_quote_user);
     return true;
 }
@@ -156,8 +156,8 @@ inline bool emit_quote_from_book(Adapter& adapter,
                                  const std::string& symbol,
                                  const SymbolEntry* entry,
                                  const Book& book,
-                                 uint64_t ts_ns = 0) {
-    return emit_quote_from_book(adapter, std::string_view(symbol), entry, book, ts_ns);
+                                 uint64_t ts_cycles = 0) {
+    return emit_quote_from_book(adapter, std::string_view(symbol), entry, book, ts_cycles);
 }
 
 }  // namespace md

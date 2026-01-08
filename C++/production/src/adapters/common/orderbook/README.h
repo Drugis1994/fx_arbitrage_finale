@@ -84,7 +84,7 @@
 //   - When you need std::map-like API with better cache performance
 //
 // FEATURES:
-//   - boost::flat_map: contiguous memory, 2-5x better cache perf
+//   - flat map: contiguous memory, 2-5x better cache perf
 //   - Drop-in replacement for std::map<double, double>
 //   - Pre-reserved capacity to avoid hot-path reallocations
 //

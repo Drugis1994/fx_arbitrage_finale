@@ -117,7 +117,7 @@ void metrics_reset(void) {
         g_venues[i].orders_rejected.store(0, std::memory_order_relaxed);
         g_venues[i].order_event_dropped.store(0, std::memory_order_relaxed);
         g_venues[i].connected.store(0, std::memory_order_relaxed);
-        g_venues[i].last_quote_ns.store(0, std::memory_order_relaxed);
+        g_venues[i].last_quote_cycles.store(0, std::memory_order_relaxed);
         g_venues[i].reconnect_count.store(0, std::memory_order_relaxed);
     }
 

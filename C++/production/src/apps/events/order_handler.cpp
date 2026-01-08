@@ -3,7 +3,10 @@
 #include "order_state.h"
 #include "balance_cache.h"
 #include "inventory_ledger.h"
+#include "health/metrics.h"
+#include "venue_id_mapper.h"
 #include "core/utils/timer.h"
+#include "utils/ticks.h"
 #include "trading/risk/balance_poller.h"
 
 namespace order_handler {
@@ -38,25 +41,6 @@ adapter::OrderEventType map_order_bus_type(order_bus::EventType type) {
     }
 }
 
-int order_bus_id_from_name(const std::string& name) {
-    if (name == "binance") return order_bus::VENUE_BINANCE;
-    if (name == "okx") return order_bus::VENUE_OKX;
-    if (name == "kraken") return order_bus::VENUE_KRAKEN;
-    if (name == "bybit") return order_bus::VENUE_BYBIT;
-    if (name == "coinbase") return order_bus::VENUE_COINBASE;
-    if (name == "gateio") return order_bus::VENUE_GATEIO;
-    if (name == "kucoin") return order_bus::VENUE_KUCOIN;
-    return -1;
-}
-
-int map_order_bus_venue_id(int venue_id) {
-    if (venue_id >= 0 && venue_id < order_bus::VENUE_COUNT) {
-        int mapped = g_order_bus_to_cfg_id[venue_id];
-        if (mapped >= 0) return mapped;
-    }
-    return venue_id;
-}
-
 void on_order_event_v2(const order_bus::OrderEvent& ev, void* user) {
     adapter::OrderEvent out{};
     out.venue_id = map_order_bus_venue_id(ev.venue_id);
@@ -72,8 +56,8 @@ void on_order_event_v2(const order_bus::OrderEvent& ev, void* user) {
     out.last_fill_price = ev.last_fill_price;
     out.commission = ev.commission;
     out.cumulative_quote = ev.cumulative_quote;
-    out.ts_ns_local = ev.ts_local > 0 ? static_cast<int64_t>(tsc_to_ns_fast(static_cast<uint64_t>(ev.ts_local))) : 0;
-    out.ts_ns_exchange = ev.ts_exchange;
+    out.ts_local_cycles = ev.ts_local_cycles > 0 ? static_cast<int64_t>(ev.ts_local_cycles) : 0;
+    out.ts_exchange_ns = ev.ts_exchange_ns;
     out.error_code = ev.error_code;
     on_order_event(out, user);
 }
@@ -85,16 +69,22 @@ void on_order_event(const adapter::OrderEvent& ev, void* user) {
     // Lock-protected stream state updates (DISCONNECT/RECONNECT are rare, lock is acceptable)
     switch (ev.type) {
         case adapter::OrderEventType::DISCONNECT:
-            { order_state::OrdersLockGuard lock; order_state::g_order_stream_state[ev.venue_id].last_disconnect_ns = ev.ts_ns_local; }
+            { order_state::OrdersLockGuard lock; order_state::g_order_stream_state[ev.venue_id].last_disconnect_cycles = ev.ts_local_cycles; }
             return;
         case adapter::OrderEventType::RECONNECT:
-            { order_state::OrdersLockGuard lock; order_state::g_order_stream_state[ev.venue_id].last_reconnect_ns = ev.ts_ns_local; }
+            { order_state::OrdersLockGuard lock; order_state::g_order_stream_state[ev.venue_id].last_reconnect_cycles = ev.ts_local_cycles; }
+            {
+                int metrics_id = VenueIdMapper::instance().to_order_bus_id(ev.venue_id);
+                if (metrics_id != VENUE_ID_INVALID) {
+                    metrics::inc_venue_reconnect(metrics_id);
+                }
+            }
             return;
         case adapter::OrderEventType::RESYNC_BEGIN:
-            { order_state::OrdersLockGuard lock; order_state::g_order_stream_state[ev.venue_id].last_resync_begin_ns = ev.ts_ns_local; }
+            { order_state::OrdersLockGuard lock; order_state::g_order_stream_state[ev.venue_id].last_resync_begin_cycles = ev.ts_local_cycles; }
             return;
         case adapter::OrderEventType::RESYNC_DONE:
-            { order_state::OrdersLockGuard lock; order_state::g_order_stream_state[ev.venue_id].last_resync_done_ns = ev.ts_ns_local; }
+            { order_state::OrdersLockGuard lock; order_state::g_order_stream_state[ev.venue_id].last_resync_done_cycles = ev.ts_local_cycles; }
             return;
         default:
             break;
@@ -144,7 +134,7 @@ void on_order_event(const adapter::OrderEvent& ev, void* user) {
             fill_px = ev.avg_price > 0.0 ? ev.avg_price : ev.last_fill_price;
         }
         if (delta_qty > 0.0 && fill_px > 0.0) {
-            uint64_t fill_ts = ev.ts_ns_local > 0 ? static_cast<uint64_t>(ev.ts_ns_local) : timer::mono_ns();
+            uint64_t fill_ts = ev.ts_local_cycles > 0 ? static_cast<uint64_t>(ev.ts_local_cycles) : ticks_now_cycles();
             inventory_ledger_on_fill(ev.venue_id, ev.symbol.c_str(), ev.side,
                                      delta_qty, fill_px, ev.commission, fill_ts);
         }
@@ -161,7 +151,7 @@ void on_order_event(const adapter::OrderEvent& ev, void* user) {
     }
 
     state->last_event = ev.type;
-    state->ts_ns_local = ev.ts_ns_local;
+    state->ts_local_cycles = ev.ts_local_cycles;
     state->venue_seq = ev.venue_seq;
     state->error_code = ev.error_code;
 
@@ -181,9 +171,16 @@ void on_order_event(const adapter::OrderEvent& ev, void* user) {
         state->last_fill_price = ev.last_fill_price;
     }
 
-    bool terminal = (ev.type == adapter::OrderEventType::FILLED ||
-                     ev.type == adapter::OrderEventType::CANCELED ||
-                     ev.type == adapter::OrderEventType::REJECTED);
+    bool terminal = false;
+    switch (ev.type) {
+        case adapter::OrderEventType::FILLED:
+        case adapter::OrderEventType::CANCELED:
+        case adapter::OrderEventType::REJECTED:
+            terminal = true;
+            break;
+        default:
+            break;
+    }
     if (terminal) {
         order_state::g_order_events_terminal.fetch_add(1, std::memory_order_relaxed);
         if (!state->client_order_id.empty()) {

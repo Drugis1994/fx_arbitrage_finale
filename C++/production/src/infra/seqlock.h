@@ -71,8 +71,9 @@
  */
 struct seqlock_t {
     alignas(params::tuning::CACHE_LINE) std::atomic<uint64_t> sequence;
+    uint64_t write_seq{0};  // Writer-owned counter (single-writer only)
 
-    seqlock_t() : sequence(0) {}
+    seqlock_t() : sequence(0), write_seq(0) {}
 };
 
 #else

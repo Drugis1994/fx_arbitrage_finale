@@ -72,7 +72,7 @@ typedef enum health_status {
 typedef struct health_result {
     health_status_t status;
     char message[params::health::HEALTH_MESSAGE_SIZE];  // Human-readable status message
-    uint64_t last_check_ns;    // Timestamp of last check
+    uint64_t last_check_cycles;    // Timestamp of last check (cycles)
 } health_result_t;
 
 /**
@@ -190,7 +190,7 @@ typedef struct metrics_exporter_stats {
     uint64_t connections_accepted; // Total connections accepted
     uint64_t connections_active;   // Currently active connections
     uint64_t bytes_sent;           // Total bytes sent
-    uint64_t last_request_ns;      // Timestamp of last request
+    uint64_t last_request_cycles;      // Timestamp of last request (cycles)
 } metrics_exporter_stats_t;
 
 void metrics_exporter_get_stats(

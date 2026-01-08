@@ -112,7 +112,7 @@ extern "C"
         exit_analysis_t from_mid;
         exit_analysis_t from_end;
         double max_exit_cost_bps;
-        uint64_t computed_ns;  // cycles
+        uint64_t computed_cycles;  // cycles
         int valid;
         int start_ccy, mid_ccy, end_ccy;  // stored for execute_exit
     } triangle_exits_t;
@@ -164,12 +164,12 @@ extern "C"
     double risk_ctx_exit_cost(risk_ctx *ctx, const triangle_exits_t *plan, int leg_completed);
 
     // --- Throttle ---
-    arb_error_t risk_ctx_can_trade_check(risk_ctx *ctx, uint64_t now_ns);  // cycles
-    void risk_ctx_mark_traded(risk_ctx *ctx, uint64_t now_ns);             // cycles
+    arb_error_t risk_ctx_can_trade_check(risk_ctx *ctx, uint64_t now_cycles);  // cycles
+    void risk_ctx_mark_traded(risk_ctx *ctx, uint64_t now_cycles);             // cycles
 
     // --- Combined Gate ---
-    arb_error_t risk_ctx_pre_execute_check(risk_ctx *ctx, int mid_ccy, int end_ccy, uint64_t now_ns, arb_error_info_t *out_info);  // cycles
-    bool risk_ctx_pre_execute(risk_ctx *ctx, int mid_ccy, int end_ccy, uint64_t now_ns);  // cycles
+    arb_error_t risk_ctx_pre_execute_check(risk_ctx *ctx, int mid_ccy, int end_ccy, uint64_t now_cycles, arb_error_info_t *out_info);  // cycles
+    bool risk_ctx_pre_execute(risk_ctx *ctx, int mid_ccy, int end_ccy, uint64_t now_cycles);  // cycles
 
     // --- Post-Leg Tracking ---
     void risk_ctx_post_leg(risk_ctx *ctx, int leg_num, uint64_t rtt_cycles, double slip_bps, bool success);

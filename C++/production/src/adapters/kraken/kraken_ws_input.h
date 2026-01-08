@@ -17,6 +17,11 @@ class KrakenAdapter;
 class KrakenWsIn {
 public:
     static void handle_message(KrakenAdapter& adapter, std::string_view msg);
+    static uint64_t resync_count();
+    static uint64_t checksum_ok();
+    static uint64_t checksum_fail();
+    static uint64_t checksum_seen();
+    static uint32_t truncation_depth();
 
 private:
     static void handle_event(KrakenAdapter& adapter, simdjson::dom::element& doc);

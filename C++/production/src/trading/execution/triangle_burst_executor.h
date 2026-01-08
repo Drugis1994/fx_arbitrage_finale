@@ -90,7 +90,7 @@ static_assert(sizeof(burst_leg_t) == 40, "burst_leg_t should be 40 bytes");
 typedef struct alignas(params::tuning::CACHE_LINE) burst_request_t {
     // Identifiers (cache line 1)
     uint64_t burst_id;                   // Unique burst identifier
-    uint64_t signal_ts_ns;               // Engine signal timestamp (mono_ns)
+    uint64_t signal_ts_cycles;               // Engine signal timestamp (cycles)
     int32_t venue_id;                    // Target venue for all legs
     int32_t route_id;                    // Engine route ID (for diagnostics)
 
@@ -142,8 +142,8 @@ typedef struct burst_leg_state_t {
     double filled_qty;                          // Cumulative filled quantity
     double avg_price;                           // Volume-weighted average price
     double commission;                          // Total commission paid
-    uint64_t ack_ts_ns;                         // Order ack timestamp
-    uint64_t fill_ts_ns;                        // Final fill timestamp
+    uint64_t ack_ts_cycles;                         // Order ack timestamp (cycles)
+    uint64_t fill_ts_cycles;                        // Final fill timestamp (cycles)
     uint8_t resolved;                           // 1 = terminal state reached
     uint8_t status;                             // order_bus::OrderStatus value
     uint8_t _pad[6];
@@ -162,10 +162,10 @@ typedef struct alignas(params::tuning::CACHE_LINE * 2) burst_state_t {
     int32_t route_id;
 
     // Timing
-    uint64_t signal_ts_ns;               // When engine detected opportunity
-    uint64_t sent_ts_ns;                 // When orders were sent
-    uint64_t first_fill_ts_ns;           // First fill received
-    uint64_t complete_ts_ns;             // Terminal state reached
+    uint64_t signal_ts_cycles;               // When engine detected opportunity (cycles)
+    uint64_t sent_ts_cycles;                 // When orders were sent (cycles)
+    uint64_t first_fill_ts_cycles;           // First fill received (cycles)
+    uint64_t complete_ts_cycles;             // Terminal state reached (cycles)
 
     // Status
     burst_status_t status;
@@ -207,7 +207,7 @@ typedef struct burst_config_t {
     int sender_core;                     // CPU core for sender thread (-1 = no pinning)
     int reconciler_core;                 // CPU core for reconciler thread (-1 = no pinning)
 
-    // Timeouts (nanoseconds)
+    // Timeouts (ns input; convert to cycles)
     uint64_t leg_timeout_ns;             // Per-leg timeout (default: 500ms)
     uint64_t burst_timeout_ns;           // Total burst timeout (default: 2s)
     uint64_t unwind_timeout_ns;          // Unwind order timeout (default: 1s)
@@ -354,7 +354,7 @@ typedef struct burst_stats_t {
     uint64_t request_queue_highwater;    // Max queue depth observed
     uint64_t completed_queue_drops;
 
-    // Latency stats (nanoseconds)
+    // Latency stats (cycles)
     uint64_t avg_signal_to_send_ns;      // Engine signal → orders sent
     uint64_t avg_send_to_first_fill_ns;  // Orders sent → first fill
     uint64_t avg_total_burst_ns;         // Signal → completion
@@ -493,7 +493,7 @@ class BurstRequestBuilder {
 public:
     BurstRequestBuilder() : req_{} {
         req_.burst_id = burst_next_id();
-        req_.signal_ts_ns = mono_ns_fast();
+        req_.signal_ts_cycles = tsc_cycles();
         req_.min_fill_ratio = params::risk::BURST_DEFAULT_MIN_FILL_RATIO;
     }
 

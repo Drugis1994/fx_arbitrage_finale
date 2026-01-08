@@ -156,8 +156,8 @@ namespace tuning {
     constexpr double RTT_BUCKET_THRESHOLDS_MS[] = {1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 500.0, 1e9};
 
     // HFT latency histogram bucket thresholds (nanoseconds)
-    // Buckets: <50ns, <100ns, <250ns, <500ns, <1µs, <5µs, <10µs, >=10µs
-    constexpr uint64_t LATENCY_BUCKET_THRESHOLDS_NS[] = {50, 100, 250, 500, 1000, 5000, 10000};
+    // Buckets: <50ns, <100ns, <250ns, <500ns, <1µs, <5µs, <1ms, >=1ms
+    constexpr uint64_t LATENCY_BUCKET_THRESHOLDS_NS[] = {50, 100, 250, 500, 1000, 5000, 1000000};
     constexpr int LATENCY_BUCKET_COUNT = 8;
 
     // Tick latency histogram buckets (nanoseconds) for metrics_exporter

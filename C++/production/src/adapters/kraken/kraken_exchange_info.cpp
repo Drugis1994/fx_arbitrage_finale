@@ -4,14 +4,12 @@
 #include "kraken_adapter.h"
 #include "http/http_client.h"
 #include "parsing/fast_format.h"
-#include "parsing/json_helpers.h"
+#include "parsing/fast_parser.h"
 #include "http/http_helpers.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 #include "registry/symbol_limits_registry.h"
 #include "core/config/params.h"
-
-using json = nlohmann::json;
 
 namespace adapter {
 
@@ -24,29 +22,43 @@ void KrakenAdapter::load_trading_fees() {
     std::string pub_url = state_.rest_url + "/0/public/AssetPairs?pair=XBTUSD";
     HttpResponse pub_resp;
     if (http_helpers::check_http_result(http_get(pub_url.c_str(), {}, pub_resp), pub_resp)) {
-        auto j = json_helpers::try_parse(pub_resp.body);
-        if (j && j->contains("result") && !(*j)["result"].empty()) {
-            for (auto& [pair, info] : (*j)["result"].items()) {
-                if (info.contains("fees") && info["fees"].is_array() && !info["fees"].empty()) {
-                    auto& base_tier = info["fees"][0];
-                    if (base_tier.is_array() && base_tier.size() >= 2) {
-                        state_.taker_fee_bps = base_tier[1].get<double>() * params::tuning::PERCENT_TO_BPS;
-                    }
-                }
-                if (info.contains("fees_maker") && info["fees_maker"].is_array() && !info["fees_maker"].empty()) {
-                    auto& base_tier = info["fees_maker"][0];
-                    if (base_tier.is_array() && base_tier.size() >= 2) {
-                        state_.maker_fee_bps = base_tier[1].get<double>() * params::tuning::PERCENT_TO_BPS;
-                    }
-                }
-                break;
-            }
-        }
-        if (state_.taker_fee_bps > 0.0) {
-            log_event("kraken", "fees_public", "taker=%.2f maker=%.2f bps (from public API)",
-                      state_.taker_fee_bps, state_.maker_fee_bps);
-        } else if (!j) {
+        auto& parser = fast_json::get_dom_parser();
+        simdjson::padded_string padded(pub_resp.body);
+        simdjson::dom::element doc;
+        if (parser.parse(padded).get(doc)) {
             log_warn("kraken", "parse_failed", "failed to parse public fee API response");
+        } else {
+            simdjson::dom::object result;
+            if (!doc["result"].get_object().get(result)) {
+                for (auto field : result) {
+                    simdjson::dom::element info = field.value;
+                    auto parse_fee = [&](const char* key) -> double {
+                        simdjson::dom::array fees;
+                        if (info[key].get_array().get(fees)) return 0.0;
+                        for (simdjson::dom::element tier_elem : fees) {
+                            simdjson::dom::array tier;
+                            if (tier_elem.get_array().get(tier)) continue;
+                            size_t idx = 0;
+                            for (simdjson::dom::element tier_val : tier) {
+                                if (idx == 1) {
+                                    double fee_pct = fast_json::get_double(tier_val);
+                                    return fee_pct * params::tuning::PERCENT_TO_BPS;
+                                }
+                                ++idx;
+                            }
+                            break;
+                        }
+                        return 0.0;
+                    };
+                    state_.taker_fee_bps = parse_fee("fees");
+                    state_.maker_fee_bps = parse_fee("fees_maker");
+                    break;
+                }
+            }
+            if (state_.taker_fee_bps > 0.0) {
+                log_event("kraken", "fees_public", "taker=%.2f maker=%.2f bps (from public API)",
+                          state_.taker_fee_bps, state_.maker_fee_bps);
+            }
         }
     } else {
         log_warn("kraken", "api_failed", "public fee API request failed");
@@ -90,28 +102,46 @@ void KrakenAdapter::load_trading_fees() {
         return;
     }
 
-    auto j = json_helpers::try_parse_logged(resp.body, "kraken", "fees");
-    if (!j) return;
-
-    if (j->contains("error") && !(*j)["error"].empty()) {
-        log_event("kraken", "fees_error", "%s", (*j)["error"][0].get<std::string>().c_str());
+    auto& parser = fast_json::get_dom_parser();
+    simdjson::padded_string padded(resp.body);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc)) {
         return;
     }
-    if (j->contains("result")) {
-        auto& result = (*j)["result"];
-        if (result.contains("fees")) {
-            for (auto& [pair, fee_obj] : result["fees"].items()) {
-                if (fee_obj.contains("fee")) {
-                    double fee_pct = std::stod(fee_obj["fee"].get<std::string>());
+
+    simdjson::dom::array errors;
+    if (!doc["error"].get_array().get(errors)) {
+        auto it = errors.begin();
+        if (it != errors.end()) {
+            std::string_view err_sv;
+            if (!(*it).get_string().get(err_sv)) {
+                log_event("kraken", "fees_error", "%.*s", (int)err_sv.size(), err_sv.data());
+            }
+            return;
+        }
+    }
+
+    simdjson::dom::object result;
+    if (!doc["result"].get_object().get(result)) {
+        simdjson::dom::object fees;
+        if (!result["fees"].get_object().get(fees)) {
+            for (auto field : fees) {
+                simdjson::dom::element fee_obj = field.value;
+                simdjson::dom::element fee;
+                if (!fee_obj["fee"].get(fee)) {
+                    double fee_pct = fast_json::get_double(fee);
                     state_.taker_fee_bps = fee_pct * params::tuning::PERCENT_TO_BPS;
                     break;
                 }
             }
         }
-        if (result.contains("fees_maker")) {
-            for (auto& [pair, fee_obj] : result["fees_maker"].items()) {
-                if (fee_obj.contains("fee")) {
-                    double fee_pct = std::stod(fee_obj["fee"].get<std::string>());
+        simdjson::dom::object fees_maker;
+        if (!result["fees_maker"].get_object().get(fees_maker)) {
+            for (auto field : fees_maker) {
+                simdjson::dom::element fee_obj = field.value;
+                simdjson::dom::element fee;
+                if (!fee_obj["fee"].get(fee)) {
+                    double fee_pct = fast_json::get_double(fee);
                     state_.maker_fee_bps = fee_pct * params::tuning::PERCENT_TO_BPS;
                     break;
                 }
@@ -151,29 +181,35 @@ void KrakenAdapter::load_exchange_info(const std::vector<std::string>& symbols) 
         return;
     }
 
-    auto j = json_helpers::try_parse_logged(resp.body, "kraken", "AssetPairs");
-    if (!j || !j->contains("result")) return;
+    auto& parser = fast_json::get_dom_parser();
+    simdjson::padded_string padded(resp.body);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc)) return;
+
+    simdjson::dom::object result;
+    if (doc["result"].get_object().get(result)) return;
 
     std::lock_guard<std::mutex> lock(state_.meta_mtx);
-    for (auto& [pair, info] : (*j)["result"].items()) {
-        // Skip alt name entries
-        if (info.contains("wsname") && info["wsname"].is_null()) continue;
+    for (auto field : result) {
+        std::string_view pair_sv = field.key;
+        simdjson::dom::element info = field.value;
+        simdjson::dom::element wsname;
+        if (!info["wsname"].get(wsname) && wsname.is_null()) continue;
 
         CommonState::InstrumentMeta m;
 
-        // Kraken uses "ordermin" for minimum order size
-        if (info.contains("ordermin")) {
-            m.min_qty = std::stod(info["ordermin"].get<std::string>());
+        simdjson::dom::element field_val;
+        if (!info["ordermin"].get(field_val)) {
+            m.min_qty = fast_json::get_double(field_val);
         }
 
-        // Kraken uses pair_decimals for price precision, lot_decimals for qty precision
         int price_dec = params::venues::kraken::DEFAULT_PRICE_DECIMALS;
         int qty_dec = params::venues::kraken::DEFAULT_QTY_DECIMALS;
-        if (info.contains("pair_decimals")) {
-            price_dec = info["pair_decimals"].get<int>();
+        if (!info["pair_decimals"].get(field_val)) {
+            price_dec = static_cast<int>(fast_json::get_int64(field_val));
         }
-        if (info.contains("lot_decimals")) {
-            qty_dec = info["lot_decimals"].get<int>();
+        if (!info["lot_decimals"].get(field_val)) {
+            qty_dec = static_cast<int>(fast_json::get_int64(field_val));
         }
 
         // Calculate tick size from decimals
@@ -187,6 +223,7 @@ void KrakenAdapter::load_exchange_info(const std::vector<std::string>& symbols) 
         m.max_qty = params::risk::DEPTH_UNLIMITED_QTY;  // Large default
         m.min_notional = 0.0;
 
+        std::string pair(pair_sv);
         state_.meta[pair] = m;
 
         // Push to risk controller
@@ -220,11 +257,27 @@ int64_t KrakenAdapter::fetch_server_time_ms() {
     }
     uint64_t t1 = timer::wall_ms();
 
-    auto j = json_helpers::try_parse_logged(resp.body, "kraken", "time");
-    if (j && j->contains("result") && (*j)["result"].contains("unixtime")) {
-        int64_t server_sec = (*j)["result"]["unixtime"].get<int64_t>();
-        // Return server time adjusted for half RTT
-        return server_sec * params::timing::MS_PER_SEC + (int64_t)(t1 - t0) / 2;
+    auto& parser = fast_json::get_dom_parser();
+    simdjson::padded_string padded(resp.body);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc)) {
+        return 0;
+    }
+    simdjson::dom::element result;
+    if (!doc["result"].get(result)) {
+        simdjson::dom::element unixtime;
+        if (!result["unixtime"].get(unixtime)) {
+            int64_t server_sec = 0;
+            if (unixtime.get_int64().get(server_sec)) {
+                std::string_view sv;
+                if (!unixtime.get_string().get(sv)) {
+                    fast_parse::parse_int64(sv, server_sec);
+                }
+            }
+            if (server_sec > 0) {
+                return server_sec * params::timing::MS_PER_SEC + (int64_t)(t1 - t0) / 2;
+            }
+        }
     }
     return 0;
 }

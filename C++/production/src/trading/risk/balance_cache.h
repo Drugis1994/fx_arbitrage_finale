@@ -34,7 +34,7 @@ typedef struct balance_entry_t {
     double locked;         // In open orders
     double total;          // free + locked
     double reserved;       // Reserved by pending async orders (subtract from free)
-    uint64_t ts_updated_ns;
+    uint64_t ts_updated_cycles;  // cycles
     int valid;             // 1 if this entry has been populated
 } balance_entry_t;
 
@@ -43,7 +43,7 @@ typedef struct venue_balance_cache_t {
     int venue_id;
     balance_entry_t entries[BALANCE_CACHE_MAX_CURRENCIES];
     size_t n_entries;
-    uint64_t last_fetch_ns;
+    uint64_t last_fetch_cycles;  // cycles
     // NOTE: fetch_pending and rate_limited are now atomic (implemented in .cpp)
     int _fetch_pending_storage;   // Use balance_cache_try_start_fetch()
     int _rate_limited_storage;    // Use internal atomic access
@@ -66,6 +66,8 @@ void balance_cache_init(const balance_cache_config_t* config);
 
 // Get current config (read-only after init)
 balance_cache_config_t balance_cache_get_config(void);
+// Precomputed stale threshold in cycles (set during init)
+uint64_t balance_cache_stale_threshold_cycles(void);
 
 // =============================================================================
 // CACHE OPERATIONS (lock-free, safe from any thread)
@@ -82,14 +84,14 @@ int balance_cache_get(int venue_id, const char* currency,
 
 // Get balance with staleness info
 // Returns: 1 if found, 0 if not cached
-// Sets *out_stale_ns to age in nanoseconds (0 = fresh)
+// Sets *out_stale_cycles to age in cycles (0 = fresh)
 int balance_cache_get_with_age(int venue_id, const char* currency,
                                double* out_free, double* out_total,
-                               uint64_t* out_stale_ns);
+                               uint64_t* out_stale_cycles);
 
 // Update cache with fresh balance data (called by background fetcher)
 void balance_cache_update(int venue_id, const char* currency,
-                          double free, double locked, uint64_t now_ns);
+                          double free, double locked, uint64_t now_cycles);  // now_cycles in cycles
 
 // =============================================================================
 // RESERVE MANAGEMENT (prevents over-trading during async execution)
@@ -123,7 +125,7 @@ int balance_cache_try_start_fetch(int venue_id);
 void balance_cache_fetch_done(int venue_id, int was_rate_limited);
 
 // Check if fetch is allowed (respects rate limits and intervals)
-int balance_cache_should_fetch(int venue_id, uint64_t now_ns);
+int balance_cache_should_fetch(int venue_id, uint64_t now_cycles);  // now_cycles in cycles
 
 // Force immediate refetch (bypasses rate limit for critical situations)
 void balance_cache_force_refetch(int venue_id);
@@ -135,10 +137,10 @@ void balance_cache_force_refetch(int venue_id);
 typedef struct balance_cache_stats_t {
     int venue_id;
     size_t n_currencies;
-    uint64_t last_fetch_ns;
+    uint64_t last_fetch_cycles;   // cycles
     int fetch_pending;
     int rate_limited;
-    uint64_t oldest_entry_ns;
+    uint64_t oldest_entry_cycles; // cycles
     double total_reserved;       // Sum of all reservations
     uint64_t reserve_count;      // Number of active reservations
     uint64_t fills_applied;      // Number of fills processed

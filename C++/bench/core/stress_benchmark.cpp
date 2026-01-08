@@ -207,7 +207,7 @@ int main(int argc, char** argv) {
 
         result_t init_results[64];
         size_t init_n = 0;
-        runtime_push_tick_sync_by_indices(ctx, rp.i0, rp.j0, 0, bid, ask, ticks_now_ns(), init_results, 64, &init_n);
+        runtime_push_tick_sync_by_indices(ctx, rp.i0, rp.j0, 0, bid, ask, ticks_now_cycles(), init_results, 64, &init_n);
     }
 
     // Let engine process initial data
@@ -243,7 +243,7 @@ int main(int argc, char** argv) {
         double spread = mid * spread_dist(rng);
         result_t warmup_results[64];
         size_t warmup_n = 0;
-        runtime_push_tick_sync_by_indices(ctx, rp.i0, rp.j0, 0, mid - spread/2, mid + spread/2, ticks_now_ns(), warmup_results, 64, &warmup_n);
+        runtime_push_tick_sync_by_indices(ctx, rp.i0, rp.j0, 0, mid - spread/2, mid + spread/2, ticks_now_cycles(), warmup_results, 64, &warmup_n);
     }
 
     printf("Warmup complete.\n\n");
@@ -280,7 +280,7 @@ int main(int argc, char** argv) {
         result_t sync_results[64];
         size_t n = 0;
         auto t0 = Clock::now();
-        runtime_push_tick_sync_by_indices(ctx, rp.i0, rp.j0, 0, mid - spread/2, mid + spread/2, ticks_now_ns(), sync_results, 64, &n);
+        runtime_push_tick_sync_by_indices(ctx, rp.i0, rp.j0, 0, mid - spread/2, mid + spread/2, ticks_now_cycles(), sync_results, 64, &n);
         auto t1 = Clock::now();
 
         total_arb_found += n;
@@ -330,7 +330,7 @@ int main(int argc, char** argv) {
             double spread = mid * spread_dist(rng);
             result_t burst_results[64];
             size_t n = 0;
-            runtime_push_tick_sync_by_indices(ctx, rp.i0, rp.j0, 0, mid - spread/2, mid + spread/2, ticks_now_ns(), burst_results, 64, &n);
+            runtime_push_tick_sync_by_indices(ctx, rp.i0, rp.j0, 0, mid - spread/2, mid + spread/2, ticks_now_cycles(), burst_results, 64, &n);
             burst_arb += n;
         }
 
@@ -378,7 +378,7 @@ int main(int argc, char** argv) {
         double spread = mid * spread_dist(rng);
         result_t sustain_results[64];
         size_t n = 0;
-        runtime_push_tick_sync_by_indices(ctx, rp.i0, rp.j0, 0, mid - spread/2, mid + spread/2, ticks_now_ns(), sustain_results, 64, &n);
+        runtime_push_tick_sync_by_indices(ctx, rp.i0, rp.j0, 0, mid - spread/2, mid + spread/2, ticks_now_cycles(), sustain_results, 64, &n);
         total_arb_found += n;
     }
 
@@ -427,7 +427,7 @@ int main(int argc, char** argv) {
         }
 
         auto t0_f = Clock::now();
-        runtime_push_full(ctx, BID, ASK);
+        runtime_push_full(ctx, BID, ASK, ticks_now_cycles());
         std::this_thread::sleep_for(std::chrono::microseconds(50));
 
         size_t n = 0;

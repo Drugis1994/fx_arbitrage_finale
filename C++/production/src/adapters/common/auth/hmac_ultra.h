@@ -3,16 +3,14 @@
  * hmac_ultra.h - Ultra-Fast HMAC with True IPAD/OPAD Pre-Computation
  *
  * Two implementations:
- * 1. TrueIpadOpadHmac - Uses low-level SHA256 with pre-computed pad states (~60-80ns)
+ * 1. TrueIpadOpadHmac - Uses EVP_MAC context caching (~100-120ns)
  * 2. UltraFastHmacSha256 - Uses EVP_MAC context caching (~100-120ns)
  *
  * HMAC(K, m) = H((K ⊕ opad) || H((K ⊕ ipad) || m))
  *
- * By pre-computing SHA256 state after processing (K ⊕ ipad) and (K ⊕ opad),
- * we only need memcpy + update + finalize per signature.
  *
  * Performance:
- * - TrueIpadOpadHmac: ~60-80ns (30-40% faster)
+ * - TrueIpadOpadHmac: ~100-120ns
  * - UltraFastHmacSha256: ~100-120ns
  *
  * For HFT order signing on crypto exchanges.
@@ -21,12 +19,6 @@
 #include <cstdint>
 #include <cstring>
 #include <string_view>
-
-// Suppress OpenSSL 3.0 deprecation warnings for low-level SHA256
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#include <openssl/sha.h>
-#pragma GCC diagnostic pop
 
 #include <openssl/evp.h>
 
@@ -50,18 +42,10 @@ inline thread_local char ultra_b64_buffer[48];
 // =============================================================================
 
 /**
- * TrueIpadOpadHmac - True IPAD/OPAD pre-computation for maximum speed
- *
- * Pre-computes SHA256 context state after processing padded key blocks.
- * Hot path is just: memcpy + SHA256_Update + SHA256_Final (x2)
- *
- * ~30-40% faster than EVP_MAC approach.
+ * TrueIpadOpadHmac - EVP_MAC-backed signer (OpenSSL 3.x compatible)
  */
 class TrueIpadOpadHmac {
 public:
-    static constexpr size_t BLOCK_SIZE = 64;   // SHA256 block size
-    static constexpr size_t HASH_SIZE = 32;    // SHA256 output size
-
     TrueIpadOpadHmac() = default;
 
     explicit TrueIpadOpadHmac(std::string_view key) {
@@ -69,69 +53,14 @@ public:
     }
 
     void init(std::string_view key) {
-        unsigned char key_block[BLOCK_SIZE] = {0};
-
-        // If key > block size, hash it first
-        if (key.size() > BLOCK_SIZE) {
-            SHA256(reinterpret_cast<const unsigned char*>(key.data()),
-                   key.size(), key_block);
-        } else {
-            std::memcpy(key_block, key.data(), key.size());
-        }
-
-        // Compute K XOR ipad (0x36) and K XOR opad (0x5c)
-        unsigned char ipad_block[BLOCK_SIZE];
-        unsigned char opad_block[BLOCK_SIZE];
-        for (size_t i = 0; i < BLOCK_SIZE; ++i) {
-            ipad_block[i] = key_block[i] ^ 0x36;
-            opad_block[i] = key_block[i] ^ 0x5c;
-        }
-
-        // Pre-compute SHA256 state after processing pad blocks
-        // This is the key optimization - we only do this once at init
-        SHA256_Init(&inner_ctx_base_);
-        SHA256_Update(&inner_ctx_base_, ipad_block, BLOCK_SIZE);
-
-        SHA256_Init(&outer_ctx_base_);
-        SHA256_Update(&outer_ctx_base_, opad_block, BLOCK_SIZE);
-
-        valid_ = true;
+        signer_.init(key);
     }
 
-    [[nodiscard]] bool is_valid() const { return valid_; }
+    [[nodiscard]] bool is_valid() const { return signer_.is_valid(); }
 
-    /**
-     * Sign data and return hex string - THE HOT PATH
-     * Just memcpy pre-computed state + update + finalize
-     */
     [[gnu::hot, gnu::always_inline, nodiscard]]
     std::string_view sign_hex(std::string_view data) const {
-        if (!valid_) [[unlikely]] return {};
-
-        // Clone pre-computed inner state (fast memcpy of ~112 bytes)
-        SHA256_CTX inner_ctx;
-        std::memcpy(&inner_ctx, &inner_ctx_base_, sizeof(SHA256_CTX));
-
-        // Hash the message
-        SHA256_Update(&inner_ctx, data.data(), data.size());
-
-        // Finalize inner hash
-        unsigned char inner_hash[HASH_SIZE];
-        SHA256_Final(inner_hash, &inner_ctx);
-
-        // Clone pre-computed outer state
-        SHA256_CTX outer_ctx;
-        std::memcpy(&outer_ctx, &outer_ctx_base_, sizeof(SHA256_CTX));
-
-        // Hash the inner hash
-        SHA256_Update(&outer_ctx, inner_hash, HASH_SIZE);
-
-        // Finalize outer hash
-        unsigned char final_hash[HASH_SIZE];
-        SHA256_Final(final_hash, &outer_ctx);
-
-        // Convert to hex using fast lookup table
-        return detail::bytes_to_hex_fast(final_hash, HASH_SIZE);
+        return signer_.sign_hex(data);
     }
 
     [[nodiscard]]
@@ -140,25 +69,20 @@ public:
     }
 
     void warmup() const {
-        if (valid_) {
+        if (signer_.is_valid()) {
             [[maybe_unused]] auto sig = sign_hex("warmup_12345678901234567890");
         }
     }
 
 private:
-    SHA256_CTX inner_ctx_base_;  // State after processing K XOR ipad
-    SHA256_CTX outer_ctx_base_;  // State after processing K XOR opad
-    bool valid_ = false;
+    HmacSha256Signer signer_;
 };
 
 /**
- * TrueIpadOpadHmacB64 - Same as above but with base64 output (OKX, KuCoin)
+ * TrueIpadOpadHmacB64 - EVP_MAC-backed base64 signer (OKX, KuCoin)
  */
 class TrueIpadOpadHmacB64 {
 public:
-    static constexpr size_t BLOCK_SIZE = 64;
-    static constexpr size_t HASH_SIZE = 32;
-
     TrueIpadOpadHmacB64() = default;
 
     explicit TrueIpadOpadHmacB64(std::string_view key) {
@@ -166,52 +90,14 @@ public:
     }
 
     void init(std::string_view key) {
-        unsigned char key_block[BLOCK_SIZE] = {0};
-
-        if (key.size() > BLOCK_SIZE) {
-            SHA256(reinterpret_cast<const unsigned char*>(key.data()),
-                   key.size(), key_block);
-        } else {
-            std::memcpy(key_block, key.data(), key.size());
-        }
-
-        unsigned char ipad_block[BLOCK_SIZE];
-        unsigned char opad_block[BLOCK_SIZE];
-        for (size_t i = 0; i < BLOCK_SIZE; ++i) {
-            ipad_block[i] = key_block[i] ^ 0x36;
-            opad_block[i] = key_block[i] ^ 0x5c;
-        }
-
-        SHA256_Init(&inner_ctx_base_);
-        SHA256_Update(&inner_ctx_base_, ipad_block, BLOCK_SIZE);
-
-        SHA256_Init(&outer_ctx_base_);
-        SHA256_Update(&outer_ctx_base_, opad_block, BLOCK_SIZE);
-
-        valid_ = true;
+        signer_.init(key);
     }
 
-    [[nodiscard]] bool is_valid() const { return valid_; }
+    [[nodiscard]] bool is_valid() const { return signer_.is_valid(); }
 
     [[gnu::hot, gnu::always_inline, nodiscard]]
     std::string_view sign_b64(std::string_view data) const {
-        if (!valid_) [[unlikely]] return {};
-
-        SHA256_CTX inner_ctx;
-        std::memcpy(&inner_ctx, &inner_ctx_base_, sizeof(SHA256_CTX));
-        SHA256_Update(&inner_ctx, data.data(), data.size());
-
-        unsigned char inner_hash[HASH_SIZE];
-        SHA256_Final(inner_hash, &inner_ctx);
-
-        SHA256_CTX outer_ctx;
-        std::memcpy(&outer_ctx, &outer_ctx_base_, sizeof(SHA256_CTX));
-        SHA256_Update(&outer_ctx, inner_hash, HASH_SIZE);
-
-        unsigned char final_hash[HASH_SIZE];
-        SHA256_Final(final_hash, &outer_ctx);
-
-        return base64_encode_fast(final_hash, HASH_SIZE);
+        return signer_.sign_b64(data);
     }
 
     [[nodiscard]]
@@ -220,15 +106,13 @@ public:
     }
 
     void warmup() const {
-        if (valid_) {
+        if (signer_.is_valid()) {
             [[maybe_unused]] auto sig = sign_b64("warmup_12345678901234567890");
         }
     }
 
 private:
-    SHA256_CTX inner_ctx_base_;
-    SHA256_CTX outer_ctx_base_;
-    bool valid_ = false;
+    HmacSha256SignerB64 signer_;
 };
 
 // =============================================================================
@@ -459,7 +343,7 @@ private:
 };
 
 // =============================================================================
-// Thread-Local True IPAD/OPAD Signers (maximum performance)
+// Thread-Local HMAC Signers
 // =============================================================================
 
 namespace detail {
@@ -470,7 +354,7 @@ namespace detail {
 }
 
 /**
- * Ultra-fast HMAC-SHA256 hex - uses thread-local True IPAD/OPAD signer (~95ns)
+ * Ultra-fast HMAC-SHA256 hex - uses thread-local signer
  * Re-initializes if key changes
  */
 [[gnu::always_inline, nodiscard]]
@@ -483,7 +367,7 @@ inline std::string_view hmac_sha256_hex_ultra(std::string_view key, std::string_
 }
 
 /**
- * Ultra-fast HMAC-SHA256 base64 - uses thread-local True IPAD/OPAD signer (~95ns)
+ * Ultra-fast HMAC-SHA256 base64 - uses thread-local signer
  */
 [[gnu::always_inline, nodiscard]]
 inline std::string_view hmac_sha256_b64_ultra(std::string_view key, std::string_view data) {

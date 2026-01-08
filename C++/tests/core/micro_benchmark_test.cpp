@@ -110,7 +110,7 @@ int main() {
             double ns_per_call = benchmark_ns([&]() {
                 double mid = price_dist(rng);
                 runtime_push_tick_sync_by_indices(ctx, rp.i0, rp.j0, 0,
-                                                   mid - 0.5, mid + 0.5, ticks_now_ns(),
+                                                   mid - 0.5, mid + 0.5, ticks_now_cycles(),
                                                    results, 64, &n_results);
             }, 1000000);
 
@@ -145,7 +145,7 @@ int main() {
             double ns_per_call = benchmark_ns([&]() {
                 double mid = price_dist(rng);
                 runtime_push_tick_sync_by_indices(ctx, rp.i0, rp.j0, 0,
-                                              mid - 0.5, mid + 0.5, ticks_now_ns(),
+                                              mid - 0.5, mid + 0.5, ticks_now_cycles(),
                                               results, 64, &n_results);
             }, 100000);
 
@@ -204,7 +204,7 @@ int main() {
                 const auto& rp = resolved[idx];
                 double mid = price_dist(rng);
                 runtime_push_tick_sync_by_indices(ctx, rp.i0, rp.j0, 0,
-                                              mid - 0.0001, mid + 0.0001, ticks_now_ns(),
+                                              mid - 0.0001, mid + 0.0001, ticks_now_cycles(),
                                               matrix_results, 64, &matrix_n);
             }
 

@@ -8,6 +8,7 @@
 #include "parsing/simdjson_helpers.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
+#include "core/utils/thread_utils.h"
 
 using namespace simdjson;
 
@@ -91,29 +92,43 @@ void BinanceAdapter::fetch_book_snapshot(const std::string& bn_sym) {
         }
     }
 
-    if (!state_.ioc) {
-        log_event("binance", "depth_snapshot_no_ioc", "symbol=%s", bn_sym.c_str());
+    if (!state_.loop) {
+        log_event("binance", "depth_snapshot_no_loop", "symbol=%s", bn_sym.c_str());
         return;
     }
 
     auto sym_copy = bn_sym;
-    boost::asio::post(*state_.ioc, [this,
-                                    sym = std::move(sym_copy),
-                                    bids = std::move(bids),
-                                    asks = std::move(asks),
-                                    last_id]() mutable {
+    state_.loop->post([this,
+                       sym = std::move(sym_copy),
+                       bids = std::move(bids),
+                       asks = std::move(asks),
+                       last_id]() mutable {
         size_t n_bids = 0, n_asks = 0;
         bool snap_ready = false;
+        uint64_t publish_update_id = last_id;
+        uint64_t now_cycles = tsc_cycles();
 
+        const auto* entry = state_.sym_cache.lookup(sym);
+        if (!entry) {
+            return;
+        }
+        hft::HftOrderBook* book_ptr = state_.get_book_fast(entry->instrument_id);
+        if (!book_ptr) {
+            return;
+        }
         {
-            std::lock_guard<std::mutex> lock(state_.books_mtx);
-            auto& book = state_.get_or_create_book(sym);
+            auto& book = *book_ptr;
+            orderbook::DepthDeltaBuffer* delta_buf = depth_delta_buffer(entry->instrument_id);
+            if (delta_buf && delta_buf->overflowed()) {
+                delta_buf->reset();
+                book.clear();
+                return;
+            }
             auto& back = book.begin_write();
             back.clear();
 
 #if USE_SLOT_ORDERBOOK
             // Slot-based: get tick info and convert prices to ticks
-            const auto* entry = state_.sym_cache.lookup(sym);
             const char* canonical = entry ? entry->canonical : sym.c_str();
             tick::TickInfo info = tick::get_info(canonical);
             if (!info.supported) {
@@ -140,26 +155,73 @@ void BinanceAdapter::fetch_book_snapshot(const std::string& bn_sym) {
                 }
             }
 #else
-            // flat_map: direct price insertion
+            // Parsed snapshot -> SoA scratch
+            hft::ob::ScratchBook scratch;
+            scratch.reset();
             for (const auto& lvl : bids) {
-                if (lvl.qty > 0.0) {
-                    back.set_bid(lvl.price, lvl.qty);
-                    n_bids++;
+                if (lvl.qty <= 0.0) continue;
+                if (!scratch.bids.push(lvl.price, lvl.qty)) {
+                    book.clear();
+                    return;
                 }
             }
-
             for (const auto& lvl : asks) {
-                if (lvl.qty > 0.0) {
-                    back.set_ask(lvl.price, lvl.qty);
-                    n_asks++;
+                if (lvl.qty <= 0.0) continue;
+                if (!scratch.asks.push(lvl.price, lvl.qty)) {
+                    book.clear();
+                    return;
                 }
             }
+            back.apply_snapshot(scratch);
 #endif
 
+            uint64_t current_id = last_id;
+            bool gap = false;
+            if (delta_buf) {
+                orderbook::DepthDelta delta{};
+                while (delta_buf->pop(delta)) {
+                    if (delta.seq_end < current_id + 1) {
+                        continue;
+                    }
+                    if (delta.seq_start > current_id + 1) {
+                        gap = true;
+                        break;
+                    }
+                    hft::ob::ScratchBook delta_scratch;
+                    delta_scratch.reset();
+                    for (uint16_t i = 0; i < delta.n_bids; ++i) {
+                        if (!delta_scratch.bids.push(delta.bids[i].price, delta.bids[i].qty)) {
+                            gap = true;
+                            break;
+                        }
+                    }
+                    if (gap) break;
+                    for (uint16_t i = 0; i < delta.n_asks; ++i) {
+                        if (!delta_scratch.asks.push(delta.asks[i].price, delta.asks[i].qty)) {
+                            gap = true;
+                            break;
+                        }
+                    }
+                    if (gap) break;
+                    back.apply_delta(delta_scratch);
+                    current_id = delta.seq_end;
+                }
+                delta_buf->reset();
+            }
+
+            if (gap) {
+                book.clear();
+                return;
+            }
+
+            back.update_id = current_id;
+            publish_update_id = current_id;
+            n_bids = back.bids.count;
+            n_asks = back.asks.count;
             snap_ready = n_bids > 0 && n_asks > 0;
-            back.update_id = last_id;
             back.ready = snap_ready;
             book.end_write();
+            book.mark_snapshot(current_id, now_cycles);
         }
 
         if (state_.cb_depth && snap_ready) {
@@ -167,10 +229,12 @@ void BinanceAdapter::fetch_book_snapshot(const std::string& bn_sym) {
             const auto* entry = state_.sym_cache.lookup(sym);
             init_depth(depth, sym, entry);
             depth.is_snapshot = 1;
-            depth.update_id = last_id;
+            depth.update_id = publish_update_id;
+            depth.seq_start = publish_update_id;
+            depth.seq_end = publish_update_id;
             depth.n_bids = n_bids;
             depth.n_asks = n_asks;
-            depth.ts_local = tsc_cycles();
+            depth.ts_local_cycles = now_cycles;
             state_.cb_depth(&depth, state_.cb_depth_user);
         }
     });
@@ -190,6 +254,7 @@ void BinanceAdapter::schedule_book_snapshot(const std::string& bn_sym) {
     }
 
     std::thread worker([this, bn_sym]() {
+        thread_utils::set_thread_name("bn_snap");
         try {
             fetch_book_snapshot(bn_sym);
         } catch (const std::exception& e) {

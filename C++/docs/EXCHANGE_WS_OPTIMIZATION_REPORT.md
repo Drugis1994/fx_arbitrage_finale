@@ -173,9 +173,9 @@ These are conservative HFT defaults; tune per venue latency and your infra.
 - Binance WebSocket API: https://raw.githubusercontent.com/binance/binance-spot-api-docs/master/web-socket-api.md
 - Binance FIX: https://raw.githubusercontent.com/binance/binance-spot-api-docs/master/fix-api.md
 - Bybit WS connect: https://bybit-exchange.github.io/docs/v5/ws/connect
-- Bybit WS trade guidelines: https://bybit-exchange.github.io/docs/v5/websocket/trade/guideline
-- Bybit fast execution: https://bybit-exchange.github.io/docs/v5/websocket/private/fast-execution
-- Bybit orderbook: https://bybit-exchange.github.io/docs/v5/websocket/public/orderbook
+- Bybit WS trade guidelines: https://bybit-exchange.github.io/docs/v5/Websocket/trade/guideline
+- Bybit fast execution: https://bybit-exchange.github.io/docs/v5/Websocket/private/fast-execution
+- Bybit orderbook: https://bybit-exchange.github.io/docs/v5/Websocket/public/orderbook
 - OKX WebSocket API: https://www.okx.com/docs-v5/en/#websocket-api
 - Kraken WS v2 book: https://docs.kraken.com/api/docs/websocket-v2/book/
 - Kraken WS v2 ping: https://docs.kraken.com/api/docs/websocket-v2/ping/

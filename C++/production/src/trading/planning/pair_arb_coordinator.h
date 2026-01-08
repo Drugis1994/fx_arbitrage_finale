@@ -16,6 +16,7 @@
 #include <stdbool.h>
 #include <atomic>
 #include "config/params.h"
+#include "core/utils/ticks.h"
 #include "pair_arb_planner.h"
 #include "runtime/runtime.h"
 #include "venue/venue_stream.h"
@@ -36,8 +37,8 @@ struct PairArbConfig {
     double max_slip_bps;           // Per-leg slippage limit (default 50.0)
     double max_notional_usd;       // Maximum trade size in USD (default 1000.0)
     double min_notional_usd;       // Minimum viable trade (default 10.0)
-    uint64_t order_timeout_ns;     // Per-order timeout (default 5s)
-    uint64_t max_exposure_ns;      // Max time with one-sided position (default 30s)
+    uint64_t order_timeout_cycles;     // Per-order timeout (cycles after init)
+    uint64_t max_exposure_cycles;      // Max time with one-sided position (cycles after init)
     double balance_buffer;         // Extra balance margin (default 0.01 = 1%)
     bool print_decisions;          // Log execution decisions
 };
@@ -50,8 +51,8 @@ inline PairArbConfig pair_arb_config_default() {
         .max_slip_bps = params::risk::PAIR_MAX_SLIP_BPS,
         .max_notional_usd = params::risk::PAIR_MAX_NOTIONAL_USD,
         .min_notional_usd = params::risk::MIN_ORDER_SIZE_USD,
-        .order_timeout_ns = params::timing::ORDER_TIMEOUT_NS,
-        .max_exposure_ns = params::timing::PAIR_MAX_EXPOSURE_NS,
+        .order_timeout_cycles = ticks_ns_to_cycles(params::timing::ORDER_TIMEOUT_NS),
+        .max_exposure_cycles = ticks_ns_to_cycles(params::timing::PAIR_MAX_EXPOSURE_NS),
         .balance_buffer = params::risk::MIN_BALANCE_BUFFER,
         .print_decisions = params::apps::PAIR_ARB_PRINT_DECISIONS
     };
@@ -130,11 +131,11 @@ struct PairArbExecution {
     PairArbLegResult leg2;      // Sell leg
 
     // Timing
-    uint64_t start_ns;
-    uint64_t leg1_submit_ns;
-    uint64_t leg1_fill_ns;
-    uint64_t leg2_submit_ns;
-    uint64_t leg2_fill_ns;
+    uint64_t start_cycles;       // cycles
+    uint64_t leg1_submit_cycles; // cycles
+    uint64_t leg1_fill_cycles;   // cycles
+    uint64_t leg2_submit_cycles; // cycles
+    uint64_t leg2_fill_cycles;   // cycles
 
     // Final PnL
     double realized_pnl;

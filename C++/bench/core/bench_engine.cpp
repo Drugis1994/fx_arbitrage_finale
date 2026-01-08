@@ -114,7 +114,7 @@ int main(int argc, char **argv)
         double bid = mid - spread / 2;
         double ask = mid + spread / 2;
         runtime_push_tick_sync_by_indices(ctx, resolved[i].i0, resolved[i].j0, 0,
-                                          bid, ask, ticks_now_ns(),
+                                          bid, ask, ticks_now_cycles(),
                                           results, 512, &n_results);
     }
 
@@ -126,7 +126,7 @@ int main(int argc, char **argv)
         double mid = 1.0 + (p % 100) * 0.01;
         double spread = mid * spread_dist(rng);
         runtime_push_tick_sync_by_indices(ctx, resolved[p].i0, resolved[p].j0, 0,
-                                          mid - spread/2, mid + spread/2, ticks_now_ns(),
+                                          mid - spread/2, mid + spread/2, ticks_now_cycles(),
                                           results, 512, &n_results);
     }
 
@@ -149,7 +149,7 @@ int main(int argc, char **argv)
 
         auto start = Clock::now();
         runtime_push_tick_sync_by_indices(ctx, resolved[p].i0, resolved[p].j0, 0,
-                                          bid, ask, ticks_now_ns(),
+                                          bid, ask, ticks_now_cycles(),
                                           results, 512, &n_results);
         auto end = Clock::now();
 

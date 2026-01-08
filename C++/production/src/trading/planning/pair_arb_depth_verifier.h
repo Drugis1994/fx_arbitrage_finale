@@ -114,7 +114,7 @@ inline void pair_arb_verifier_set_fee(PairArbDepthVerifier* v, int venue_id, dou
  * Process pending signals from PairArbCache queue.
  * For each signal:
  *   1. Fetch depth from buy and sell venues
- *   2. Run verify_pair_arb_depth() simulation
+ *   2. Run depth verification
  *   3. Add to output if verified profitable
  *
  * @param v The depth verifier
@@ -123,22 +123,3 @@ inline void pair_arb_verifier_set_fee(PairArbDepthVerifier* v, int venue_id, dou
  * @return Number of verified opportunities
  */
 size_t pair_arb_verify_step(PairArbDepthVerifier* v, pair_arb_result* out, size_t cap);
-
-/**
- * Verify pair arbitrage opportunity through depth simulation (legacy API).
- *
- * Walks both order books to calculate true VWAP at target quantity.
- * Updates result with depth-verified prices and recalculated edge.
- *
- * @param result        In/out: pair_arb_result with initial values
- * @param buy_depth     Order book for buy venue (we walk asks)
- * @param sell_depth    Order book for sell venue (we walk bids)
- * @param min_spread_bps Minimum net spread after depth simulation
- * @param min_fill_ratio Minimum fill ratio (0.0-1.0)
- * @return 1 if verified profitable, 0 if rejected
- */
-int verify_pair_arb_depth(pair_arb_result* result,
-                           const depth_snapshot_t* buy_depth,
-                           const depth_snapshot_t* sell_depth,
-                           double min_spread_bps,
-                           double min_fill_ratio);

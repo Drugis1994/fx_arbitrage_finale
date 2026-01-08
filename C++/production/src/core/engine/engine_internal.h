@@ -110,7 +110,7 @@ static inline size_t rb_occupancy(const result_rb_t &rb) {
 struct leg_view {
     double price{0.0};
     int venue_id{0};
-    uint64_t ts_ns{0};
+    tick_time_t ts_cycles{0};  // cycles (local monotonic)
     int inverted{0};
 };
 
@@ -150,7 +150,7 @@ struct engine_t {
     // === COLD PATH: Metadata for result building ===
     // Optimization: Reduced from 32-byte to 16-byte alignment (saves 50% memory)
     struct alignas(16) price_cell_t {
-        uint64_t ts_ns;
+        tick_time_t ts_cycles;  // cycles (local monotonic)
         int venue_id;
         uint8_t inverted;
         uint8_t _pad[3];  // Pad to 16 bytes
@@ -175,10 +175,12 @@ struct engine_t {
 
     std::atomic<uint64_t> tick_seq;
     uint64_t snapshot_seq;
-    uint64_t snapshot_ts_ns;
+    tick_time_t snapshot_ts_cycles;      // cycles (local monotonic)
     uint64_t snapshot_tick_seq;
-    uint64_t snapshot_tick_ts_ns;
-    uint64_t last_tick_ts_ns;
+    tick_time_t snapshot_tick_ts_cycles; // cycles (local monotonic)
+    tick_time_t last_tick_ts_cycles;     // cycles (local monotonic)
+    int snapshot_tick_venue_id;         // venue id for snapshot tick (-1 = unknown)
+    int last_tick_venue_id;             // venue id for last tick (-1 = unknown)
 
     tick_rb_t tick_rb;
     result_rb_t result_rb;
@@ -207,7 +209,7 @@ struct engine_t {
     int single_venue_id;
 
     // Stale data detection
-    uint64_t stale_threshold_ns;
+    tick_time_t stale_threshold_cycles;  // cycles (local monotonic)
 
     // Flattened pair_to_routes for cache-friendly lookup
     std::vector<int> pair_to_routes_flat;
@@ -262,12 +264,12 @@ void get_leg_meta(const engine_t *e, int a0, int b0, leg_view *out);
 // Returns: true if prices changed meaningfully
 [[gnu::always_inline]]
 bool update_matrix_cell(engine_t *e, int i0, int j0, int venue_id,
-                        double bid, double ask, uint64_t ts_ns);
+                        double bid, double ask, tick_time_t ts_cycles);
 
 // Build result_t from leg data (fin removed - can be computed as start_qty * (1 + edge))
 void build_result(result_t *r, engine_t *e, int route_id, int mid0, int end0,
                   const leg_view &l1, const leg_view &l2, const leg_view &l3,
-                  double edge, double pnl, uint64_t ts);
+                  double edge, double pnl, tick_time_t ts_cycles);
 
 // Emit result to ring buffer
 bool emit_result(engine_t *e, const result_t &r);

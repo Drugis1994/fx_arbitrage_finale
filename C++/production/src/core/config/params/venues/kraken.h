@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 namespace params {
 
 // =============================================================================
@@ -34,12 +36,25 @@ namespace venues {
         constexpr int DEPTH_THRESHOLD_100    = 100;
         constexpr int DEPTH_THRESHOLD_500    = 500;
         constexpr int DEPTH_MAX              = 1000;
+        constexpr size_t SUBSCRIBE_BATCH     = params::buffers::KRAKEN_BATCH_SIZE;
+        constexpr size_t DEPTH_SUBSCRIBE_BATCH = 50;
         // Metadata defaults
         constexpr int DEFAULT_PRICE_DECIMALS = 5;
         constexpr int DEFAULT_QTY_DECIMALS   = 8;
         // Prebuilt order defaults
         constexpr int PREBUILT_PRICE_PRECISION = 2;
         // Nonce: strictly increasing, typically ms*1000 for µs precision
+    }
+
+    // =========================================================================
+    // Kraken WS v2 book (public) - free/public tier assumptions
+    // Docs: https://docs.kraken.com/api/docs/websocket-v2/order-book/
+    // =========================================================================
+    namespace kraken_ws_v2 {
+        // 0 = unset (fill from docs before using in a shard manager).
+        constexpr size_t WS_MAX_SUBS_PER_MSG = 0;
+        constexpr int WS_SUB_RATE_PER_SEC   = 0;
+        constexpr int WS_SUB_BURST          = 0;
     }
 }
 

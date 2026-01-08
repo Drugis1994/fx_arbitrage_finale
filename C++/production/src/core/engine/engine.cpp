@@ -6,6 +6,7 @@
 #include "config/params.h"
 #include "cpu_affinity.h"
 #include "utils/logger.h"
+#include "core/utils/thread_utils.h"
 
 #include <chrono>
 #include <exception>
@@ -64,6 +65,7 @@ inline bool claim_thread(std::atomic<size_t>& slot, size_t current, const Ring& 
 // =============================================================================
 
 static void engine_thread_main(engine_t *e) {
+    thread_utils::set_thread_name("engine");
     // Pin to P-core for consistent latency
     cpu_topology_t *topo = cpu_topology_get_global();
     if (topo && cpu_pinning_supported()) {
@@ -109,7 +111,8 @@ static void engine_thread_main(engine_t *e) {
                 seen.assign(pair_count, 0);
             }
             touched.clear();
-            uint64_t last_ts = t.ts_ns;
+            tick_time_t last_ts_cycles = t.ts_cycles;
+            int last_venue_id = t.venue_id;
 
             auto record_tick = [&](const tick_t& tick) {
                 if (e->single_venue_mode && tick.venue_id != e->single_venue_id) [[unlikely]] {
@@ -127,7 +130,8 @@ static void engine_thread_main(engine_t *e) {
                     touched.push_back(static_cast<int>(idx));
                 }
                 latest_ticks[idx] = tick;
-                last_ts = tick.ts_ns;
+                last_ts_cycles = tick.ts_cycles;
+                last_venue_id = tick.venue_id;
                 ++drained;
             };
 
@@ -136,7 +140,8 @@ static void engine_thread_main(engine_t *e) {
                 record_tick(t);
             }
 
-            e->last_tick_ts_ns = last_ts;
+            e->last_tick_ts_cycles = last_ts_cycles;
+            e->last_tick_venue_id = last_venue_id;
 
             __builtin_prefetch(&e->matrix_lock, 1, 3);
             seqlock_write_begin(&e->matrix_lock);
@@ -144,7 +149,7 @@ static void engine_thread_main(engine_t *e) {
                 int i0 = idx / e->n_ccy;
                 int j0 = idx - (i0 * e->n_ccy);
                 const tick_t& tick = latest_ticks[static_cast<size_t>(idx)];
-                if (update_matrix_cell(e, i0, j0, tick.venue_id, tick.bid, tick.ask, tick.ts_ns)) {
+                if (update_matrix_cell(e, i0, j0, tick.venue_id, tick.bid, tick.ask, tick.ts_cycles)) {
                     any_price_changed = true;
                     if (e->use_affected_routes) {
                         affected_pairs.push_back(idx);
@@ -166,8 +171,9 @@ static void engine_thread_main(engine_t *e) {
                 ++drained;
                 int i0 = t.i_1b - 1;
                 int j0 = t.j_1b - 1;
-                e->last_tick_ts_ns = t.ts_ns;
-                if (update_matrix_cell(e, i0, j0, t.venue_id, t.bid, t.ask, t.ts_ns)) {
+                e->last_tick_ts_cycles = t.ts_cycles;
+                e->last_tick_venue_id = t.venue_id;
+                if (update_matrix_cell(e, i0, j0, t.venue_id, t.bid, t.ask, t.ts_cycles)) {
                     any_price_changed = true;
                     if (e->use_affected_routes) {
                         affected_pairs.push_back(i0 * e->n_ccy + j0);
@@ -185,8 +191,9 @@ static void engine_thread_main(engine_t *e) {
                 ++drained;
                 int i0 = t.i_1b - 1;
                 int j0 = t.j_1b - 1;
-                e->last_tick_ts_ns = t.ts_ns;
-                if (update_matrix_cell(e, i0, j0, t.venue_id, t.bid, t.ask, t.ts_ns)) {
+                e->last_tick_ts_cycles = t.ts_cycles;
+                e->last_tick_venue_id = t.venue_id;
+                if (update_matrix_cell(e, i0, j0, t.venue_id, t.bid, t.ask, t.ts_cycles)) {
                     any_price_changed = true;
                     if (e->use_affected_routes) {
                         affected_pairs.push_back(i0 * e->n_ccy + j0);
@@ -210,8 +217,12 @@ static void engine_thread_main(engine_t *e) {
 
         e->snapshot_seq++;
         e->snapshot_tick_seq = e->tick_seq.load(std::memory_order_acquire);
-        e->snapshot_ts_ns = ticks_now_ns();
-        e->snapshot_tick_ts_ns = e->last_tick_ts_ns;
+        // Decision timestamp (cycles) captured at eval time.
+        // Keep snapshot_tick_ts_cycles as ingest time for ingest->decision latency.
+        const tick_time_t decision_cycles = ticks_now_cycles();
+        e->snapshot_ts_cycles = decision_cycles;
+        e->snapshot_tick_ts_cycles = e->last_tick_ts_cycles;
+        e->snapshot_tick_venue_id = e->last_tick_venue_id;
 
         size_t pair_threshold = static_cast<size_t>(e->n_ccy) * static_cast<size_t>(e->n_ccy) / params::buffers::PAIR_THRESHOLD_DIVISOR;
         bool too_many_pairs = affected_pairs.size() > pair_threshold;
@@ -258,7 +269,7 @@ void engine_stop(engine_t *e) {
     }
 }
 
-int engine_push_tick(engine_t *e, int i_1b, int j_1b, int venue_id, double bid, double ask, uint64_t ts_ns) {
+int engine_push_tick(engine_t *e, int i_1b, int j_1b, int venue_id, double bid, double ask, tick_time_t ts_cycles) {
     if (!e) [[unlikely]] return 0;
     if (!claim_thread(e->producer_thread_hash, get_thread_hash(), e->tick_rb)) [[unlikely]] {
         return 0;
@@ -270,7 +281,7 @@ int engine_push_tick(engine_t *e, int i_1b, int j_1b, int venue_id, double bid, 
     t.venue_id = venue_id;
     t.bid = bid;
     t.ask = ask;
-    t.ts_ns = ts_ns;
+    t.ts_cycles = ts_cycles;
 
     bool ok = e->tick_rb.push(t);
     if (!ok) {

@@ -24,8 +24,8 @@ namespace venues {
         // API response codes
         constexpr const char* SUCCESS_CODE   = "200000"; // KuCoin API success code
         // Depth
-        constexpr int DEPTH_LEVELS           = 20;
-        constexpr int DEPTH_LEVELS_REQUESTED = 50;       // WS depth request (level2Depth50)
+        constexpr int DEPTH_LEVELS           = 5;
+        constexpr int DEPTH_LEVELS_REQUESTED = 5;       // WS depth request (level2Depth5)
         // Signature: HMAC-SHA256 Base64 of (timestamp + method + endpoint + body)
     }
 }

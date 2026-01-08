@@ -8,12 +8,12 @@
 #include <random>
 #include <chrono>
 #include <cstring>
+#include <string_view>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/bio.h>
 #include <openssl/ecdsa.h>
 #include <openssl/err.h>
-#include <nlohmann/json.hpp>
 
 namespace auth {
 
@@ -55,6 +55,34 @@ inline std::string generate_nonce() {
     }
     buf[kNonceLen] = '\0';
     return std::string(buf, kNonceLen);
+}
+
+inline void append_json_escaped(std::string &out, std::string_view value) {
+    for (char c : value) {
+        if (c == '"' || c == '\\') {
+            out.push_back('\\');
+        }
+        out.push_back(c);
+    }
+}
+
+inline void append_json_string_field(std::string &out, const char *key, std::string_view value, bool &first) {
+    if (!first) out.push_back(',');
+    first = false;
+    out.push_back('"');
+    out.append(key);
+    out.append("\":\"");
+    append_json_escaped(out, value);
+    out.push_back('"');
+}
+
+inline void append_json_uint_field(std::string &out, const char *key, uint64_t value, bool &first) {
+    if (!first) out.push_back(',');
+    first = false;
+    out.push_back('"');
+    out.append(key);
+    out.append("\":");
+    out.append(std::to_string(value));
 }
 
 // Current time in seconds since epoch
@@ -124,18 +152,25 @@ inline std::string create_cdp_jwt(EVP_PKEY *ec_key, const std::string &api_key,
     std::string nonce = generate_nonce();
 
     // JWT Header
-    nlohmann::json header;
-    header["alg"] = "ES256";
-    header["typ"] = "JWT";
-    header["kid"] = api_key;
-    header["nonce"] = nonce;
+    std::string header_json;
+    header_json.reserve(128 + api_key.size() + nonce.size());
+    bool first = true;
+    header_json.push_back('{');
+    append_json_string_field(header_json, "alg", "ES256", first);
+    append_json_string_field(header_json, "typ", "JWT", first);
+    append_json_string_field(header_json, "kid", api_key, first);
+    append_json_string_field(header_json, "nonce", nonce, first);
+    header_json.push_back('}');
 
     // JWT Payload
-    nlohmann::json payload;
-    payload["iss"] = "cdp";
-    payload["sub"] = api_key;
-    payload["nbf"] = now;
-    payload["exp"] = now + params::venues::coinbase::JWT_EXPIRY_SEC;  // Valid for 2 minutes
+    std::string payload_json;
+    payload_json.reserve(160 + api_key.size());
+    first = true;
+    payload_json.push_back('{');
+    append_json_string_field(payload_json, "iss", "cdp", first);
+    append_json_string_field(payload_json, "sub", api_key, first);
+    append_json_uint_field(payload_json, "nbf", now, first);
+    append_json_uint_field(payload_json, "exp", now + params::venues::coinbase::JWT_EXPIRY_SEC, first);
 
     // URI claim for REST requests
     // Format: "METHOD host/path" (no https:// prefix)
@@ -147,12 +182,13 @@ inline std::string create_cdp_jwt(EVP_PKEY *ec_key, const std::string &api_key,
         } else if (host.rfind("http://", 0) == 0) {
             host = host.substr(7);
         }
-        payload["uri"] = method + " " + host + path;
+        append_json_string_field(payload_json, "uri", method + " " + host + path, first);
     }
+    payload_json.push_back('}');
 
     // Encode header and payload
-    std::string header_b64 = base64url_encode(header.dump());
-    std::string payload_b64 = base64url_encode(payload.dump());
+    std::string header_b64 = base64url_encode(header_json);
+    std::string payload_b64 = base64url_encode(payload_json);
     std::string signing_input = header_b64 + "." + payload_b64;
 
     // Sign with ES256

@@ -33,8 +33,8 @@ struct pair_arb_result
     double buy_price;           // Ask price on buy venue (VWAP after depth walk)
     double sell_price;          // Bid price on sell venue (VWAP after depth walk)
 
-    uint64_t buy_ts_ns;         // Timestamp of buy quote
-    uint64_t sell_ts_ns;        // Timestamp of sell quote
+    uint64_t buy_ts_cycles;         // Timestamp of buy quote (cycles)
+    uint64_t sell_ts_cycles;        // Timestamp of sell quote (cycles)
 
     double quantity;            // Size to trade (dynamically sized based on depth)
     double gross_spread_bps;    // Raw spread before fees

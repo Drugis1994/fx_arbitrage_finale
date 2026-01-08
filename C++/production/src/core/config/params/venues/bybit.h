@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 namespace params {
 
 // =============================================================================
@@ -25,9 +27,37 @@ namespace venues {
         constexpr int WS_KEEPALIVE_SEC       = 300;      // 5 min private channel
         constexpr int WS_API_MAX_RETRIES     = 0;        // 0 = infinite retries for WS API
         // Depth
-        constexpr int DEPTH_LEVELS           = 25;       // 1, 25, 50, 200
-        constexpr int DEPTH_LEVELS_REQUESTED = 50;       // WS depth request (orderbook.50)
+        constexpr int DEPTH_LEVELS           = 1;        // 1, 50, 200 (TOB-only default)
+        constexpr int DEPTH_LEVELS_REQUESTED = 1;        // WS depth request (orderbook.1)
         // Timestamp: milliseconds since epoch
+    }
+
+    // =========================================================================
+    // Bybit v5 Spot (public WS) - free/public tier assumptions
+    // Docs:
+    // - https://bybit-exchange.github.io/docs/v5/ws/connect
+    // - https://bybit-exchange.github.io/docs/v5/rate-limit
+    // =========================================================================
+    namespace bybit_spot {
+        // 0 = unset (fill from docs before using in a shard manager).
+        constexpr size_t WS_MAX_ARGS_PER_CONN = 0;
+        constexpr size_t WS_MAX_SUBS_PER_MSG = 0;
+        constexpr int WS_SUB_RATE_PER_SEC   = 0;
+        constexpr int WS_SUB_BURST          = 0;
+    }
+
+    // =========================================================================
+    // Bybit v5 Linear (public WS) - free/public tier assumptions
+    // Docs:
+    // - https://bybit-exchange.github.io/docs/v5/ws/connect
+    // - https://bybit-exchange.github.io/docs/v5/rate-limit
+    // =========================================================================
+    namespace bybit_linear {
+        // 0 = unset (fill from docs before using in a shard manager).
+        constexpr size_t WS_MAX_ARGS_PER_CONN = 0;
+        constexpr size_t WS_MAX_SUBS_PER_MSG = 0;
+        constexpr int WS_SUB_RATE_PER_SEC   = 0;
+        constexpr int WS_SUB_BURST          = 0;
     }
 }
 

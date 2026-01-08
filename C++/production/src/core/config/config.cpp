@@ -14,9 +14,7 @@
 #include <iostream>
 #include <sstream>
 
-#include <nlohmann/json.hpp>
-
-using nlohmann::json;
+#include <simdjson.h>
 
 // =============================================================================
 // UTILITY FUNCTIONS
@@ -53,6 +51,132 @@ static std::string trim_copy(const std::string &s)
         return "";
     size_t end = s.find_last_not_of(" \t\r\n");
     return s.substr(start, end - start + 1);
+}
+
+static bool parse_bool_value(simdjson::dom::element &elem, bool &out)
+{
+    bool val = false;
+    if (!elem.get_bool().get(val)) {
+        out = val;
+        return true;
+    }
+    std::string_view sv;
+    if (!elem.get_string().get(sv)) {
+        if (sv == "true" || sv == "1") {
+            out = true;
+            return true;
+        }
+        if (sv == "false" || sv == "0") {
+            out = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool parse_int64_value(simdjson::dom::element &elem, int64_t &out)
+{
+    if (!elem.get_int64().get(out))
+        return true;
+    std::string_view sv;
+    if (!elem.get_string().get(sv)) {
+        char *end = nullptr;
+        long long val = std::strtoll(sv.data(), &end, 10);
+        if (end != sv.data()) {
+            out = static_cast<int64_t>(val);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool parse_double_value(simdjson::dom::element &elem, double &out)
+{
+    if (!elem.get_double().get(out))
+        return true;
+    int64_t i = 0;
+    if (!elem.get_int64().get(i)) {
+        out = static_cast<double>(i);
+        return true;
+    }
+    std::string_view sv;
+    if (!elem.get_string().get(sv)) {
+        char *end = nullptr;
+        double val = std::strtod(sv.data(), &end);
+        if (end != sv.data()) {
+            out = val;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool get_string(simdjson::dom::element &obj, const char *key, std::string &out)
+{
+    simdjson::dom::element field;
+    if (obj[key].get(field))
+        return false;
+    std::string_view sv;
+    if (field.get_string().get(sv))
+        return false;
+    out.assign(sv.data(), sv.size());
+    return true;
+}
+
+static bool get_bool(simdjson::dom::element &obj, const char *key, bool &out)
+{
+    simdjson::dom::element field;
+    if (obj[key].get(field))
+        return false;
+    return parse_bool_value(field, out);
+}
+
+static bool get_int(simdjson::dom::element &obj, const char *key, int &out)
+{
+    simdjson::dom::element field;
+    if (obj[key].get(field))
+        return false;
+    int64_t val = 0;
+    if (!parse_int64_value(field, val))
+        return false;
+    out = static_cast<int>(val);
+    return true;
+}
+
+static bool get_long(simdjson::dom::element &obj, const char *key, long &out)
+{
+    simdjson::dom::element field;
+    if (obj[key].get(field))
+        return false;
+    int64_t val = 0;
+    if (!parse_int64_value(field, val))
+        return false;
+    out = static_cast<long>(val);
+    return true;
+}
+
+static bool get_double(simdjson::dom::element &obj, const char *key, double &out)
+{
+    simdjson::dom::element field;
+    if (obj[key].get(field))
+        return false;
+    return parse_double_value(field, out);
+}
+
+static bool get_array(simdjson::dom::element &obj, const char *key, simdjson::dom::array &out)
+{
+    simdjson::dom::element field;
+    if (obj[key].get(field))
+        return false;
+    return !field.get_array().get(out);
+}
+
+static bool get_object(simdjson::dom::element &obj, const char *key, simdjson::dom::object &out)
+{
+    simdjson::dom::element field;
+    if (obj[key].get(field))
+        return false;
+    return !field.get_object().get(out);
 }
 
 static bool passphrase_needed(const std::string &type)
@@ -150,26 +274,27 @@ static bool load_instruments_file(const std::filesystem::path &path,
 
     if (!trimmed.empty() && trimmed.front() == '[')
     {
-        try
+        simdjson::dom::parser parser;
+        simdjson::padded_string padded(trimmed);
+        simdjson::dom::element doc;
+        if (parser.parse(padded).get(doc))
         {
-            json j = json::parse(trimmed);
-            if (!j.is_array())
-            {
-                err = "expected JSON array";
-                return false;
-            }
-            for (const auto &x : j)
-            {
-                if (x.is_string())
-                    out.push_back(x.get<std::string>());
-            }
-            return true;
-        }
-        catch (const std::exception &e)
-        {
-            err = e.what();
+            err = "invalid JSON";
             return false;
         }
+        simdjson::dom::array arr;
+        if (doc.get_array().get(arr))
+        {
+            err = "expected JSON array";
+            return false;
+        }
+        for (simdjson::dom::element x : arr)
+        {
+            std::string_view sv;
+            if (!x.get_string().get(sv))
+                out.emplace_back(sv);
+        }
+        return true;
     }
 
     std::istringstream iss(contents);
@@ -286,250 +411,225 @@ static bool parse_config_file(const char *path, AppConfig &cfg)
     if (base_dir.empty())
         base_dir = ".";
 
-    json j;
-    try
+    std::string contents((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    simdjson::dom::parser parser;
+    simdjson::padded_string padded(contents);
+    simdjson::dom::element doc;
+    if (parser.parse(padded).get(doc))
     {
-        f >> j;
+        std::cerr << "Failed to parse config file " << path << ": invalid JSON\n";
+        return false;
     }
-    catch (const std::exception &e)
+    if (doc.type() != simdjson::dom::element_type::OBJECT)
     {
-        std::cerr << "Failed to parse config file " << path << ": " << e.what() << "\n";
+        std::cerr << "Failed to parse config file " << path << ": expected JSON object\n";
         return false;
     }
 
     // Parse trading mode (defaults to READONLY for safety)
-    if (j.contains("mode") && j["mode"].is_string())
-        cfg.mode = parse_trading_mode(j["mode"].get<std::string>());
-    if (j.contains("confirm_production"))
-        cfg.confirm_production = j["confirm_production"].get<bool>();
+    std::string mode;
+    if (get_string(doc, "mode", mode))
+        cfg.mode = parse_trading_mode(mode);
+    bool confirm = false;
+    if (get_bool(doc, "confirm_production", confirm))
+        cfg.confirm_production = confirm;
 
-    if (j.contains("instruments") && j["instruments"].is_array())
+    simdjson::dom::array instruments;
+    if (get_array(doc, "instruments", instruments))
     {
         cfg.instruments.clear();
-        for (const auto &x : j["instruments"])
+        for (simdjson::dom::element x : instruments)
         {
-            if (x.is_string())
-                cfg.instruments.push_back(x.get<std::string>());
+            std::string_view sv;
+            if (!x.get_string().get(sv))
+                cfg.instruments.emplace_back(sv);
         }
     }
-    if (j.contains("start_ccy") && j["start_ccy"].is_string())
-        cfg.start_ccy = j["start_ccy"].get<std::string>();
+    get_string(doc, "start_ccy", cfg.start_ccy);
 
-    if (j.contains("risk") && j["risk"].is_object())
+    simdjson::dom::object risk;
+    if (get_object(doc, "risk", risk))
     {
-        const auto &r = j["risk"];
-        if (r.contains("min_edge_bps"))
-            cfg.min_edge_bps = r["min_edge_bps"].get<double>();
-        if (r.contains("max_edge_bps"))
-            cfg.max_edge_bps = r["max_edge_bps"].get<double>();
-        if (r.contains("max_notional_per_leg"))
-            cfg.max_notional_per_leg = r["max_notional_per_leg"].get<double>();
-        if (r.contains("max_concurrent_orders"))
-            cfg.max_concurrent_orders = r["max_concurrent_orders"].get<int>();
-        if (r.contains("max_slip_bps"))
-            cfg.max_slip_bps = r["max_slip_bps"].get<double>();
-        if (r.contains("max_snap_age_ms"))
-            cfg.max_snap_age_ms = r["max_snap_age_ms"].get<double>();
-        if (r.contains("max_route_age_ms"))
-            cfg.max_route_age_ms = r["max_route_age_ms"].get<double>();
-        if (r.contains("max_ingest_to_decision_ms"))
-            cfg.max_ingest_to_decision_ms = r["max_ingest_to_decision_ms"].get<double>();
-        if (r.contains("max_order_latency_ms"))
-            cfg.max_order_latency_ms = r["max_order_latency_ms"].get<double>();
-        if (r.contains("max_data_gap_ms"))
-            cfg.max_data_gap_ms = r["max_data_gap_ms"].get<double>();
-        if (r.contains("decision_min_interval_ms"))
-            cfg.decision_min_interval_ns = static_cast<uint64_t>(r["decision_min_interval_ms"].get<double>() * static_cast<double>(NS_PER_MS));
-        if (r.contains("print_decisions"))
-            cfg.print_decisions = r["print_decisions"].get<bool>();
-        if (r.contains("print_leg_details"))
-            cfg.print_leg_details = r["print_leg_details"].get<bool>();
-        if (r.contains("daily_loss_limit"))
-            cfg.daily_loss_limit = r["daily_loss_limit"].get<double>();
-        if (r.contains("max_consecutive_fails"))
-            cfg.max_consecutive_fails = r["max_consecutive_fails"].get<int>();
-        if (r.contains("max_consecutive_slow"))
-            cfg.max_consecutive_slow = r["max_consecutive_slow"].get<int>();
-        if (r.contains("max_exit_cost_bps"))
-            cfg.max_exit_cost_bps = r["max_exit_cost_bps"].get<double>();
-        if (r.contains("depth_factor"))
-            cfg.depth_factor = r["depth_factor"].get<double>();
-        if (r.contains("order_timeout_ms"))
-            cfg.order_timeout_ns = static_cast<uint64_t>(r["order_timeout_ms"].get<double>() * static_cast<double>(NS_PER_MS));
-        if (r.contains("max_exit_slip_bps"))
-            cfg.max_exit_slip_bps = r["max_exit_slip_bps"].get<double>();
-        if (r.contains("min_order_size_usd"))
-            cfg.min_order_size_usd = r["min_order_size_usd"].get<double>();
-        if (r.contains("min_balance_buffer"))
-            cfg.min_balance_buffer = r["min_balance_buffer"].get<double>();
+        simdjson::dom::element r = risk;
+        get_double(r, "min_edge_bps", cfg.min_edge_bps);
+        get_double(r, "max_edge_bps", cfg.max_edge_bps);
+        get_double(r, "max_notional_per_leg", cfg.max_notional_per_leg);
+        get_int(r, "max_concurrent_orders", cfg.max_concurrent_orders);
+        get_double(r, "max_slip_bps", cfg.max_slip_bps);
+        get_double(r, "max_snap_age_ms", cfg.max_snap_age_ms);
+        get_double(r, "max_route_age_ms", cfg.max_route_age_ms);
+        get_double(r, "max_ingest_to_decision_ms", cfg.max_ingest_to_decision_ms);
+        get_double(r, "max_order_latency_ms", cfg.max_order_latency_ms);
+        get_double(r, "max_data_gap_ms", cfg.max_data_gap_ms);
+        double decision_min_ms = 0.0;
+        if (get_double(r, "decision_min_interval_ms", decision_min_ms))
+            cfg.decision_min_interval_ns = static_cast<uint64_t>(decision_min_ms * static_cast<double>(NS_PER_MS));
+        get_bool(r, "print_decisions", cfg.print_decisions);
+        get_bool(r, "print_leg_details", cfg.print_leg_details);
+        get_double(r, "daily_loss_limit", cfg.daily_loss_limit);
+        get_int(r, "max_consecutive_fails", cfg.max_consecutive_fails);
+        get_int(r, "max_consecutive_slow", cfg.max_consecutive_slow);
+        get_double(r, "max_exit_cost_bps", cfg.max_exit_cost_bps);
+        get_double(r, "depth_factor", cfg.depth_factor);
+        double order_timeout_ms = 0.0;
+        if (get_double(r, "order_timeout_ms", order_timeout_ms))
+            cfg.order_timeout_ns = static_cast<uint64_t>(order_timeout_ms * static_cast<double>(NS_PER_MS));
+        get_double(r, "max_exit_slip_bps", cfg.max_exit_slip_bps);
+        get_double(r, "min_order_size_usd", cfg.min_order_size_usd);
+        get_double(r, "min_balance_buffer", cfg.min_balance_buffer);
     }
-    if (j.contains("ws_ping_interval_sec"))
-        cfg.ws_ping_interval_sec = j["ws_ping_interval_sec"].get<int>();
-    if (j.contains("http_verify_tls"))
-        cfg.http_verify_tls = j["http_verify_tls"].get<bool>();
-    if (j.contains("http_verbose"))
-        cfg.http_verbose = j["http_verbose"].get<bool>();
-    if (j.contains("time_sync_interval_ms"))
-        cfg.time_sync_interval_ms = j["time_sync_interval_ms"].get<int>();
-    if (j.contains("log_time_drift"))
-        cfg.log_time_drift = j["log_time_drift"].get<bool>();
-    if (j.contains("stale_timeout_ms"))
-        cfg.stale_timeout_ms = j["stale_timeout_ms"].get<long>();
-    if (j.contains("rest_rate_per_sec"))
-        cfg.rest_rate_per_sec = j["rest_rate_per_sec"].get<int>();
-    if (j.contains("rest_burst"))
-        cfg.rest_burst = j["rest_burst"].get<int>();
-    if (j.contains("ingress_rate_per_sec"))
-        cfg.ingress_rate_per_sec = j["ingress_rate_per_sec"].get<int>();
-    if (j.contains("ingress_burst"))
-        cfg.ingress_burst = j["ingress_burst"].get<int>();
-    if (j.contains("sync_eval")) {
-        cfg.sync_eval = j["sync_eval"].get<bool>();
+
+    get_int(doc, "ws_ping_interval_sec", cfg.ws_ping_interval_sec);
+    get_bool(doc, "http_verify_tls", cfg.http_verify_tls);
+    get_bool(doc, "http_verbose", cfg.http_verbose);
+    get_int(doc, "time_sync_interval_ms", cfg.time_sync_interval_ms);
+    get_bool(doc, "log_time_drift", cfg.log_time_drift);
+    get_long(doc, "stale_timeout_ms", cfg.stale_timeout_ms);
+    get_int(doc, "rest_rate_per_sec", cfg.rest_rate_per_sec);
+    get_int(doc, "rest_burst", cfg.rest_burst);
+    get_int(doc, "ingress_rate_per_sec", cfg.ingress_rate_per_sec);
+    get_int(doc, "ingress_burst", cfg.ingress_burst);
+    bool sync_eval = false;
+    if (get_bool(doc, "sync_eval", sync_eval)) {
+        cfg.sync_eval = sync_eval;
         cfg.sync_eval_set = true;
     }
-    if (j.contains("staged_run"))
-        cfg.staged_run = j["staged_run"].get<bool>();
-    if (j.contains("staged_run_step_sec"))
-        cfg.staged_run_step_sec = j["staged_run_step_sec"].get<int>();
-    if (j.contains("staged_run_max_venues"))
-        cfg.staged_run_max_venues = j["staged_run_max_venues"].get<int>();
+    get_bool(doc, "staged_run", cfg.staged_run);
+    get_int(doc, "staged_run_step_sec", cfg.staged_run_step_sec);
+    get_int(doc, "staged_run_max_venues", cfg.staged_run_max_venues);
 
     // Parse pair arb detection config
-    if (j.contains("pair_arb_detection") && j["pair_arb_detection"].is_object()) {
-        const auto& pa = j["pair_arb_detection"];
-        if (pa.contains("min_spread_bps"))
-            cfg.pair_arb_detection.min_spread_bps = pa["min_spread_bps"].get<double>();
-        if (pa.contains("max_age_ms"))
-            cfg.pair_arb_detection.max_age_ms = pa["max_age_ms"].get<double>();
-        if (pa.contains("max_skew_ms"))
-            cfg.pair_arb_detection.max_skew_ms = pa["max_skew_ms"].get<double>();
-        if (pa.contains("min_fill_ratio"))
-            cfg.pair_arb_detection.min_fill_ratio = pa["min_fill_ratio"].get<double>();
-        if (pa.contains("check_balance"))
-            cfg.pair_arb_detection.check_balance = pa["check_balance"].get<bool>();
-        if (pa.contains("balance_buffer"))
-            cfg.pair_arb_detection.balance_buffer = pa["balance_buffer"].get<double>();
-        if (pa.contains("use_expected_pnl"))
-            cfg.pair_arb_detection.use_expected_pnl = pa["use_expected_pnl"].get<bool>();
+    simdjson::dom::object pair_arb_detection;
+    if (get_object(doc, "pair_arb_detection", pair_arb_detection)) {
+        simdjson::dom::element pa = pair_arb_detection;
+        get_double(pa, "min_spread_bps", cfg.pair_arb_detection.min_spread_bps);
+        get_double(pa, "max_age_ms", cfg.pair_arb_detection.max_age_ms);
+        get_double(pa, "max_skew_ms", cfg.pair_arb_detection.max_skew_ms);
+        get_double(pa, "min_fill_ratio", cfg.pair_arb_detection.min_fill_ratio);
+        get_bool(pa, "check_balance", cfg.pair_arb_detection.check_balance);
+        get_double(pa, "balance_buffer", cfg.pair_arb_detection.balance_buffer);
+        get_bool(pa, "use_expected_pnl", cfg.pair_arb_detection.use_expected_pnl);
     }
 
-    // Parse pair arb executor config
-    if (j.contains("pair_arb_executor") && j["pair_arb_executor"].is_object()) {
-        const auto& pe = j["pair_arb_executor"];
-        if (pe.contains("sender_core"))
-            cfg.pair_arb_executor.sender_core = pe["sender_core"].get<int>();
-        if (pe.contains("reconciler_core"))
-            cfg.pair_arb_executor.reconciler_core = pe["reconciler_core"].get<int>();
-        if (pe.contains("leg_timeout_ms"))
-            cfg.pair_arb_executor.leg_timeout_ns = static_cast<uint64_t>(pe["leg_timeout_ms"].get<double>() * params::timing::NS_PER_MS);
-        if (pe.contains("total_timeout_ms"))
-            cfg.pair_arb_executor.total_timeout_ns = static_cast<uint64_t>(pe["total_timeout_ms"].get<double>() * params::timing::NS_PER_MS);
-        if (pe.contains("max_imbalance_ratio"))
-            cfg.pair_arb_executor.max_imbalance_ratio = pe["max_imbalance_ratio"].get<double>();
-        if (pe.contains("use_market_exit"))
-            cfg.pair_arb_executor.use_market_exit = pe["use_market_exit"].get<bool>();
-        if (pe.contains("log_all_orders"))
-            cfg.pair_arb_executor.log_all_orders = pe["log_all_orders"].get<bool>();
-        if (pe.contains("queue_size"))
-            cfg.pair_arb_executor.queue_size = pe["queue_size"].get<int>();
-        if (pe.contains("max_active"))
-            cfg.pair_arb_executor.max_active = pe["max_active"].get<int>();
+    simdjson::dom::object pair_arb_executor;
+    if (get_object(doc, "pair_arb_executor", pair_arb_executor)) {
+        simdjson::dom::element pe = pair_arb_executor;
+        get_int(pe, "sender_core", cfg.pair_arb_executor.sender_core);
+        get_int(pe, "reconciler_core", cfg.pair_arb_executor.reconciler_core);
+        double leg_timeout_ms = 0.0;
+        if (get_double(pe, "leg_timeout_ms", leg_timeout_ms))
+            cfg.pair_arb_executor.leg_timeout_ns = static_cast<uint64_t>(leg_timeout_ms * params::timing::NS_PER_MS);
+        double total_timeout_ms = 0.0;
+        if (get_double(pe, "total_timeout_ms", total_timeout_ms))
+            cfg.pair_arb_executor.total_timeout_ns = static_cast<uint64_t>(total_timeout_ms * params::timing::NS_PER_MS);
+        get_double(pe, "max_imbalance_ratio", cfg.pair_arb_executor.max_imbalance_ratio);
+        get_bool(pe, "use_market_exit", cfg.pair_arb_executor.use_market_exit);
+        get_bool(pe, "log_all_orders", cfg.pair_arb_executor.log_all_orders);
+        get_int(pe, "queue_size", cfg.pair_arb_executor.queue_size);
+        get_int(pe, "max_active", cfg.pair_arb_executor.max_active);
     }
 
-    if (j.contains("venues") && j["venues"].is_array())
+    simdjson::dom::array venues;
+    if (get_array(doc, "venues", venues))
     {
         cfg.venues.clear();
         int auto_id = params::config::DEFAULT_VENUE_ID_START;
-        for (const auto &v : j["venues"])
+        for (simdjson::dom::element v : venues)
         {
             VenueConfig vc;
-            vc.id = v.contains("id") ? v["id"].get<int>() : auto_id++;
+            int id_val = 0;
+            if (get_int(v, "id", id_val)) {
+                vc.id = id_val;
+            } else {
+                vc.id = auto_id++;
+            }
             if (vc.id <= 0)
                 vc.id = auto_id++;
-            if (v.contains("name"))
-                vc.name = v["name"].get<std::string>();
-            if (v.contains("type"))
-                vc.type = v["type"].get<std::string>();
-            if (v.contains("rest_url"))
-                vc.rest_url = v["rest_url"].get<std::string>();
-            if (v.contains("ws_url"))
-                vc.ws_url = v["ws_url"].get<std::string>();
-            if (v.contains("api_key"))
-                vc.api_key = v["api_key"].get<std::string>();
-            if (v.contains("api_secret"))
-                vc.api_secret = v["api_secret"].get<std::string>();
-            if (v.contains("api_passphrase"))
-                vc.api_passphrase = v["api_passphrase"].get<std::string>();
-            if (v.contains("start_ccy"))
-                vc.start_ccy = v["start_ccy"].get<std::string>();
-            if (v.contains("use_fix"))
-                vc.use_fix = v["use_fix"].get<bool>();
+            get_string(v, "name", vc.name);
+            get_string(v, "type", vc.type);
+            get_string(v, "rest_url", vc.rest_url);
+            get_string(v, "ws_url", vc.ws_url);
+            get_string(v, "api_key", vc.api_key);
+            get_string(v, "api_secret", vc.api_secret);
+            get_string(v, "api_passphrase", vc.api_passphrase);
+            get_string(v, "start_ccy", vc.start_ccy);
+            get_bool(v, "use_fix", vc.use_fix);
             std::vector<std::string> file_list;
             std::vector<std::string> config_list;
             bool instruments_file_present = false;
             bool instruments_array_present = false;
-            if (v.contains("instruments_file"))
             {
-                if (!v["instruments_file"].is_string())
+                auto inst_file = v["instruments_file"];
+                if (!inst_file.error())
                 {
-                    std::cerr << "Invalid instruments_file for venue in " << path << "\n";
-                    return false;
-                }
-                vc.instruments_file = v["instruments_file"].get<std::string>();
-                if (vc.instruments_file.empty())
-                {
-                    std::cerr << "Empty instruments_file for venue in " << path << "\n";
-                    return false;
-                }
-                instruments_file_present = true;
-                std::filesystem::path resolved = resolve_instruments_path(base_dir, vc.instruments_file);
-                std::string err;
-                InstrumentFileMetadata file_meta;
-                if (!load_instruments_file(resolved, file_list, err, &file_meta))
-                {
-                    std::cerr << "Failed to load instruments_file " << resolved.string()
-                              << ": " << err << "\n";
-                    return false;
-                }
-                // Apply metadata from file (authoritative for start_ccy)
-                if (!file_meta.start_ccy.empty())
-                {
-                    if (!vc.start_ccy.empty() && vc.start_ccy != file_meta.start_ccy)
+                    std::string_view sv;
+                    if (inst_file.get_string().get(sv))
                     {
-                        std::cerr << "WARN: Venue '" << vc.name << "' start_ccy '"
-                                  << vc.start_ccy << "' overridden by instruments_file start_ccy '"
-                                  << file_meta.start_ccy << "'\n";
+                        std::cerr << "Invalid instruments_file for venue in " << path << "\n";
+                        return false;
                     }
-                    vc.start_ccy = file_meta.start_ccy;
-                }
-                else
-                {
-                    std::cerr << "ERROR: instruments_file " << resolved.string()
-                              << " missing #!start_ccy header\n";
-                    return false;
-                }
-                if (file_meta.venue_id > 0 && vc.id == 0)
-                    vc.id = file_meta.venue_id;
-                size_t invalid = 0;
-                file_list = normalize_list(file_list, &invalid);
-                if (invalid > 0)
-                {
-                    std::cerr << "WARN: skipped " << invalid
-                              << " invalid instruments in " << resolved.string() << "\n";
+                    vc.instruments_file.assign(sv.data(), sv.size());
+                    if (vc.instruments_file.empty())
+                    {
+                        std::cerr << "Empty instruments_file for venue in " << path << "\n";
+                        return false;
+                    }
+                    instruments_file_present = true;
+                    std::filesystem::path resolved = resolve_instruments_path(base_dir, vc.instruments_file);
+                    std::string err;
+                    InstrumentFileMetadata file_meta;
+                    if (!load_instruments_file(resolved, file_list, err, &file_meta))
+                    {
+                        std::cerr << "Failed to load instruments_file " << resolved.string()
+                                  << ": " << err << "\n";
+                        return false;
+                    }
+                    // Apply metadata from file (authoritative for start_ccy)
+                    if (!file_meta.start_ccy.empty())
+                    {
+                        if (!vc.start_ccy.empty() && vc.start_ccy != file_meta.start_ccy)
+                        {
+                            std::cerr << "WARN: Venue '" << vc.name << "' start_ccy '"
+                                      << vc.start_ccy << "' overridden by instruments_file start_ccy '"
+                                      << file_meta.start_ccy << "'\n";
+                        }
+                        vc.start_ccy = file_meta.start_ccy;
+                    }
+                    else
+                    {
+                        std::cerr << "ERROR: instruments_file " << resolved.string()
+                                  << " missing #!start_ccy header\n";
+                        return false;
+                    }
+                    if (file_meta.venue_id > 0 && vc.id == 0)
+                        vc.id = file_meta.venue_id;
+                    size_t invalid = 0;
+                    file_list = normalize_list(file_list, &invalid);
+                    if (invalid > 0)
+                    {
+                        std::cerr << "WARN: skipped " << invalid
+                                  << " invalid instruments in " << resolved.string() << "\n";
+                    }
                 }
             }
-            if (v.contains("instruments") && v["instruments"].is_array())
             {
-                instruments_array_present = true;
-                for (const auto &x : v["instruments"])
-                    if (x.is_string())
-                        config_list.push_back(x.get<std::string>());
-                size_t invalid = 0;
-                config_list = normalize_list(config_list, &invalid);
-                if (invalid > 0)
+                simdjson::dom::array inst_arr;
+                if (get_array(v, "instruments", inst_arr))
                 {
-                    std::cerr << "WARN: skipped " << invalid
-                              << " invalid instruments in venue config\n";
+                    instruments_array_present = true;
+                    for (simdjson::dom::element x : inst_arr)
+                    {
+                        std::string_view sv;
+                        if (!x.get_string().get(sv))
+                            config_list.emplace_back(sv);
+                    }
+                    size_t invalid = 0;
+                    config_list = normalize_list(config_list, &invalid);
+                    if (invalid > 0)
+                    {
+                        std::cerr << "WARN: skipped " << invalid
+                                  << " invalid instruments in venue config\n";
+                    }
                 }
             }
             if (instruments_file_present)
@@ -546,49 +646,49 @@ static bool parse_config_file(const char *path, AppConfig &cfg)
                 vc.instruments = std::move(config_list);
             }
             vc.instruments_explicit = instruments_file_present || instruments_array_present;
-            if (v.contains("snapshot_interval_ms"))
-                vc.snapshot_interval_ms = v["snapshot_interval_ms"].get<long>();
-            if (v.contains("ws_ping_interval_sec"))
-                vc.ws_ping_interval_sec = v["ws_ping_interval_sec"].get<int>();
-            if (v.contains("time_sync_interval_ms"))
-                vc.time_sync_interval_ms = v["time_sync_interval_ms"].get<int>();
-            if (v.contains("log_time_drift"))
-                vc.log_time_drift = v["log_time_drift"].get<bool>();
-            if (v.contains("use_depth"))
-                vc.use_depth = v["use_depth"].get<bool>();
-            if (v.contains("http_verify_tls"))
+            get_long(v, "snapshot_interval_ms", vc.snapshot_interval_ms);
+            get_int(v, "ws_ping_interval_sec", vc.ws_ping_interval_sec);
+            get_int(v, "time_sync_interval_ms", vc.time_sync_interval_ms);
+            get_bool(v, "log_time_drift", vc.log_time_drift);
+            get_bool(v, "use_depth", vc.use_depth);
             {
-                vc.http_verify_tls = v["http_verify_tls"].get<bool>();
-                vc.http_verify_tls_set = true;
+                simdjson::dom::element field;
+                if (!v["http_verify_tls"].get(field))
+                {
+                    bool val = false;
+                    if (parse_bool_value(field, val))
+                    {
+                        vc.http_verify_tls = val;
+                        vc.http_verify_tls_set = true;
+                    }
+                }
             }
-            if (v.contains("http_verbose"))
             {
-                vc.http_verbose = v["http_verbose"].get<bool>();
-                vc.http_verbose_set = true;
+                simdjson::dom::element field;
+                if (!v["http_verbose"].get(field))
+                {
+                    bool val = false;
+                    if (parse_bool_value(field, val))
+                    {
+                        vc.http_verbose = val;
+                        vc.http_verbose_set = true;
+                    }
+                }
             }
-            if (v.contains("stale_timeout_ms"))
-                vc.stale_timeout_ms = v["stale_timeout_ms"].get<long>();
-            if (v.contains("max_notional_per_leg"))
-                vc.max_notional_per_leg = v["max_notional_per_leg"].get<double>();
-            if (v.contains("max_concurrent_orders"))
-                vc.max_concurrent_orders = v["max_concurrent_orders"].get<int>();
-            if (v.contains("max_slip_bps"))
-                vc.max_slip_bps = v["max_slip_bps"].get<double>();
-            if (v.contains("rest_rate_per_sec"))
-                vc.rest_rate_per_sec = v["rest_rate_per_sec"].get<int>();
-            if (v.contains("rest_burst"))
-                vc.rest_burst = v["rest_burst"].get<int>();
-            if (v.contains("ingress_rate_per_sec"))
-                vc.ingress_rate_per_sec = v["ingress_rate_per_sec"].get<int>();
-            if (v.contains("ingress_burst"))
-                vc.ingress_burst = v["ingress_burst"].get<int>();
+            get_long(v, "stale_timeout_ms", vc.stale_timeout_ms);
+            get_double(v, "max_notional_per_leg", vc.max_notional_per_leg);
+            get_int(v, "max_concurrent_orders", vc.max_concurrent_orders);
+            get_double(v, "max_slip_bps", vc.max_slip_bps);
+            get_int(v, "rest_rate_per_sec", vc.rest_rate_per_sec);
+            get_int(v, "rest_burst", vc.rest_burst);
+            get_int(v, "ingress_rate_per_sec", vc.ingress_rate_per_sec);
+            get_int(v, "ingress_burst", vc.ingress_burst);
             // Per-venue fee configuration
-            if (v.contains("fees")) {
-                auto& f = v["fees"];
-                if (f.contains("taker_bps"))
-                    vc.fees.taker_bps = f["taker_bps"].get<double>();
-                if (f.contains("maker_bps"))
-                    vc.fees.maker_bps = f["maker_bps"].get<double>();
+            simdjson::dom::object fees;
+            if (get_object(v, "fees", fees)) {
+                simdjson::dom::element f = fees;
+                get_double(f, "taker_bps", vc.fees.taker_bps);
+                get_double(f, "maker_bps", vc.fees.maker_bps);
             }
             cfg.venues.push_back(vc);
         }

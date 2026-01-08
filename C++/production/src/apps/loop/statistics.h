@@ -23,21 +23,31 @@ extern std::atomic<uint64_t> g_positive_opportunities;
 extern std::atomic<uint64_t> g_opportunities_raw;
 extern std::atomic<uint64_t> g_opportunities_dropped;
 
-// Latency tracking
-extern std::atomic<uint64_t> g_latency_sum_ns;
+// Latency tracking (cycles)
+extern std::atomic<uint64_t> g_latency_sum_cycles;
 extern std::atomic<uint64_t> g_latency_count;
 // Separate cache lines for min/max to avoid false sharing (alignas on definition in .cpp)
-extern std::atomic<uint64_t> g_latency_max_ns;
-extern std::atomic<uint64_t> g_latency_min_ns;
+extern std::atomic<uint64_t> g_latency_max_cycles;
+extern std::atomic<uint64_t> g_latency_min_cycles;
 extern std::atomic<uint64_t> g_latency_buckets[params::tuning::LATENCY_BUCKET_COUNT];
+// Ingest-to-decision tracking (cycles)
+extern std::atomic<uint64_t> g_ingest_to_decision_sum_cycles;
+extern std::atomic<uint64_t> g_ingest_to_decision_count;
+extern std::atomic<uint64_t> g_ingest_to_decision_max_cycles;
+extern std::atomic<uint64_t> g_ingest_to_decision_min_cycles;
+extern std::atomic<uint64_t> g_ingest_to_decision_buckets[params::tuning::LATENCY_BUCKET_COUNT];
+extern std::atomic<uint64_t> g_ingest_to_decision_sum_cycles_by_venue[MAX_VENUE_STATS];
+extern std::atomic<uint64_t> g_ingest_to_decision_count_by_venue[MAX_VENUE_STATS];
+extern std::atomic<uint64_t> g_ingest_to_decision_min_cycles_by_venue[MAX_VENUE_STATS];
+extern std::atomic<uint64_t> g_ingest_to_decision_max_cycles_by_venue[MAX_VENUE_STATS];
 
-// Main loop timing
+// Main loop timing (cycles)
 extern std::atomic<uint64_t> g_loop_count;
-extern std::atomic<uint64_t> g_loop_total_ns;
-extern std::atomic<uint64_t> g_loop_poll_ns;
-extern std::atomic<uint64_t> g_loop_coordinator_ns;
-extern std::atomic<uint64_t> g_loop_pair_arb_ns;
-extern std::atomic<uint64_t> g_loop_max_ns;
+extern std::atomic<uint64_t> g_loop_total_cycles;
+extern std::atomic<uint64_t> g_loop_poll_cycles;
+extern std::atomic<uint64_t> g_loop_coordinator_cycles;
+extern std::atomic<uint64_t> g_loop_pair_arb_cycles;
+extern std::atomic<uint64_t> g_loop_max_cycles;
 extern std::atomic<uint64_t> g_loop_active_count;
 
 // Edge and filter counters
@@ -47,15 +57,15 @@ extern std::atomic<uint64_t> g_results_filtered_edge;
 extern std::atomic<uint64_t> g_results_filtered_nan;
 extern std::atomic<uint64_t> g_results_stale_per_venue[MAX_VENUE_STATS];
 
-// Quote counters
+// Quote counters (last quote times in cycles)
 extern std::atomic<uint64_t> g_quotes_received;
 extern std::atomic<uint64_t> g_quotes_per_venue[MAX_VENUE_STATS];
 extern std::atomic<uint64_t> g_quotes_invalid_indices;
 extern std::atomic<uint64_t> g_last_quote_time[MAX_VENUE_STATS];
 
-// IO context heartbeat
+// IO context heartbeat (cycles)
 extern std::atomic<uint64_t> g_ioc_heartbeat;
-extern std::atomic<uint64_t> g_ioc_last_heartbeat_ns;
+extern std::atomic<uint64_t> g_ioc_last_heartbeat_cycles;
 
 // Pair arb counter
 extern std::atomic<uint64_t> g_pair_arb_found;
@@ -63,10 +73,10 @@ extern std::atomic<uint64_t> g_pair_arb_found;
 // T3 Fast Path metrics
 extern std::atomic<uint64_t> g_t3_signals_verified;      // Signals that passed SIMD verification
 extern std::atomic<uint64_t> g_t3_signals_rejected;      // Signals rejected by SIMD verification
-extern std::atomic<uint64_t> g_t3_queue_latency_sum_ns;  // Sum of queue-to-verify latencies
+extern std::atomic<uint64_t> g_t3_queue_latency_sum_cycles;  // Sum of queue-to-verify latencies (cycles)
 extern std::atomic<uint64_t> g_t3_queue_latency_count;   // Count for averaging
-extern std::atomic<uint64_t> g_t3_queue_latency_max_ns;  // Max queue latency observed
-extern std::atomic<uint64_t> g_t3_verify_latency_sum_ns; // Sum of SIMD verify latencies
+extern std::atomic<uint64_t> g_t3_queue_latency_max_cycles;  // Max queue latency observed (cycles)
+extern std::atomic<uint64_t> g_t3_verify_latency_sum_cycles; // Sum of SIMD verify latencies (cycles)
 extern std::atomic<uint64_t> g_t3_verify_latency_count;  // Count for averaging
 extern std::atomic<uint64_t> g_t3_queue_depth_max;       // Max queue depth observed
 

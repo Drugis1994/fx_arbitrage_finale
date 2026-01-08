@@ -64,8 +64,8 @@ struct VerifiedPairArbSignal {
     double sell_fee_bps;
 
     // Timestamps for latency tracking
-    uint64_t tick_ts_ns;
-    uint64_t verify_ts_ns;
+    uint64_t tick_ts_cycles;    // cycles
+    uint64_t verify_ts_cycles;  // cycles
 
     // Ready for execution
     bool verified;
@@ -145,12 +145,12 @@ inline int pair_arb_verify_inline(
     if (!buy_state || !sell_state) [[unlikely]]
         return 0;
 
-    flat_ob::FlatOrderbook buy_asks, buy_bids;
-    if (!buy_state->get_flat_book_fast(sig.buy_instrument_id, buy_asks, buy_bids)) [[unlikely]]
+    flat_ob::FlatOrderbook buy_asks;
+    if (!buy_state->get_flat_asks_fast(sig.buy_instrument_id, buy_asks, buy_stream)) [[unlikely]]
         return 0;
 
-    flat_ob::FlatOrderbook sell_asks, sell_bids;
-    if (!sell_state->get_flat_book_fast(sig.sell_instrument_id, sell_asks, sell_bids)) [[unlikely]]
+    flat_ob::FlatOrderbook sell_bids;
+    if (!sell_state->get_flat_bids_fast(sig.sell_instrument_id, sell_bids, sell_stream)) [[unlikely]]
         return 0;
 
     // =========================================================================
@@ -266,8 +266,8 @@ inline int pair_arb_verify_inline(
     out->buy_fee_bps = fast_cfg.buy_fee_bps;
     out->sell_fee_bps = fast_cfg.sell_fee_bps;
 
-    out->tick_ts_ns = sig.queued_ts_ns;
-    out->verify_ts_ns = 0;  // Set by caller if needed
+    out->tick_ts_cycles = sig.queued_ts_cycles;
+    out->verify_ts_cycles = 0;  // Set by caller if needed (cycles)
 
     out->verified = true;
 
@@ -332,7 +332,7 @@ inline VerifiedSignalQueue g_verified_signal_queue;
 struct InlineStats {
     std::atomic<uint64_t> verified{0};
     std::atomic<uint64_t> rejected{0};
-    std::atomic<uint64_t> latency_sum_ns{0};
+    std::atomic<uint64_t> latency_sum_cycles{0};  // cycles
     std::atomic<uint64_t> latency_count{0};
 };
 

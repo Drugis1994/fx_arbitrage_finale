@@ -79,7 +79,7 @@ int main() {
             ASK[i * N_CCY + j] = mid + spread/2;
         }
     }
-    runtime_push_full(ctx, BID, ASK);
+    runtime_push_full(ctx, BID, ASK, ticks_now_cycles());
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     // Drain initial results
@@ -108,7 +108,7 @@ int main() {
         auto t0 = Clock::now();
 
         // PUSH phase (zero-string hot path)
-        runtime_push_tick_by_indices(ctx, rp.i0, rp.j0, 0, mid - spread/2, mid + spread/2, ticks_now_ns());
+        runtime_push_tick_by_indices(ctx, rp.i0, rp.j0, 0, mid - spread/2, mid + spread/2, ticks_now_cycles());
         auto t1 = Clock::now();
 
         // Small delay for processing

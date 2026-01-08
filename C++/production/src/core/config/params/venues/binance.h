@@ -35,11 +35,32 @@ namespace venues {
         constexpr size_t DEPTH_SNAPSHOT_LIMITS[] = {5, 10, 20, 50, 100, 500, 1000, 5000};
         constexpr size_t DEPTH_SNAPSHOT_LIMIT_COUNT = 8;
         constexpr const char* DEPTH_STREAM_SUFFIX = "@depth20@100ms";
+        constexpr size_t SUBSCRIBE_BATCH     = params::buffers::BINANCE_BATCH_SIZE;
+        constexpr size_t DEPTH_SUBSCRIBE_BATCH = 25;
+        // WS sharding limits (Spot, free/public tier assumptions):
+        // Docs: https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams
+        // 0 = unset (fill from docs before using in a shard manager).
+        constexpr size_t WS_MAX_STREAMS_PER_CONN = 0;
+        constexpr size_t WS_MAX_SUBS_PER_MSG = 0;
+        constexpr int WS_SUB_RATE_PER_SEC   = 0;
+        constexpr int WS_SUB_BURST          = 0;
         // FIX Protocol
         constexpr int FIX_HEARTBEAT_SEC      = 30;       // FIX heartbeat interval
         // Fees (default VIP0 tier: 0.10% = 10 bps)
         constexpr int64_t DEFAULT_COMMISSION = 10;       // Commission value (divide by 100 for bps)
         // Timestamp: milliseconds since epoch
+    }
+
+    // =========================================================================
+    // Binance USD-M Futures (public WS) - free/public tier assumptions
+    // Docs: https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams/Limitations
+    // =========================================================================
+    namespace binance_usdm {
+        // 0 = unset (fill from docs before using in a shard manager).
+        constexpr size_t WS_MAX_STREAMS_PER_CONN = 0;
+        constexpr size_t WS_MAX_SUBS_PER_MSG = 0;
+        constexpr int WS_SUB_RATE_PER_SEC   = 0;
+        constexpr int WS_SUB_BURST          = 0;
     }
 }
 

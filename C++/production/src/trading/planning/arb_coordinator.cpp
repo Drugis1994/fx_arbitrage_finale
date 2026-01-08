@@ -1,6 +1,8 @@
 #include "planning/arb_coordinator.h"
 
 #include <algorithm>
+#include <array>
+#include <cassert>
 #include <string.h>
 #include <string>
 #include <stdlib.h>
@@ -94,10 +96,13 @@ size_t arb_coordinator_step(ArbCoordinator *c)
         return trading_bot_step(&c->bots[0]);
 
     const size_t n = c->bots.size();
-    std::vector<uint8_t> busy(n, 0);
-    std::vector<uint8_t> placed(n, 0);
+#ifndef NDEBUG
+    assert(n <= ArbCoordinator::MAX_VENUE_LOOKUP);
+#endif
+    std::array<uint8_t, ArbCoordinator::MAX_VENUE_LOOKUP> busy{};
+    std::array<uint8_t, ArbCoordinator::MAX_VENUE_LOOKUP> placed{};
 
-    uint64_t now_ns = ticks_now_ns();
+    uint64_t now_cycles = ticks_now_cycles();
     for (size_t i = 0; i < n; ++i)
     {
         TradingBot &bot = c->bots[i];
@@ -127,7 +132,7 @@ size_t arb_coordinator_step(ArbCoordinator *c)
             if (busy[idx] || placed[idx])
                 continue;
 
-            if (trading_bot_try_execute(&c->bots[idx], r, now_ns))
+            if (trading_bot_try_execute(&c->bots[idx], r, now_cycles))
             {
                 placed[idx] = 1;
                 placed_total++;

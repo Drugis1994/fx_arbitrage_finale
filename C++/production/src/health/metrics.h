@@ -89,7 +89,7 @@ typedef struct metrics_venue {
     CacheLineAtomic<uint64_t> orders_rejected;
     CacheLineAtomic<uint64_t> order_event_dropped;
     CacheLineAtomic<int64_t> connected;            // 0 or 1
-    CacheLineAtomic<uint64_t> last_quote_ns;
+    CacheLineAtomic<uint64_t> last_quote_cycles;   // local cycles
     CacheLineAtomic<uint64_t> reconnect_count;
 } metrics_venue_t;
 
@@ -316,9 +316,9 @@ inline void record_order_latency(uint64_t latency_ns) {
 // Venue-Specific Updates
 // ---------------------------------------------------------------------------
 
-inline void update_venue_quote_time(int venue_id, uint64_t timestamp_ns) {
+inline void update_venue_quote_cycles(int venue_id, uint64_t timestamp_cycles) {
     if (venue_id >= 0 && venue_id < METRICS_MAX_VENUES) {
-        metrics_venue(venue_id)->last_quote_ns.store(timestamp_ns, std::memory_order_relaxed);
+        metrics_venue(venue_id)->last_quote_cycles.store(timestamp_cycles, std::memory_order_relaxed);
     }
 }
 

@@ -2,10 +2,8 @@
 /**
  * symbol_meta.h - Unified Symbol Metadata and Formatting Utilities
  *
- * Consolidates duplicated SymbolMeta structs from:
- * - BinanceWsApi::SymbolMeta
- * - BybitWsApi::SymbolMeta
- * - OkxWsApi::SymbolMeta
+ * Consolidates duplicated SymbolMeta structs from venue adapters
+ * (binance/bybit/okx and others) into one shared definition.
  *
  * Also provides shared quantity/price formatting functions.
  */

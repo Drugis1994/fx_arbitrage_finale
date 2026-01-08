@@ -36,14 +36,15 @@ static const size_t DEPTH_LEVELS = params::buffers::DEPTH_LEVELS;
 // =============================================================================
 // Quote Staleness Check
 // =============================================================================
-inline bool is_quote_stale(uint64_t ts, uint64_t now_ns, double max_age_ms, double *out_age_ms) {
-    if (max_age_ms <= 0.0 || ts == 0) {
-        if (out_age_ms) *out_age_ms = 0.0;
+inline bool is_quote_stale(uint64_t ts, uint64_t now_cycles, uint64_t max_age_cycles,
+                           uint64_t *out_age_cycles) {
+    if (max_age_cycles == 0 || ts == 0) {
+        if (out_age_cycles) *out_age_cycles = 0;
         return false;
     }
-    double age_ms = (now_ns >= ts) ? (double)(now_ns - ts) / params::timing::NS_TO_MS_DIVISOR : 0.0;
-    if (out_age_ms) *out_age_ms = age_ms;
-    return age_ms > max_age_ms;
+    uint64_t age_cycles = (now_cycles >= ts) ? (now_cycles - ts) : 0;
+    if (out_age_cycles) *out_age_cycles = age_cycles;
+    return age_cycles > max_age_cycles;
 }
 
 // =============================================================================
@@ -147,7 +148,7 @@ int fetch_depth_snapshot(const TradingBot *bot, const char *instrument, int inve
 // Async Leg Helpers
 // =============================================================================
 int async_plan_leg(TradingBot *bot, int from_idx, int to_idx, double amount_from,
-                    tri_leg_result_t *out);
+                    tri_leg_result_t *out, uint64_t now_cycles = 0);
 double async_filled_recv(const tri_leg_result_t *leg);
 double async_net_recv(const tri_leg_result_t *leg, double fee_bps);
 double async_spent_amount(const tri_leg_result_t *leg);

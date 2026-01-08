@@ -4,7 +4,7 @@
 
 set -e
 
-CONFIG=${1:-configs/config.json}
+CONFIG=${1:-production/config/config.json}
 
 # Find the best available build
 if [ -f "build-pgo-use/run_bot" ]; then

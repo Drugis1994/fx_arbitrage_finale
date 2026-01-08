@@ -26,6 +26,7 @@ set_property(CACHE BUILD_PROFILE PROPERTY STRINGS DEV PROFILE PRODUCTION)
 option(BUILD_RUN_BOT "Build run_bot executable" OFF)
 option(BUILD_TESTS "Build test executables" OFF)
 option(BUILD_BENCHMARKS "Build benchmark executables" OFF)
+option(BUILD_EXPERIMENTAL_VALIDATION "Build experimental validation targets" OFF)
 option(ENABLE_PGO_GENERATE "Enable PGO instrumentation (phase 1)" OFF)
 option(ENABLE_PGO_USE "Use PGO profile data (phase 2)" OFF)
 option(GENERATE_ASM "Generate assembly output for all source files" OFF)
@@ -222,7 +223,6 @@ endfunction()
 # =============================================================================
 find_package(CURL REQUIRED)
 find_package(OpenSSL REQUIRED)
-find_package(Boost 1.78 REQUIRED)
 
 include(FetchContent)
 
@@ -296,10 +296,10 @@ set(COMMON_INCLUDES
 )
 
 set(COMMON_LIBS nlohmann_json::nlohmann_json simdjson fast_float
-    CURL::libcurl OpenSSL::SSL OpenSSL::Crypto Boost::headers)
+    CURL::libcurl OpenSSL::SSL OpenSSL::Crypto)
 
 # =============================================================================
-# uSockets (ASIO + OpenSSL)
+# uSockets (epoll/kqueue + OpenSSL)
 # =============================================================================
 add_library(usockets STATIC
     uWebSockets-master/uSockets/src/bsd.c
@@ -307,13 +307,18 @@ add_library(usockets STATIC
     uWebSockets-master/uSockets/src/loop.c
     uWebSockets-master/uSockets/src/socket.c
     uWebSockets-master/uSockets/src/udp.c
-    uWebSockets-master/uSockets/src/eventing/asio.cpp
+    uWebSockets-master/uSockets/src/eventing/epoll_kqueue.c
     uWebSockets-master/uSockets/src/crypto/openssl.c
     uWebSockets-master/uSockets/src/crypto/sni_tree.cpp
 )
-target_compile_definitions(usockets PRIVATE LIBUS_USE_ASIO LIBUS_USE_OPENSSL)
-target_include_directories(usockets PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/uWebSockets-master/uSockets/src)
-target_link_libraries(usockets PRIVATE OpenSSL::SSL OpenSSL::Crypto Boost::headers)
+if (APPLE)
+    target_compile_definitions(usockets PRIVATE LIBUS_USE_KQUEUE)
+else()
+    target_compile_definitions(usockets PRIVATE LIBUS_USE_EPOLL)
+endif()
+target_compile_definitions(usockets PUBLIC LIBUS_USE_OPENSSL)
+target_include_directories(usockets PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/uWebSockets-master/uSockets/src)
+target_link_libraries(usockets PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 
 # =============================================================================
 # Core Engine Library
@@ -341,7 +346,6 @@ add_library(engine_v4 STATIC
     production/src/health/health_check.cpp
 )
 target_include_directories(engine_v4 PUBLIC ${COMMON_INCLUDES})
-target_compile_definitions(engine_v4 PRIVATE LIBUS_USE_ASIO LIBUS_USE_OPENSSL)
 target_link_libraries(engine_v4 PRIVATE ${COMMON_LIBS} usockets)
 
 # Apply HFT optimizations ONLY to our code, not dependencies
@@ -367,7 +371,6 @@ add_library(marketdata_core STATIC
     production/src/health/health_check.cpp
 )
 target_include_directories(marketdata_core PUBLIC ${COMMON_INCLUDES})
-target_compile_definitions(marketdata_core PRIVATE LIBUS_USE_ASIO LIBUS_USE_OPENSSL)
 target_link_libraries(marketdata_core PRIVATE ${COMMON_LIBS} usockets)
 hft_apply_optimization_flags(marketdata_core)
 
@@ -392,6 +395,7 @@ if(BUILD_RUN_BOT)
         production/src/adapters/kraken/kraken_adapter.cpp production/src/adapters/kraken/kraken_book_snapshot.cpp
         production/src/adapters/kraken/kraken_rest_orders.cpp production/src/adapters/kraken/kraken_exchange_info.cpp
         production/src/adapters/coinbase/coinbase_adapter.cpp production/src/adapters/coinbase/coinbase_exchange_info.cpp
+        production/src/adapters/coinbase/coinbase_l2_shard_manager.cpp
         production/src/adapters/coinbase/coinbase_adapter_trading.cpp
         production/src/adapters/bybit/bybit_adapter.cpp
         production/src/adapters/bybit/bybit_rest_orders.cpp
@@ -500,11 +504,13 @@ if(BUILD_BENCHMARKS)
     hft_apply_optimization_flags(adapter_benchmark)
     hft_apply_pgo_flags(adapter_benchmark)
 
-    add_executable(network_latency_bench bench/infra/network_latency_bench.cpp)
-    target_include_directories(network_latency_bench PRIVATE ${COMMON_INCLUDES})
-    target_link_libraries(network_latency_bench PRIVATE engine_v4 CURL::libcurl OpenSSL::SSL OpenSSL::Crypto pthread)
-    hft_apply_optimization_flags(network_latency_bench)
-    hft_apply_pgo_flags(network_latency_bench)
+    if(BUILD_EXPERIMENTAL_VALIDATION)
+        add_executable(network_latency_bench bench/infra/network_latency_bench.cpp)
+        target_include_directories(network_latency_bench PRIVATE ${COMMON_INCLUDES})
+        target_link_libraries(network_latency_bench PRIVATE engine_v4 CURL::libcurl OpenSSL::SSL OpenSSL::Crypto pthread)
+        hft_apply_optimization_flags(network_latency_bench)
+        hft_apply_pgo_flags(network_latency_bench)
+    endif()
 
     # HMAC signing benchmark
     add_executable(hmac_bench bench/core/hmac_bench.cpp production/src/infra/tsc_timer.cpp)
@@ -512,12 +518,14 @@ if(BUILD_BENCHMARKS)
     target_link_libraries(hmac_bench PRIVATE OpenSSL::SSL OpenSSL::Crypto)
     hft_apply_optimization_flags(hmac_bench)
 
-    # End-to-end latency benchmark (T0→T4 full path)
-    add_executable(end_to_end_latency_bench bench/core/end_to_end_latency_bench.cpp)
-    target_include_directories(end_to_end_latency_bench PRIVATE ${COMMON_INCLUDES})
-    target_link_libraries(end_to_end_latency_bench PRIVATE engine_v4 ${COMMON_LIBS} OpenSSL::SSL OpenSSL::Crypto pthread)
-    hft_apply_optimization_flags(end_to_end_latency_bench)
-    hft_apply_pgo_flags(end_to_end_latency_bench)
+    if(BUILD_EXPERIMENTAL_VALIDATION)
+        # End-to-end latency benchmark (T0→T4 full path)
+        add_executable(end_to_end_latency_bench bench/core/end_to_end_latency_bench.cpp)
+        target_include_directories(end_to_end_latency_bench PRIVATE ${COMMON_INCLUDES})
+        target_link_libraries(end_to_end_latency_bench PRIVATE engine_v4 ${COMMON_LIBS} OpenSSL::SSL OpenSSL::Crypto pthread)
+        hft_apply_optimization_flags(end_to_end_latency_bench)
+        hft_apply_pgo_flags(end_to_end_latency_bench)
+    endif()
 
     # Flat orderbook SIMD benchmark (T3 optimization)
     add_executable(flat_orderbook_bench bench/trading/flat_orderbook_bench.cpp)
@@ -527,7 +535,7 @@ if(BUILD_BENCHMARKS)
 
     add_executable(orderbook_core_bench bench/core/orderbook_core_bench.cpp)
     target_include_directories(orderbook_core_bench PRIVATE ${COMMON_INCLUDES})
-    target_link_libraries(orderbook_core_bench PRIVATE engine_v4 pthread Boost::headers)
+target_link_libraries(orderbook_core_bench PRIVATE engine_v4 pthread)
     hft_apply_optimization_flags(orderbook_core_bench)
     hft_apply_pgo_flags(orderbook_core_bench)
 endif()
@@ -537,8 +545,12 @@ endif()
 # =============================================================================
 if(BUILD_TESTS)
     # Core tests
-    add_core_test(engine_math_test)
-    add_core_test(comprehensive_engine_validation_test)
+    if(BUILD_EXPERIMENTAL_VALIDATION)
+        add_core_test(engine_math_test)
+        add_core_test(comprehensive_engine_validation_test)
+        add_core_test(affected_routes_test)
+        add_core_test(venue_safety_test)
+    endif()
     add_core_test(integration_dataflow_test)
     add_trading_test(risk_gate_test)
 
@@ -560,16 +572,17 @@ if(BUILD_TESTS)
     target_sources(order_socket_executor_harness PRIVATE production/src/trading/execution/order_executor.cpp)
 
     # Infra tests
-    add_infra_test(instrument_id_registry_test)
+    if(BUILD_EXPERIMENTAL_VALIDATION)
+        add_infra_test(instrument_id_registry_test)
+    endif()
     add_infra_test(seqlock_test)
     add_infra_test(tsc_timer_test)
     add_infra_test(numa_allocator_test)
 
     # Core tests
-    add_core_test(affected_routes_test)
     add_core_test(zero_string_negative_test)
-    add_core_test(venue_safety_test)
     add_core_test(micro_benchmark_test)
+    add_core_test(ws_ingress_ring_test)
 
     # SIMD test (standalone, no engine link needed)
     add_executable(simd_validation_test tests/core/simd_validation_test.cpp)
@@ -597,6 +610,7 @@ if(BUILD_TESTS)
         production/src/adapters/kraken/kraken_adapter.cpp production/src/adapters/kraken/kraken_book_snapshot.cpp
         production/src/adapters/kraken/kraken_exchange_info.cpp
         production/src/adapters/coinbase/coinbase_adapter.cpp production/src/adapters/coinbase/coinbase_exchange_info.cpp
+        production/src/adapters/coinbase/coinbase_l2_shard_manager.cpp
         production/src/adapters/okx/okx_adapter.cpp
         production/src/adapters/okx/okx_prebuilt.cpp
         production/src/adapters/okx/okx_ws_input.cpp

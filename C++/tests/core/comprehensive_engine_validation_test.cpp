@@ -571,7 +571,7 @@ static int run_scenario(runtime_ctx* ctx, const TestScenario& s, int scenario_nu
     printf("ENGINE EXECUTION:\n");
     printf("─────────────────\n");
 
-    uint64_t now = ticks_now_ns();
+    uint64_t now = ticks_now_cycles();
 
     // Push the tick prices
     // For triangles, we need to push the right pairs

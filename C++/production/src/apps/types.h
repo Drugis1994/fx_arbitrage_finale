@@ -53,7 +53,7 @@ struct VenueRouteStats {
 };
 
 struct StageSnapshot {
-    uint64_t ts_ns{0};
+    uint64_t ts_cycles{0};  // cycles
     uint64_t quotes_total{0};
     uint64_t opps_raw{0};
     uint64_t opps_filtered{0};
@@ -79,14 +79,14 @@ struct OrderState {
     double avg_price{0.0};
     double last_fill_qty{0.0};
     double last_fill_price{0.0};
-    int64_t ts_ns_local{0};
+    int64_t ts_local_cycles{0};  // cycles
     int64_t venue_seq{0};
     int error_code{0};
 };
 
 struct OrderStreamState {
-    int64_t last_disconnect_ns{0};
-    int64_t last_reconnect_ns{0};
-    int64_t last_resync_begin_ns{0};
-    int64_t last_resync_done_ns{0};
+    int64_t last_disconnect_cycles{0};   // cycles
+    int64_t last_reconnect_cycles{0};    // cycles
+    int64_t last_resync_begin_cycles{0}; // cycles
+    int64_t last_resync_done_cycles{0};  // cycles
 };

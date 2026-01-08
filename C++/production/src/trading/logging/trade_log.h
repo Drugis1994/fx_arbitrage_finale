@@ -14,7 +14,7 @@ typedef enum trade_log_type_t {
 
 typedef struct trade_log_event_t {
     uint64_t ts_epoch_ms;     // Wall clock (ms since epoch)
-    uint64_t ts_ns;           // Monotonic time (ns)
+    uint64_t ts_cycles;       // Monotonic time (cycles)
     int venue_id;
     int route_id;
     int is_async;

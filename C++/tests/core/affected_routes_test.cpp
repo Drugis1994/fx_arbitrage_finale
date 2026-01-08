@@ -84,7 +84,7 @@ int main() {
         }
     }
 
-    runtime_push_full(ctx, BID, ASK);
+    runtime_push_full(ctx, BID, ASK, ticks_now_cycles());
     std::this_thread::sleep_for(std::chrono::milliseconds(100));  // Let initial eval complete
 
     // Drain any initial results
@@ -112,7 +112,7 @@ int main() {
         double mid = 1.0 + (i - j) * 0.001 + rate_dist(rng) * 0.001;
         double spread = mid * 0.0001;
         const auto& rp = resolved[pair_idx];
-        runtime_push_tick_by_indices(ctx, rp.i0, rp.j0, 0, mid - spread/2, mid + spread/2, ticks_now_ns());
+        runtime_push_tick_by_indices(ctx, rp.i0, rp.j0, 0, mid - spread/2, mid + spread/2, ticks_now_cycles());
     }
 
     auto t1 = Clock::now();

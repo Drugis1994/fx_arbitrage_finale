@@ -26,6 +26,7 @@
 #include <cstring>
 #include "config/params.h"
 #include "core/utils/fast_math.h"  // fast_recip for hot path division elimination
+#include "core/utils/ticks.h"
 
 // =============================================================================
 // ZERO-SWITCH: Pre-include headers from pair_arb_inline.h (before namespace)
@@ -154,17 +155,8 @@ struct alignas(params::tuning::CACHE_LINE) QuoteSoA {
     // Each array is [PAIR_ARB_MAX_PAIRS][PAIR_ARB_MAX_VENUES]
     alignas(params::tuning::CACHE_LINE) double bids[PAIR_ARB_MAX_PAIRS][PAIR_ARB_MAX_VENUES];
     alignas(params::tuning::CACHE_LINE) double asks[PAIR_ARB_MAX_PAIRS][PAIR_ARB_MAX_VENUES];
-    alignas(params::tuning::CACHE_LINE) uint64_t ts_ns[PAIR_ARB_MAX_PAIRS][PAIR_ARB_MAX_VENUES];
+    alignas(params::tuning::CACHE_LINE) uint64_t ts_cycles[PAIR_ARB_MAX_PAIRS][PAIR_ARB_MAX_VENUES];  // cycles
     alignas(params::tuning::CACHE_LINE) int32_t instrument_ids[PAIR_ARB_MAX_PAIRS][PAIR_ARB_MAX_VENUES];
-};
-
-// Legacy struct for backward compatibility (used in signal building)
-struct PairArbQuote {
-    double bid;
-    double ask;
-    uint64_t ts_ns;
-    int32_t instrument_id{params::infra::INSTRUMENT_ID_INVALID};
-    int32_t _pad{0};
 };
 
 // Result of pair arb check (lightweight, stack-allocated)
@@ -180,9 +172,9 @@ struct PairArbSignal {
     double sell_price;    // Bid we receive
     double gross_bps;     // Spread before fees
     double net_bps;       // Spread after fees
-    uint64_t buy_ts_ns;   // Timestamp of buy quote
-    uint64_t sell_ts_ns;  // Timestamp of sell quote
-    uint64_t queued_ts_ns;// T3 Metrics: timestamp when signal was queued (for latency tracking)
+    uint64_t buy_ts_cycles;   // Timestamp of buy quote (cycles)
+    uint64_t sell_ts_cycles;  // Timestamp of sell quote (cycles)
+    uint64_t queued_ts_cycles;// T3 Metrics: timestamp when signal was queued (cycles)
 };
 
 // Pair arb signal callback type
@@ -213,7 +205,7 @@ struct alignas(params::tuning::CACHE_LINE) PairArbCache {
         double best_bid{0.0};                   // 8 bytes
         double best_ask{0.0};                   // 8 bytes
         // Frequently updated on opportunity detection
-        uint64_t opportunity_start_ns{0};       // When current opp started (0=none)
+        uint64_t opportunity_start_cycles{0};       // When current opp started (0=none, cycles)
         // Pad to full cache line to prevent false sharing with next struct
         uint64_t _pad[5]{};                     // Pad to 128 bytes (Apple Silicon)
     };
@@ -222,19 +214,13 @@ struct alignas(params::tuning::CACHE_LINE) PairArbCache {
 
     // Cold statistics - separate cache line, updated rarely
     struct alignas(params::tuning::CACHE_LINE) PairBestStats {
-        uint64_t last_lifetime_ns{0};           // Lifetime of last closed opp
+        uint64_t last_lifetime_cycles{0};           // Lifetime of last closed opp (cycles)
         uint64_t opportunities_count{0};        // Total opportunities detected
-        uint64_t total_lifetime_ns{0};          // Sum of all lifetimes (for avg)
+        uint64_t total_lifetime_cycles{0};          // Sum of all lifetimes (cycles)
         uint64_t _pad[5]{};                     // Pad to 128 bytes
     };
     static_assert(sizeof(PairBestStats) == params::tuning::CACHE_LINE,
                   "PairBestStats must be exactly one cache line");
-
-    // Legacy alias for backward compatibility
-    struct PairBest {
-        PairBestHot& hot;
-        PairBestStats& stats;
-    };
 
     PairBestHot pair_best_hot[PAIR_ARB_MAX_PAIRS];
     PairBestStats pair_best_stats[PAIR_ARB_MAX_PAIRS];
@@ -246,9 +232,9 @@ struct alignas(params::tuning::CACHE_LINE) PairArbCache {
     double max_age_ms{params::timing::MAX_QUOTE_AGE_MS};  // Max quote age
     double max_skew_ms{params::timing::MAX_SKEW_MS};      // Max timestamp difference between venues
 
-    // Precomputed at seal() for hot path - avoids multiplication per tick
-    double max_age_ns{params::timing::MAX_QUOTE_AGE_MS * params::timing::NS_PER_MS};
-    double max_skew_ns{params::timing::MAX_SKEW_MS * params::timing::NS_PER_MS};
+    // Precomputed at init/configure for hot path - avoids conversion per tick
+    tick_time_t max_age_cycles{0};   // cycles
+    tick_time_t max_skew_cycles{0};  // cycles
 
     // -------------------------------------------------------------------------
     // Callback for signals (set once, immutable after seal)
@@ -432,14 +418,14 @@ struct VenueScanResult {
 };
 
 // Inline helper: check single venue and update best bid/ask (SoA version)
-#define CHECK_VENUE_QUOTE_SOA(quotes, pair_id, v, now, max_age_ns, r) do { \
+#define CHECK_VENUE_QUOTE_SOA(quotes, pair_id, v, now, max_age_cycles, r) do { \
     double bid = (quotes).bids[pair_id][v]; \
     double ask = (quotes).asks[pair_id][v]; \
     if (bid > 0.0 && ask > 0.0) { \
-        uint64_t ts = (quotes).ts_ns[pair_id][v]; \
+        uint64_t ts = (quotes).ts_cycles[pair_id][v]; \
         bool fresh = true; \
-        if ((max_age_ns) > 0.0 && (now) > ts) { \
-            fresh = static_cast<double>((now) - ts) <= (max_age_ns); \
+        if ((max_age_cycles) > 0 && (now) > ts) { \
+            fresh = ((now) - ts) <= (max_age_cycles); \
         } \
         if (fresh) { \
             if (bid > (r).highest_bid) { \
@@ -461,16 +447,16 @@ inline void scan_venues_4(
     int pair_id,
     const int8_t* venue_ids,
     uint64_t now,
-    double max_age_ns,
+    tick_time_t max_age_cycles,
     VenueScanResult& r)
 {
     r = {};  // Reset to defaults
     r.lowest_ask = params::risk::PRICE_INFINITY;
 
-    CHECK_VENUE_QUOTE_SOA(quotes, pair_id, venue_ids[0], now, max_age_ns, r);
-    CHECK_VENUE_QUOTE_SOA(quotes, pair_id, venue_ids[1], now, max_age_ns, r);
-    CHECK_VENUE_QUOTE_SOA(quotes, pair_id, venue_ids[2], now, max_age_ns, r);
-    CHECK_VENUE_QUOTE_SOA(quotes, pair_id, venue_ids[3], now, max_age_ns, r);
+    CHECK_VENUE_QUOTE_SOA(quotes, pair_id, venue_ids[0], now, max_age_cycles, r);
+    CHECK_VENUE_QUOTE_SOA(quotes, pair_id, venue_ids[1], now, max_age_cycles, r);
+    CHECK_VENUE_QUOTE_SOA(quotes, pair_id, venue_ids[2], now, max_age_cycles, r);
+    CHECK_VENUE_QUOTE_SOA(quotes, pair_id, venue_ids[3], now, max_age_cycles, r);
 }
 
 // Generic N-venue scan (fallback for non-4 venue configs)
@@ -481,14 +467,14 @@ inline void scan_venues_n(
     const int8_t* venue_ids,
     int venue_count,
     uint64_t now,
-    double max_age_ns,
+    tick_time_t max_age_cycles,
     VenueScanResult& r)
 {
     r = {};
     r.lowest_ask = params::risk::PRICE_INFINITY;
 
     for (int i = 0; i < venue_count; ++i) {
-        CHECK_VENUE_QUOTE_SOA(quotes, pair_id, venue_ids[i], now, max_age_ns, r);
+        CHECK_VENUE_QUOTE_SOA(quotes, pair_id, venue_ids[i], now, max_age_cycles, r);
     }
 }
 
@@ -502,7 +488,7 @@ inline void scan_venues_n(
  * @param venue_id Venue ID (0-15)
  * @param bid           Bid price (native exchange format)
  * @param ask           Ask price (native exchange format)
- * @param ts_ns         Ingress timestamp (nanoseconds)
+ * @param ts_cycles         Ingress timestamp (cycles)
  * @param instrument_id T3 Fast Path: adapter's instrument_id for O(1) book lookup (-1 if not available)
  *
  * @return 1 if signal emitted, 0 otherwise
@@ -513,7 +499,7 @@ inline int pair_arb_cache_on_tick(
     int i0, int j0,
     int venue_id,
     double bid, double ask,
-    uint64_t ts_ns,
+    uint64_t ts_cycles,
     int32_t instrument_id = params::infra::INSTRUMENT_ID_INVALID)
 {
     // Quick bail if not sealed (should never happen in production)
@@ -561,13 +547,13 @@ inline int pair_arb_cache_on_tick(
     // Update quote (SoA layout - no lock needed, single writer per venue)
     cache->quotes.bids[pair_id][venue_id] = bid;
     cache->quotes.asks[pair_id][venue_id] = ask;
-    cache->quotes.ts_ns[pair_id][venue_id] = ts_ns;
+    cache->quotes.ts_cycles[pair_id][venue_id] = ts_cycles;
     cache->quotes.instrument_ids[pair_id][venue_id] = instrument_id;
 
     // OPTIMIZATION: Unrolled venue scan (48% faster for 4 venues)
     // Dispatch to specialized 4-venue path or generic N-venue fallback
-    const uint64_t now = ts_ns;
-    const double max_age_ns = cache->max_age_ns;  // Precomputed at seal()
+    const uint64_t now = ts_cycles;
+    const tick_time_t max_age_cycles = cache->max_age_cycles;  // Precomputed at seal()
 
     // CACHE OPTIMIZATION: Prefetch bids/asks arrays for all venues before scan
     // SoA layout means bids are contiguous - single prefetch covers multiple venues
@@ -576,9 +562,9 @@ inline int pair_arb_cache_on_tick(
 
     VenueScanResult scan;
     if (cache->venue_count == params::strategies::pair_arb::UNROLLED_VENUE_COUNT) [[likely]] {
-        scan_venues_4(cache->quotes, pair_id, cache->venue_ids, now, max_age_ns, scan);
+        scan_venues_4(cache->quotes, pair_id, cache->venue_ids, now, max_age_cycles, scan);
     } else {
-        scan_venues_n(cache->quotes, pair_id, cache->venue_ids, cache->venue_count, now, max_age_ns, scan);
+        scan_venues_n(cache->quotes, pair_id, cache->venue_ids, cache->venue_count, now, max_age_cycles, scan);
     }
 
     // Extract results for subsequent checks
@@ -606,12 +592,12 @@ inline int pair_arb_cache_on_tick(
     if (highest_bid <= lowest_ask) [[likely]]
         return 0;
 
-    // Check skew (timestamp difference) - compare directly in nanoseconds
-    if (cache->max_skew_ns > 0.0) {
-        uint64_t skew_ns = (highest_bid_ts > lowest_ask_ts)
+    // Check skew (timestamp difference) - compare directly in cycles
+    if (cache->max_skew_cycles > 0) {
+        uint64_t skew_cycles = (highest_bid_ts > lowest_ask_ts)
             ? (highest_bid_ts - lowest_ask_ts)
             : (lowest_ask_ts - highest_bid_ts);
-        if (static_cast<double>(skew_ns) > cache->max_skew_ns) [[unlikely]]
+        if (skew_cycles > cache->max_skew_cycles) [[unlikely]]
             return 0;
     }
 
@@ -626,14 +612,14 @@ inline int pair_arb_cache_on_tick(
     if (net_bps < cache->min_spread_bps) [[likely]] {
         // Opportunity ended - close and record lifetime if one was active
         auto& pb_hot = cache->pair_best_hot[pair_id];
-        uint64_t start = pb_hot.opportunity_start_ns;
-        if (start > 0 && ts_ns > start) [[unlikely]] {
-            uint64_t lifetime = ts_ns - start;
-            pb_hot.opportunity_start_ns = 0;
+        uint64_t start = pb_hot.opportunity_start_cycles;
+        if (start > 0 && ts_cycles > start) [[unlikely]] {
+            uint64_t lifetime = ts_cycles - start;
+            pb_hot.opportunity_start_cycles = 0;
             // Cold path: update stats (separate cache line)
             auto& pb_stats = cache->pair_best_stats[pair_id];
-            pb_stats.last_lifetime_ns = lifetime;
-            pb_stats.total_lifetime_ns += lifetime;
+            pb_stats.last_lifetime_cycles = lifetime;
+            pb_stats.total_lifetime_cycles += lifetime;
         }
         return 0;
     }
@@ -651,14 +637,14 @@ inline int pair_arb_cache_on_tick(
     sig.sell_price = highest_bid;
     sig.gross_bps = (price_ratio - 1.0) * params::tuning::BPS_SCALE;
     sig.net_bps = net_bps;
-    sig.buy_ts_ns = lowest_ask_ts;
-    sig.sell_ts_ns = highest_bid_ts;
-    sig.queued_ts_ns = ts_ns;  // T3 Metrics: capture queue time for latency tracking
+    sig.buy_ts_cycles = lowest_ask_ts;
+    sig.sell_ts_cycles = highest_bid_ts;
+    sig.queued_ts_cycles = ts_cycles;  // T3 Metrics: capture queue time for latency tracking
 
     // Track opportunity lifetime: record start time if this is a new opportunity
     auto& pb_hot = cache->pair_best_hot[pair_id];
-    if (pb_hot.opportunity_start_ns == 0) [[unlikely]] {
-        pb_hot.opportunity_start_ns = ts_ns;
+    if (pb_hot.opportunity_start_cycles == 0) [[unlikely]] {
+        pb_hot.opportunity_start_cycles = ts_cycles;
         // Cold path: update stats (separate cache line, only on NEW opportunity)
         cache->pair_best_stats[pair_id].opportunities_count++;
     }
@@ -824,21 +810,21 @@ inline size_t pair_arb_cache_drain_signals(PairArbCache* cache, PairArbSignal* o
  *
  * @param cache The pair arb cache
  * @param pair_id Pair ID to check
- * @param ts_ns Current timestamp
- * @return Lifetime in nanoseconds (0 if no active opportunity)
+ * @param ts_cycles Current timestamp (cycles)
+ * @return Lifetime in cycles (0 if no active opportunity)
  */
-inline uint64_t pair_arb_cache_close_opportunity(PairArbCache* cache, int pair_id, uint64_t ts_ns) {
+inline uint64_t pair_arb_cache_close_opportunity(PairArbCache* cache, int pair_id, uint64_t ts_cycles) {
     if (!cache || pair_id < 0 || pair_id >= cache->n_pairs) return 0;
 
     auto& pb_hot = cache->pair_best_hot[pair_id];
     auto& pb_stats = cache->pair_best_stats[pair_id];
-    uint64_t start = pb_hot.opportunity_start_ns;
-    if (start == 0 || ts_ns <= start) return 0;
+    uint64_t start = pb_hot.opportunity_start_cycles;
+    if (start == 0 || ts_cycles <= start) return 0;
 
-    pb_hot.opportunity_start_ns = 0;
-    uint64_t lifetime = ts_ns - start;
-    pb_stats.last_lifetime_ns = lifetime;
-    pb_stats.total_lifetime_ns += lifetime;
+    pb_hot.opportunity_start_cycles = 0;
+    uint64_t lifetime = ts_cycles - start;
+    pb_stats.last_lifetime_cycles = lifetime;
+    pb_stats.total_lifetime_cycles += lifetime;
     return lifetime;
 }
 
@@ -847,9 +833,9 @@ inline uint64_t pair_arb_cache_close_opportunity(PairArbCache* cache, int pair_i
  */
 struct PairArbLifetimeStats {
     uint64_t opportunities_count;   // Total opportunities detected
-    uint64_t total_lifetime_ns;     // Sum of all lifetimes
-    uint64_t last_lifetime_ns;      // Most recent opportunity lifetime
-    uint64_t current_start_ns;      // Active opportunity start (0 if none)
+    uint64_t total_lifetime_cycles;     // Sum of all lifetimes (cycles)
+    uint64_t last_lifetime_cycles;      // Most recent opportunity lifetime (cycles)
+    uint64_t current_start_cycles;      // Active opportunity start (0 if none, cycles)
     double avg_lifetime_ms;         // Average lifetime in milliseconds
 };
 
@@ -860,13 +846,13 @@ inline PairArbLifetimeStats pair_arb_cache_get_lifetime_stats(const PairArbCache
     const auto& pb_hot = cache->pair_best_hot[pair_id];
     const auto& pb_stats = cache->pair_best_stats[pair_id];
     stats.opportunities_count = pb_stats.opportunities_count;
-    stats.total_lifetime_ns = pb_stats.total_lifetime_ns;
-    stats.last_lifetime_ns = pb_stats.last_lifetime_ns;
-    stats.current_start_ns = pb_hot.opportunity_start_ns;
+    stats.total_lifetime_cycles = pb_stats.total_lifetime_cycles;
+    stats.last_lifetime_cycles = pb_stats.last_lifetime_cycles;
+    stats.current_start_cycles = pb_hot.opportunity_start_cycles;
 
-    if (stats.opportunities_count > 0 && stats.total_lifetime_ns > 0) {
-        stats.avg_lifetime_ms = static_cast<double>(stats.total_lifetime_ns) /
-                                 static_cast<double>(stats.opportunities_count) / params::timing::NS_TO_MS_DIVISOR;
+    if (stats.opportunities_count > 0 && stats.total_lifetime_cycles > 0) {
+        uint64_t avg_cycles = stats.total_lifetime_cycles / stats.opportunities_count;
+        stats.avg_lifetime_ms = ticks_cycles_to_ms_f(avg_cycles);
     }
     return stats;
 }
@@ -876,7 +862,7 @@ inline PairArbLifetimeStats pair_arb_cache_get_lifetime_stats(const PairArbCache
  */
 struct PairArbAggregateStats {
     uint64_t total_opportunities;   // Total across all pairs
-    uint64_t total_lifetime_ns;     // Sum of all lifetimes
+    uint64_t total_lifetime_cycles;     // Sum of all lifetimes
     uint64_t active_opportunities;  // Currently active
     double avg_lifetime_ms;         // Average lifetime in milliseconds
     double min_lifetime_ms;         // Shortest observed
@@ -894,19 +880,19 @@ inline PairArbAggregateStats pair_arb_cache_get_aggregate_stats(const PairArbCac
         const auto& pb_hot = cache->pair_best_hot[p];
         const auto& pb_stats = cache->pair_best_stats[p];
         stats.total_opportunities += pb_stats.opportunities_count;
-        stats.total_lifetime_ns += pb_stats.total_lifetime_ns;
-        if (pb_hot.opportunity_start_ns > 0) ++stats.active_opportunities;
+        stats.total_lifetime_cycles += pb_stats.total_lifetime_cycles;
+        if (pb_hot.opportunity_start_cycles > 0) ++stats.active_opportunities;
 
-        if (pb_stats.last_lifetime_ns > 0) {
-            double last_ms = static_cast<double>(pb_stats.last_lifetime_ns) / params::timing::NS_TO_MS_DIVISOR;
+        if (pb_stats.last_lifetime_cycles > 0) {
+            double last_ms = ticks_cycles_to_ms_f(pb_stats.last_lifetime_cycles);
             if (last_ms < stats.min_lifetime_ms) stats.min_lifetime_ms = last_ms;
             if (last_ms > stats.max_lifetime_ms) stats.max_lifetime_ms = last_ms;
         }
     }
 
-    if (stats.total_opportunities > 0 && stats.total_lifetime_ns > 0) {
-        stats.avg_lifetime_ms = static_cast<double>(stats.total_lifetime_ns) /
-                                 static_cast<double>(stats.total_opportunities) / params::timing::NS_TO_MS_DIVISOR;
+    if (stats.total_opportunities > 0 && stats.total_lifetime_cycles > 0) {
+        uint64_t avg_cycles = stats.total_lifetime_cycles / stats.total_opportunities;
+        stats.avg_lifetime_ms = ticks_cycles_to_ms_f(avg_cycles);
     }
 
     if (stats.min_lifetime_ms > params::risk::TIME_NEVER_SET_THRESHOLD) stats.min_lifetime_ms = 0;  // No data
@@ -925,7 +911,6 @@ using strategies::pair_arb::PAIR_ARB_MAX_VENUES;
 using strategies::pair_arb::PAIR_ARB_MAX_CCY;
 
 // Types
-using PairArbQuote = strategies::pair_arb::PairArbQuote;
 using PairArbSignal = strategies::pair_arb::PairArbSignal;
 using PairArbCache = strategies::pair_arb::PairArbCache;
 using pair_arb_signal_cb = strategies::pair_arb::pair_arb_signal_cb;

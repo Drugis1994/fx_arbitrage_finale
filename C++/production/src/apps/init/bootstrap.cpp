@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cctype>
 #include <atomic>
 
 using namespace venue_init;
@@ -101,7 +102,7 @@ bool init_balance_infrastructure(const AppConfig& cfg) {
         .max_abs_diff = params::risk::MAX_ABS_DIFF,
         .max_rel_diff = params::risk::MAX_REL_DIFF,
         .persist_path = ledger_path,
-        .persist_interval_ns = ledger_interval_cycles
+        .persist_interval_cycles = ledger_interval_cycles
     };
     inventory_ledger_init(&inv_cfg);
 
@@ -152,7 +153,59 @@ void init_health_metrics(const AppConfig& cfg) {
     }
 }
 
-void register_standard_metrics() {
+namespace {
+    struct IngestDecisionVenueGaugeCtx {
+        int venue_id;
+        uint8_t kind;
+    };
+
+    constexpr uint8_t kIngestVenueAvg = 0;
+    constexpr uint8_t kIngestVenueMin = 1;
+    constexpr uint8_t kIngestVenueMax = 2;
+
+    std::string sanitize_metric_suffix(const std::string& name) {
+        std::string out;
+        out.reserve(name.size());
+        for (unsigned char ch : name) {
+            if (std::isalnum(ch)) {
+                out.push_back(static_cast<char>(std::tolower(ch)));
+            } else {
+                out.push_back('_');
+            }
+        }
+        if (out.empty()) {
+            out = "venue";
+        }
+        return out;
+    }
+
+    double ingest_to_decision_venue_gauge(void* ctx) {
+        auto* gctx = static_cast<const IngestDecisionVenueGaugeCtx*>(ctx);
+        if (!gctx) return 0.0;
+        int v = gctx->venue_id;
+        if (v < 0 || v >= MAX_VENUE_STATS) return 0.0;
+        switch (gctx->kind) {
+            case kIngestVenueAvg: {
+                uint64_t count = g_ingest_to_decision_count_by_venue[v].load(std::memory_order_relaxed);
+                if (count == 0) return 0.0;
+                uint64_t sum_cycles = g_ingest_to_decision_sum_cycles_by_venue[v].load(std::memory_order_relaxed);
+                return static_cast<double>(ticks_cycles_to_ns(sum_cycles / count));
+            }
+            case kIngestVenueMin: {
+                uint64_t v_min = g_ingest_to_decision_min_cycles_by_venue[v].load(std::memory_order_relaxed);
+                return v_min == 0 ? 0.0 : static_cast<double>(ticks_cycles_to_ns(v_min));
+            }
+            case kIngestVenueMax: {
+                uint64_t v_max = g_ingest_to_decision_max_cycles_by_venue[v].load(std::memory_order_relaxed);
+                return v_max == 0 ? 0.0 : static_cast<double>(ticks_cycles_to_ns(v_max));
+            }
+            default:
+                return 0.0;
+        }
+    }
+}  // namespace
+
+void register_standard_metrics(const std::vector<VenueCtx>& venues) {
     if (!g_metrics_exporter || !*g_metrics_exporter) return;
 
     // Register counters that read our existing atomics
@@ -181,16 +234,73 @@ void register_standard_metrics() {
         [](void*) -> double {
             uint64_t count = g_latency_count.load(std::memory_order_relaxed);
             if (count == 0) return 0.0;
-            uint64_t sum = g_latency_sum_ns.load(std::memory_order_relaxed);
-            return static_cast<double>(sum) / static_cast<double>(count);
+            uint64_t sum_cycles = g_latency_sum_cycles.load(std::memory_order_relaxed);
+            uint64_t avg_cycles = sum_cycles / count;
+            return static_cast<double>(ticks_cycles_to_ns(avg_cycles));
         }, nullptr);
     g_metrics_exporter->register_gauge("latency_min_ns", "Minimum tick-to-decision latency",
         [](void*) -> double {
-            uint64_t v = g_latency_min_ns.load(std::memory_order_relaxed);
-            return v == UINT64_MAX ? 0.0 : static_cast<double>(v);
+            uint64_t v = g_latency_min_cycles.load(std::memory_order_relaxed);
+            return v == UINT64_MAX ? 0.0 : static_cast<double>(ticks_cycles_to_ns(v));
         }, nullptr);
     g_metrics_exporter->register_gauge("latency_max_ns", "Maximum tick-to-decision latency",
-        [](void*) -> double { return static_cast<double>(g_latency_max_ns.load(std::memory_order_relaxed)); }, nullptr);
+        [](void*) -> double {
+            return static_cast<double>(ticks_cycles_to_ns(g_latency_max_cycles.load(std::memory_order_relaxed)));
+        }, nullptr);
+
+    g_metrics_exporter->register_gauge("ingest_to_decision_avg_ns", "Average ingest-to-decision latency in nanoseconds",
+        [](void*) -> double {
+            uint64_t count = g_ingest_to_decision_count.load(std::memory_order_relaxed);
+            if (count == 0) return 0.0;
+            uint64_t sum_cycles = g_ingest_to_decision_sum_cycles.load(std::memory_order_relaxed);
+            uint64_t avg_cycles = sum_cycles / count;
+            return static_cast<double>(ticks_cycles_to_ns(avg_cycles));
+        }, nullptr);
+    g_metrics_exporter->register_gauge("ingest_to_decision_min_ns", "Minimum ingest-to-decision latency",
+        [](void*) -> double {
+            uint64_t v = g_ingest_to_decision_min_cycles.load(std::memory_order_relaxed);
+            return v == UINT64_MAX ? 0.0 : static_cast<double>(ticks_cycles_to_ns(v));
+        }, nullptr);
+    g_metrics_exporter->register_gauge("ingest_to_decision_max_ns", "Maximum ingest-to-decision latency",
+        [](void*) -> double {
+            return static_cast<double>(ticks_cycles_to_ns(g_ingest_to_decision_max_cycles.load(std::memory_order_relaxed)));
+        }, nullptr);
+
+    static std::vector<IngestDecisionVenueGaugeCtx> ingest_ctxs;
+    static std::vector<std::string> ingest_metric_names;
+    ingest_ctxs.clear();
+    ingest_metric_names.clear();
+    ingest_ctxs.reserve(venues.size() * 3);
+    ingest_metric_names.reserve(venues.size() * 3);
+
+    for (const auto& v : venues) {
+        std::string suffix = sanitize_metric_suffix(v.name);
+        suffix += "_id" + std::to_string(v.id);
+
+        ingest_ctxs.push_back({v.id, kIngestVenueAvg});
+        ingest_metric_names.push_back("ingest_to_decision_avg_ns_" + suffix);
+        g_metrics_exporter->register_gauge(
+            ingest_metric_names.back().c_str(),
+            "Average ingest-to-decision latency per venue (ns)",
+            ingest_to_decision_venue_gauge,
+            &ingest_ctxs.back());
+
+        ingest_ctxs.push_back({v.id, kIngestVenueMin});
+        ingest_metric_names.push_back("ingest_to_decision_min_ns_" + suffix);
+        g_metrics_exporter->register_gauge(
+            ingest_metric_names.back().c_str(),
+            "Minimum ingest-to-decision latency per venue (ns)",
+            ingest_to_decision_venue_gauge,
+            &ingest_ctxs.back());
+
+        ingest_ctxs.push_back({v.id, kIngestVenueMax});
+        ingest_metric_names.push_back("ingest_to_decision_max_ns_" + suffix);
+        g_metrics_exporter->register_gauge(
+            ingest_metric_names.back().c_str(),
+            "Maximum ingest-to-decision latency per venue (ns)",
+            ingest_to_decision_venue_gauge,
+            &ingest_ctxs.back());
+    }
 }
 
 bool start_metrics_server() {

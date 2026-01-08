@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 
 BUILD_DIR="${1:-build-pgo-gen}"
 PGO_DIR="pgo_data"  # Shared at project root (matches CMakeLists.txt)
-CONFIG="${2:-configs/config.mainnet-readonly.json}"
+CONFIG="${2:-production/config/config.mainnet-readonly.json}"
 
 echo "=== PGO Training Script ==="
 echo "Build dir: $BUILD_DIR"

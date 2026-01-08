@@ -57,8 +57,8 @@ typedef struct alignas(params::tuning::CACHE_LINE) async_order_t {
     std::atomic<int> status;        // async_order_status_t (atomic for cross-thread visibility)
     uint64_t id;                    // Unique order ID for tracking
     int venue_id;                   // Which venue this order is on
-    uint64_t submit_time_ns;        // When order was submitted (for RTT calc)
-    uint64_t complete_time_ns;      // When response received
+    uint64_t submit_time_cycles;        // When order was submitted (for RTT calc)
+    uint64_t complete_time_cycles;      // When response received
     const char* error_msg;          // Error message (static string, valid when status < 0)
     void* user_data;                // User-provided context
     // Cold field - fill data accessed only after completion
@@ -129,9 +129,9 @@ struct venue_stream_t {
     // Must be called before connect() for indices to be populated
     void (*set_runtime_ctx)(venue_stream_t *self, void *runtime_ctx);
 
-    // === Preload Metadata (MUST call BEFORE io_context starts) ===
+    // === Preload Metadata (MUST call BEFORE loop starts) ===
     // Performs all blocking HTTP operations (time sync, exchange info, fees)
-    // that would otherwise block the io_context during connect().
+    // that would otherwise block the loop during connect().
     // Call this from main thread before starting the IO thread.
     // Returns: PRELOAD_OK on success, or negative error code on failure
     int (*preload_metadata)(venue_stream_t *self, const char **symbols, size_t n_symbols);
@@ -157,7 +157,7 @@ struct venue_stream_t {
     // === Status ===
     int (*is_connected)(venue_stream_t *self);
     venue_conn_status_t (*get_status)(venue_stream_t *self);
-    uint64_t (*last_activity_ns)(venue_stream_t *self);
+    uint64_t (*last_activity_cycles)(venue_stream_t *self);
     double (*messages_per_sec)(venue_stream_t *self);
 
     // === Fee Info ===
@@ -278,10 +278,10 @@ typedef struct venue_config_t {
     int rate_limit_per_sec;
     int rate_limit_burst;
 
-    // HFT: Shared io_context for single-threaded event loop
+    // HFT: Shared event loop for single-threaded callbacks
     // If non-NULL, venue uses this instead of creating its own
     // This ensures all callbacks serialize on one thread (no seqlock races)
-    void *shared_ioc;              // boost::asio::io_context* (cast in C++)
+    void *shared_ioc;              // usockets_hft::Loop* (cast in C++)
 } venue_config_t;
 
 // Create venue streams (returns NULL on failure)

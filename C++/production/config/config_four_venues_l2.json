@@ -1,0 +1,82 @@
+{
+  "_comment": "4-venue L2 verification config (explicit use_depth per venue)",
+  "mode": "readonly",
+  "confirm_production": false,
+  "instruments": [],
+  "start_ccy": "USDT",
+  "ws_ping_interval_sec": 25,
+  "stale_timeout_ms": 5000,
+  "rest_rate_per_sec": 25,
+  "rest_burst": 50,
+  "venues": [
+    {
+      "id": 1,
+      "name": "binance",
+      "type": "binance_native",
+      "rest_url": "https://api.binance.com",
+      "ws_url": "wss://stream.binance.com:9443",
+      "use_depth": true,
+      "channels": {
+        "l1": ["bookTicker"],
+        "l2": ["depth@100ms"]
+      },
+      "ws_ping_interval_sec": 25,
+      "stale_timeout_ms": 5000,
+      "rest_rate_per_sec": 50,
+      "rest_burst": 100,
+      "instruments_file": "instrument_lists/binance.txt"
+    },
+    {
+      "id": 2,
+      "name": "okx",
+      "type": "okx_native",
+      "rest_url": "https://eea.okx.com",
+      "ws_url": "wss://wseea.okx.com:8443/ws/v5/public",
+      "use_depth": true,
+      "channels": {
+        "l1": ["bbo-tbt"],
+        "l2": ["books5"]
+      },
+      "ws_ping_interval_sec": 25,
+      "stale_timeout_ms": 5000,
+      "rest_rate_per_sec": 15,
+      "rest_burst": 30,
+      "instruments_file": "instrument_lists/okx.txt"
+    },
+    {
+      "id": 3,
+      "name": "kraken",
+      "type": "kraken_native",
+      "rest_url": "https://api.kraken.com",
+      "ws_url": "wss://ws.kraken.com",
+      "use_depth": true,
+      "channels": {
+        "l1": ["ticker"],
+        "l2": ["book(depth=25)"]
+      },
+      "ws_ping_interval_sec": 25,
+      "stale_timeout_ms": 5000,
+      "rest_rate_per_sec": 10,
+      "rest_burst": 20,
+      "instruments_file": "instrument_lists/kraken.txt"
+    },
+    {
+      "id": 4,
+      "name": "coinbase",
+      "type": "coinbase_native",
+      "rest_url": "https://api.coinbase.com",
+      "ws_url": "wss://advanced-trade-ws.coinbase.com",
+      "use_depth": true,
+      "channels": {
+        "l1": ["ticker"],
+        "l2": ["level2"],
+        "aux": ["heartbeats"]
+      },
+      "ws_ping_interval_sec": 25,
+      "stale_timeout_ms": 5000,
+      "rest_rate_per_sec": 25,
+      "rest_burst": 30,
+      "instruments_file": "instrument_lists/coinbase.txt"
+    }
+  ]
+}

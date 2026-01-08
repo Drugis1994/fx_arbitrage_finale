@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+
 namespace params {
 
 // =============================================================================
@@ -25,7 +27,23 @@ namespace venues {
         constexpr int WS_API_MAX_RETRIES     = 0;        // 0 = infinite retries for WS API
         // Depth
         constexpr int DEPTH_LEVELS           = 5;        // books5, books, books-l2-tbt
+        constexpr size_t SUBSCRIBE_BATCH     = params::buffers::OKX_BATCH_SIZE;
+        constexpr size_t DEPTH_SUBSCRIBE_BATCH = 50;
         // Timestamp: ISO 8601 format (YYYY-MM-DDTHH:MM:SS.sssZ)
+    }
+
+    // =========================================================================
+    // OKX v5 public WS - free/public tier assumptions
+    // Docs:
+    // - https://app.okx.com/docs-v5/en/ (WebSocket Connect section)
+    // - https://www.okx.com/docs-v5/trick_en/ (orderbook channel tiering)
+    // =========================================================================
+    namespace okx_public {
+        // 0 = unset (fill from docs before using in a shard manager).
+        constexpr size_t WS_MAX_ARGS_PER_CONN = 0;
+        constexpr size_t WS_MAX_SUBS_PER_MSG = 0;
+        constexpr int WS_SUB_RATE_PER_SEC   = 0;
+        constexpr int WS_SUB_BURST          = 0;
     }
 }
 

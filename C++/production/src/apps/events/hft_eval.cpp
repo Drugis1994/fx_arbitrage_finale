@@ -13,6 +13,11 @@
 #include "health/metrics.h"
 #include "pair_arb/pair_eval.h"  // T3 Fast Path: pair_arb_cache_on_tick
 #include "trading/bot/tri_audit.h"
+#include "venue_id_mapper.h"
+#include "apps/init/venue_supervisor.h"
+#include "utils/logger.h"
+#include <array>
+#include <cassert>
 #include <cstdio>
 
 namespace hft_eval {
@@ -23,7 +28,7 @@ namespace hft_eval {
 
 bool g_use_sync_eval = true;
 double g_max_edge_bps = 0.0;
-uint64_t g_max_route_age_ns = 0;
+uint64_t g_max_route_age_cycles = 0;  // cycles (tsc)
 
 // =============================================================================
 // Health Infrastructure (set by Run.cpp)
@@ -37,6 +42,7 @@ health::MetricsExporter* g_metrics_exporter = nullptr;
 // =============================================================================
 
 static runtime_ctx* g_ctx = nullptr;
+static venue_supervisor::VenueSupervisor* g_venue_supervisor = nullptr;
 
 void set_runtime_ctx(runtime_ctx* ctx) {
     g_ctx = ctx;
@@ -44,6 +50,22 @@ void set_runtime_ctx(runtime_ctx* ctx) {
 
 runtime_ctx* get_runtime_ctx() {
     return g_ctx;
+}
+
+void set_venue_supervisor(venue_supervisor::VenueSupervisor* supervisor) {
+    g_venue_supervisor = supervisor;
+}
+
+uint64_t venue_ready_mask() {
+    return g_venue_supervisor ? g_venue_supervisor->ready_mask() : 0;
+}
+
+bool venue_all_connected() {
+    return g_venue_supervisor ? g_venue_supervisor->all_connected() : false;
+}
+
+bool venue_status_snapshot(int venue_id, venue_supervisor::VenueStatusSnapshot* out) {
+    return g_venue_supervisor ? g_venue_supervisor->snapshot(venue_id, out) : false;
 }
 
 // =============================================================================
@@ -65,8 +87,18 @@ strategies::pair_arb::PairArbCache* get_pair_arb_cache() {
 // Utility
 // =============================================================================
 
-static inline uint64_t now_ns() {
-    return timer::mono_ns();
+[[gnu::always_inline]] inline bool normalize_quote_timestamps(venue_quote_t& q) {
+    uint64_t local_cycles = q.ts_local_cycles;
+    if (local_cycles == 0) {
+        local_cycles = ticks_now_cycles();
+    }
+    if (local_cycles == 0) {
+        return false;
+    }
+    q.ts_local_cycles = local_cycles;
+    // Force cycles-only invariant; exchange timestamps are normalized in hot path.
+    q.ts_exchange_cycles = local_cycles;
+    return true;
 }
 
 // =============================================================================
@@ -84,11 +116,23 @@ namespace {
 
     // Thread-local latency tracking (P1.1: eliminates CAS loop contention)
     struct alignas(params::tuning::CACHE_LINE) TLLatencyStats {
-        uint64_t min_ns = UINT64_MAX;
-        uint64_t max_ns = 0;
-        uint64_t sum_ns = 0;
+        uint64_t min_cycles = UINT64_MAX;
+        uint64_t max_cycles = 0;
+        uint64_t sum_cycles = 0;
         uint64_t count = 0;
         uint64_t buckets[params::tuning::LATENCY_BUCKET_COUNT] = {};
+    };
+
+    struct alignas(params::tuning::CACHE_LINE) TLIngestDecisionStats {
+        uint64_t min_cycles = UINT64_MAX;
+        uint64_t max_cycles = 0;
+        uint64_t sum_cycles = 0;
+        uint64_t count = 0;
+        uint64_t buckets[params::tuning::LATENCY_BUCKET_COUNT] = {};
+        uint64_t sum_cycles_by_venue[MAX_VENUE_STATS] = {};
+        uint64_t count_by_venue[MAX_VENUE_STATS] = {};
+        uint64_t min_cycles_by_venue[MAX_VENUE_STATS] = {};
+        uint64_t max_cycles_by_venue[MAX_VENUE_STATS] = {};
     };
 
     // Thread-local per-venue stats (P1.2: eliminates per-venue atomics)
@@ -98,6 +142,7 @@ namespace {
     };
 
     thread_local TLLatencyStats tl_latency{};
+    thread_local TLIngestDecisionStats tl_ingest_to_decision{};
     thread_local TLVenueStats tl_venue{};
     thread_local uint64_t tl_tick_counter = 0;
 
@@ -106,20 +151,20 @@ namespace {
     void flush_latency_stats() {
         using namespace stats;
         if (tl_latency.count > 0) {
-            g_latency_sum_ns.fetch_add(tl_latency.sum_ns, std::memory_order_relaxed);
+            g_latency_sum_cycles.fetch_add(tl_latency.sum_cycles, std::memory_order_relaxed);
             g_latency_count.fetch_add(tl_latency.count, std::memory_order_relaxed);
 
             // Min (single-attempt CAS - OK if it fails, another thread updated)
-            uint64_t old_min = g_latency_min_ns.load(std::memory_order_relaxed);
-            if (tl_latency.min_ns < old_min) {
-                g_latency_min_ns.compare_exchange_strong(old_min, tl_latency.min_ns,
+            uint64_t old_min = g_latency_min_cycles.load(std::memory_order_relaxed);
+            if (tl_latency.min_cycles < old_min) {
+                g_latency_min_cycles.compare_exchange_strong(old_min, tl_latency.min_cycles,
                     std::memory_order_relaxed, std::memory_order_relaxed);
             }
 
             // Max (single-attempt CAS - OK if it fails, another thread updated)
-            uint64_t old_max = g_latency_max_ns.load(std::memory_order_relaxed);
-            if (tl_latency.max_ns > old_max) {
-                g_latency_max_ns.compare_exchange_strong(old_max, tl_latency.max_ns,
+            uint64_t old_max = g_latency_max_cycles.load(std::memory_order_relaxed);
+            if (tl_latency.max_cycles > old_max) {
+                g_latency_max_cycles.compare_exchange_strong(old_max, tl_latency.max_cycles,
                     std::memory_order_relaxed, std::memory_order_relaxed);
             }
 
@@ -132,6 +177,62 @@ namespace {
 
             // Reset
             tl_latency = TLLatencyStats{};
+        }
+    }
+
+    [[gnu::noinline]]
+    void flush_ingest_to_decision_stats() {
+        using namespace stats;
+        if (tl_ingest_to_decision.count > 0) {
+            g_ingest_to_decision_sum_cycles.fetch_add(tl_ingest_to_decision.sum_cycles, std::memory_order_relaxed);
+            g_ingest_to_decision_count.fetch_add(tl_ingest_to_decision.count, std::memory_order_relaxed);
+
+            uint64_t old_min = g_ingest_to_decision_min_cycles.load(std::memory_order_relaxed);
+            if (tl_ingest_to_decision.min_cycles < old_min) {
+                g_ingest_to_decision_min_cycles.compare_exchange_strong(
+                    old_min, tl_ingest_to_decision.min_cycles,
+                    std::memory_order_relaxed, std::memory_order_relaxed);
+            }
+
+            uint64_t old_max = g_ingest_to_decision_max_cycles.load(std::memory_order_relaxed);
+            if (tl_ingest_to_decision.max_cycles > old_max) {
+                g_ingest_to_decision_max_cycles.compare_exchange_strong(
+                    old_max, tl_ingest_to_decision.max_cycles,
+                    std::memory_order_relaxed, std::memory_order_relaxed);
+            }
+
+            for (int b = 0; b < params::tuning::LATENCY_BUCKET_COUNT; ++b) {
+                if (tl_ingest_to_decision.buckets[b] > 0) {
+                    g_ingest_to_decision_buckets[b].fetch_add(
+                        tl_ingest_to_decision.buckets[b], std::memory_order_relaxed);
+                }
+            }
+
+            for (int v = 0; v < MAX_VENUE_STATS; ++v) {
+                uint64_t v_count = tl_ingest_to_decision.count_by_venue[v];
+                if (v_count == 0) {
+                    continue;
+                }
+                g_ingest_to_decision_sum_cycles_by_venue[v].fetch_add(
+                    tl_ingest_to_decision.sum_cycles_by_venue[v], std::memory_order_relaxed);
+                g_ingest_to_decision_count_by_venue[v].fetch_add(v_count, std::memory_order_relaxed);
+
+                uint64_t v_min = tl_ingest_to_decision.min_cycles_by_venue[v];
+                uint64_t old_min = g_ingest_to_decision_min_cycles_by_venue[v].load(std::memory_order_relaxed);
+                if (old_min == 0 || v_min < old_min) {
+                    g_ingest_to_decision_min_cycles_by_venue[v].compare_exchange_strong(
+                        old_min, v_min, std::memory_order_relaxed, std::memory_order_relaxed);
+                }
+
+                uint64_t v_max = tl_ingest_to_decision.max_cycles_by_venue[v];
+                uint64_t old_max = g_ingest_to_decision_max_cycles_by_venue[v].load(std::memory_order_relaxed);
+                if (v_max > old_max) {
+                    g_ingest_to_decision_max_cycles_by_venue[v].compare_exchange_strong(
+                        old_max, v_max, std::memory_order_relaxed, std::memory_order_relaxed);
+                }
+            }
+
+            tl_ingest_to_decision = TLIngestDecisionStats{};
         }
     }
 
@@ -151,26 +252,70 @@ namespace {
     }
 
     // Update thread-local latency (inline hot path)
-    // Bucket thresholds match params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[]
+    // Bucket thresholds match params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[] (converted to cycles once)
     // Inline for hot path performance - see params.h for threshold documentation
     [[gnu::always_inline]]
-    inline void record_latency(uint64_t lat_ns) {
-        tl_latency.sum_ns += lat_ns;
+    inline void record_latency(uint64_t lat_cycles) {
+        tl_latency.sum_cycles += lat_cycles;
         tl_latency.count++;
-        if (lat_ns < tl_latency.min_ns) tl_latency.min_ns = lat_ns;
-        if (lat_ns > tl_latency.max_ns) tl_latency.max_ns = lat_ns;
+        if (lat_cycles < tl_latency.min_cycles) tl_latency.min_cycles = lat_cycles;
+        if (lat_cycles > tl_latency.max_cycles) tl_latency.max_cycles = lat_cycles;
 
-        // Bucket: <50ns, <100ns, <250ns, <500ns, <1µs, <5µs, <10µs, >=10µs
+        // Bucket: <50ns, <100ns, <250ns, <500ns, <1µs, <5µs, <1ms, >=1ms
         // Thresholds defined in params::tuning::LATENCY_BUCKET_THRESHOLDS_NS
-        int bucket = (lat_ns < params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[0]) ? 0 :
-                     (lat_ns < params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[1]) ? 1 :
-                     (lat_ns < params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[2]) ? 2 :
-                     (lat_ns < params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[3]) ? 3 :
-                     (lat_ns < params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[4]) ? 4 :
-                     (lat_ns < params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[5]) ? 5 :
-                     (lat_ns < params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[6]) ? 6
+        static const std::array<uint64_t, params::tuning::LATENCY_BUCKET_COUNT - 1> buckets = []() {
+            std::array<uint64_t, params::tuning::LATENCY_BUCKET_COUNT - 1> out{};
+            for (size_t i = 0; i < out.size(); ++i) {
+                out[i] = ticks_ns_to_cycles(params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[i]);
+            }
+            return out;
+        }();
+        int bucket = (lat_cycles < buckets[0]) ? 0 :
+                     (lat_cycles < buckets[1]) ? 1 :
+                     (lat_cycles < buckets[2]) ? 2 :
+                     (lat_cycles < buckets[3]) ? 3 :
+                     (lat_cycles < buckets[4]) ? 4 :
+                     (lat_cycles < buckets[5]) ? 5 :
+                     (lat_cycles < buckets[6]) ? 6
                      : (params::tuning::LATENCY_BUCKET_COUNT - 1);
         tl_latency.buckets[bucket]++;
+    }
+
+    [[gnu::always_inline]]
+    inline void record_ingest_to_decision(uint64_t cycles, int venue_id) {
+        tl_ingest_to_decision.sum_cycles += cycles;
+        tl_ingest_to_decision.count++;
+        if (cycles < tl_ingest_to_decision.min_cycles) tl_ingest_to_decision.min_cycles = cycles;
+        if (cycles > tl_ingest_to_decision.max_cycles) tl_ingest_to_decision.max_cycles = cycles;
+
+        if (venue_id >= 0 && venue_id < MAX_VENUE_STATS) {
+            uint64_t &v_count = tl_ingest_to_decision.count_by_venue[venue_id];
+            v_count++;
+            tl_ingest_to_decision.sum_cycles_by_venue[venue_id] += cycles;
+            if (v_count == 1 || cycles < tl_ingest_to_decision.min_cycles_by_venue[venue_id]) {
+                tl_ingest_to_decision.min_cycles_by_venue[venue_id] = cycles;
+            }
+            if (cycles > tl_ingest_to_decision.max_cycles_by_venue[venue_id]) {
+                tl_ingest_to_decision.max_cycles_by_venue[venue_id] = cycles;
+            }
+        }
+
+        static const std::array<uint64_t, params::tuning::LATENCY_BUCKET_COUNT - 1> buckets = []() {
+            std::array<uint64_t, params::tuning::LATENCY_BUCKET_COUNT - 1> out{};
+            for (size_t i = 0; i < out.size(); ++i) {
+                out[i] = ticks_ns_to_cycles(params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[i]);
+            }
+            return out;
+        }();
+        int bucket = (cycles < buckets[0]) ? 0 :
+                     (cycles < buckets[1]) ? 1 :
+                     (cycles < buckets[2]) ? 2 :
+                     (cycles < buckets[3]) ? 3 :
+                     (cycles < buckets[4]) ? 4 :
+                     (cycles < buckets[5]) ? 5 :
+                     (cycles < buckets[6]) ? 6
+                     : (params::tuning::LATENCY_BUCKET_COUNT - 1);
+        tl_ingest_to_decision.buckets[bucket]++;
     }
 }
 
@@ -178,9 +323,23 @@ void on_quote(const venue_quote_t* quote, void* user) {
     (void)user;
     if (!g_ctx || !quote) return;
 
+    auto* mutable_quote = const_cast<venue_quote_t*>(quote);
+    if (!normalize_quote_timestamps(*mutable_quote)) {
+        return;
+    }
+#ifndef NDEBUG
+    assert(mutable_quote->ts_local_cycles != 0 && mutable_quote->ts_exchange_cycles != 0);
+    assert(mutable_quote->ts_exchange_cycles == mutable_quote->ts_local_cycles);
+#endif
+
+    if (quote->bid <= 0.0 || quote->ask <= 0.0) return;
+    if (g_venue_supervisor) {
+        g_venue_supervisor->on_quote(*mutable_quote);
+    }
+
     using namespace stats;
 
-    uint64_t now = now_ns();
+    const uint64_t now = mutable_quote->ts_local_cycles;
     if (tri_audit_should_block_ingest(now)) {
         return;
     }
@@ -200,10 +359,19 @@ void on_quote(const venue_quote_t* quote, void* user) {
 
     // Health checker: record quote for freshness tracking (~1ns)
     if (g_health_checker) {
-        g_health_checker->record_quote(quote->venue_id);
+        int health_id = order_handler::VenueIdMapper::instance().to_health_id(quote->venue_id);
+        if (health_id != order_handler::VENUE_ID_INVALID) {
+            g_health_checker->record_quote(health_id);
+        }
     }
-    // Metrics: increment per-venue quote counter
-    metrics::inc_quotes_venue(quote->venue_id);
+    // Metrics: increment per-venue quote counter (order_bus IDs)
+    int metrics_id = order_handler::VenueIdMapper::instance().to_order_bus_id(quote->venue_id);
+    if (metrics_id != order_handler::VENUE_ID_INVALID) {
+        metrics::inc_quotes_venue(metrics_id);
+        metrics::update_venue_quote_cycles(metrics_id, now);
+    } else {
+        metrics::inc_quotes();
+    }
 
     // Skip quotes without resolved indices (should never happen after connect)
     if (!quote->indices_valid) {
@@ -213,7 +381,7 @@ void on_quote(const venue_quote_t* quote, void* user) {
 
     runtime_audit_update_quote(g_ctx, quote);
 
-    uint64_t t0 = now;
+    const uint64_t t0 = now;
 
     // ========================================================================
     // T3 PAIR ARB FAST PATH: ~31ns tick-to-signal (parallel to triangle arb)
@@ -226,7 +394,7 @@ void on_quote(const venue_quote_t* quote, void* user) {
             quote->i0, quote->j0,
             quote->venue_id,
             quote->bid, quote->ask,
-            quote->ts_local,
+            quote->ts_local_cycles,
             quote->instrument_id);  // T3: enables O(1) depth lookup
     }
 
@@ -245,16 +413,18 @@ void on_quote(const venue_quote_t* quote, void* user) {
     runtime_push_tick_sync_by_indices(g_ctx,
         quote->i0, quote->j0,
         quote->venue_id, quote->bid, quote->ask,
-        quote->ts_local, results, params::buffers::SYNC_RESULTS_MAX, &n_results);
+        quote->ts_local_cycles, results, params::buffers::SYNC_RESULTS_MAX, &n_results);
 
     // P1.1: Measure eval latency using batched thread-local tracking
     // Eliminates CAS contention: ~0.2ns amortized vs ~10ns per CAS loop
-    uint64_t lat_ns = now_ns() - t0;
-    record_latency(lat_ns);
+    uint64_t lat_cycles = ticks_now_cycles() - t0;
+    record_latency(lat_cycles);
+    record_ingest_to_decision(lat_cycles, quote->venue_id);
 
     // Periodic flush of latency stats (every 64 ticks)
     if ((tl_tick_counter & TL_FLUSH_MASK) == 0) [[unlikely]] {
         flush_latency_stats();
+        flush_ingest_to_decision_stats();
     }
 
     g_sync_eval_count.fetch_add(1, std::memory_order_relaxed);
@@ -279,7 +449,7 @@ void on_quote(const venue_quote_t* quote, void* user) {
                 ++dropped_edge;
                 continue;
             }
-            if (g_max_route_age_ns > 0 && r.oldest_leg_age_ns > g_max_route_age_ns) [[unlikely]] {
+            if (g_max_route_age_cycles > 0 && r.oldest_leg_age_cycles > g_max_route_age_cycles) [[unlikely]] {
                 ++dropped_stale;
                 if (r.leg1_venue_id >= 0 && r.leg1_venue_id < MAX_VENUE_STATS) {
                     g_results_stale_per_venue[r.leg1_venue_id].fetch_add(1, std::memory_order_relaxed);
@@ -348,8 +518,9 @@ void on_quote(const venue_quote_t* quote, void* user) {
             // Deduplication for triangle arb printing
             static int last_tri_route_id = -1;
             static double last_tri_edge = 0.0;
-            static uint64_t last_tri_print_ns = 0;
-            const uint64_t tri_print_cooldown_ns = params::timing::TRI_ARB_LOG_COOLDOWN_NS;
+            static uint64_t last_tri_print_cycles = 0;
+            static const uint64_t tri_print_cooldown_cycles =
+                ticks_ns_to_cycles(params::timing::TRI_ARB_LOG_COOLDOWN_NS);
 
             for (size_t i = 0; i < n_results; ++i) {
                 const result_t& r = results[i];
@@ -370,7 +541,7 @@ void on_quote(const venue_quote_t* quote, void* user) {
 
                 if (edge_bps > 0) {
                     uint64_t now_print = t0;
-                    bool cooldown_expired = (now_print - last_tri_print_ns) > tri_print_cooldown_ns;
+                    bool cooldown_expired = (now_print - last_tri_print_cycles) > tri_print_cooldown_cycles;
                     bool is_different = (r.route_id != last_tri_route_id) ||
                                         (fabs(edge_bps - last_tri_edge) > params::apps::TRI_PRINT_EDGE_DELTA_BPS);
 
@@ -385,7 +556,7 @@ void on_quote(const venue_quote_t* quote, void* user) {
                                 cross_venue ? " [CROSS-VENUE]" : "");
                         last_tri_route_id = r.route_id;
                         last_tri_edge = edge_bps;
-                        last_tri_print_ns = now_print;
+                        last_tri_print_cycles = now_print;
                     }
                 }
             }
@@ -399,19 +570,33 @@ void on_quote(const venue_quote_t* quote, void* user) {
 void on_balance(const venue_balance_t* bal, void* user) {
     (void)user;
     if (!bal) return;
-    uint64_t ts = bal->ts_local ? tsc_to_ns_fast(bal->ts_local) : ticks_now_ns();
+    uint64_t ts = static_cast<uint64_t>(bal->ts_local_cycles);
+    if (ts == 0)
+        return;
     balance_cache_update(bal->venue_id, bal->currency, bal->free, bal->locked, ts);
     double total = bal->total > 0.0 ? bal->total : (bal->free + bal->locked);
     inventory_ledger_on_balance(bal->venue_id, bal->currency, total, ts);
 }
 
+void on_depth(const venue_depth_t* depth, void* user) {
+    (void)user;
+    if (!depth || !g_venue_supervisor) return;
+    g_venue_supervisor->on_depth(*depth);
+}
+
 void on_error(int venue_id, const char* msg, void* user) {
     (void)user;
-    fprintf(stderr, "Warning: venue %d error: %s\n", venue_id, msg);
+    if (g_venue_supervisor) {
+        g_venue_supervisor->on_error(venue_id);
+    }
+    log_warn("hft_eval", "venue_error", "venue=%d msg=%s", venue_id, msg ? msg : "");
 }
 
 void on_status(int venue_id, venue_conn_status_t status, void* user) {
     (void)user;
+    if (g_venue_supervisor) {
+        g_venue_supervisor->on_status(venue_id, status);
+    }
     const char* status_str = "unknown";
     bool connected = false;
     switch (status) {
@@ -421,14 +606,19 @@ void on_status(int venue_id, venue_conn_status_t status, void* user) {
         case VENUE_RECONNECTING: status_str = "reconnecting"; connected = false; break;
         case VENUE_ERROR: status_str = "error"; connected = false; break;
     }
-    fprintf(stderr, "Venue %d status: %s\n", venue_id, status_str);
+    log_info("hft_eval", "venue_status", "venue=%d status=%s", venue_id, status_str);
+
+    int health_id = order_handler::VenueIdMapper::instance().to_health_id(venue_id);
+    int metrics_id = order_handler::VenueIdMapper::instance().to_order_bus_id(venue_id);
 
     // Update health checker (~1ns atomic store)
-    if (g_health_checker) {
-        g_health_checker->set_venue_connected(venue_id, connected);
+    if (g_health_checker && health_id != order_handler::VENUE_ID_INVALID) {
+        g_health_checker->set_venue_connected(health_id, connected);
     }
-    // Update metrics gauge
-    metrics::set_venue_connected(venue_id, connected);
+    // Update metrics gauge (order_bus IDs)
+    if (metrics_id != order_handler::VENUE_ID_INVALID) {
+        metrics::set_venue_connected(metrics_id, connected);
+    }
 }
 
 }  // namespace hft_eval

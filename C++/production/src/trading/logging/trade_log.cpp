@@ -11,6 +11,7 @@
 #include "utils/ringbuffer.h"
 #include "utils/ticks.h"
 #include "core/config/params.h"
+#include "core/utils/thread_utils.h"
 
 namespace {
 constexpr size_t TRADE_LOG_RING_CAP = params::buffers::TRADE_LOG_RING_CAPACITY;
@@ -68,10 +69,11 @@ void write_header(FILE *f)
 void write_event(FILE *f, const trade_log_event_t &ev)
 {
     const char *mode = ev.is_async ? "async" : "sync";
+    uint64_t ts_ns = tsc_to_ns(ev.ts_cycles);
     fprintf(f,
             "%llu,%llu,%s,%d,%s,%d,%s,%s,%s,%s,%.8f,%.8f,%.8f,%.4f,%.4f,%s\n",
             (unsigned long long)ev.ts_epoch_ms,
-            (unsigned long long)ev.ts_ns,
+            (unsigned long long)ts_ns,
             type_str(ev.type),
             ev.venue_id,
             ev.venue,
@@ -90,6 +92,7 @@ void write_event(FILE *f, const trade_log_event_t &ev)
 
 void trade_log_loop()
 {
+    thread_utils::set_thread_name("trade_log");
     trade_log_event_t ev;
     while (g_trade_log_running.load(std::memory_order_acquire)) {
         bool wrote = false;
@@ -164,8 +167,8 @@ void trade_log_emit(const trade_log_event_t *ev)
         return;
 
     trade_log_event_t tmp = *ev;
-    if (tmp.ts_ns == 0)
-        tmp.ts_ns = ticks_now_ns();
+    if (tmp.ts_cycles == 0)
+        tmp.ts_cycles = ticks_now_cycles();
     if (tmp.ts_epoch_ms == 0)
         tmp.ts_epoch_ms = now_epoch_ms();
     sanitize_note(tmp.note, sizeof(tmp.note), tmp.note);

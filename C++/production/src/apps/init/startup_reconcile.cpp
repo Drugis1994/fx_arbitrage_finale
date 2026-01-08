@@ -24,7 +24,7 @@ bool reconcile_venue(VenueCtx& v, bool require_open_orders) {
     }
 
     bool ok = true;
-    uint64_t now = ticks_now_ns();
+    uint64_t now = ticks_now_cycles();
 
     if (!v.stream->get_balances) {
         fprintf(stderr, "⚠️  reconcile: %s missing get_balances\n", v.name.c_str());
@@ -39,7 +39,7 @@ bool reconcile_venue(VenueCtx& v, bool require_open_orders) {
         } else {
             for (size_t i = 0; i < n_out; ++i) {
                 const auto& bal = balances[i];
-                uint64_t ts = bal.ts_local ? tsc_to_ns_fast(bal.ts_local) : now;
+                uint64_t ts = bal.ts_local_cycles ? static_cast<uint64_t>(bal.ts_local_cycles) : now;
                 balance_cache_update(v.id, bal.currency, bal.free, bal.locked, ts);
                 double total = bal.total > 0.0 ? bal.total : (bal.free + bal.locked);
                 inventory_ledger_on_balance(v.id, bal.currency, total, ts);
@@ -77,7 +77,7 @@ bool reconcile_venue(VenueCtx& v, bool require_open_orders) {
                     }
                     if (ord.avg_price > 0.0) ev.avg_price = ord.avg_price;
                     else if (ord.price > 0.0) ev.avg_price = ord.price;
-                    ev.ts_ns_local = ord.ts_local ? static_cast<int64_t>(tsc_to_ns_fast(ord.ts_local))
+                    ev.ts_local_cycles = ord.ts_local_cycles ? static_cast<int64_t>(ord.ts_local_cycles)
                                                   : static_cast<int64_t>(now);
                     order_handler::on_order_event(ev, nullptr);
                 }

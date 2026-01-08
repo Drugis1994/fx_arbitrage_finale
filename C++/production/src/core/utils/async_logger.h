@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "utils/timer.h"
+#include "utils/ticks.h"
 #include "config/params.h"
 
 // =============================================================================
@@ -100,7 +101,8 @@ inline void copy_str(char* dst, size_t dst_sz, const char* src) noexcept {
 inline void emit(const char* level, const char* venue, const char* event,
                  const char* fmt, va_list args) noexcept {
     log_entry_t entry{};
-    entry.ts_ms = timer::mono_ns_fast() / timer::NS_PER_MS;  // ~5ns TSC-based
+    uint64_t now_cycles = ticks_now_cycles();
+    entry.ts_ms = tsc_to_ns(now_cycles) / timer::NS_PER_MS;
 
     copy_str(entry.level, sizeof(entry.level), level);
     copy_str(entry.venue, sizeof(entry.venue), venue ? venue : "?");

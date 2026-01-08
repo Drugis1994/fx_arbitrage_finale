@@ -55,7 +55,7 @@ static void test_cross_venue_triangle_rejection() {
     size_t n = 0;
 
     // Push all three legs with different venues
-    uint64_t ts = ticks_now_ns();
+    uint64_t ts = ticks_now_cycles();
     engine_eval_tick_sync(eng, 1, 2, 0, 99000.0, 100000.0, ts++, results, 16, &n);  // USDT/BTC venue 0
     engine_eval_tick_sync(eng, 2, 3, 1, 0.039, 0.04, ts++, results, 16, &n);        // BTC/ETH venue 1
     engine_eval_tick_sync(eng, 3, 1, 2, 4100.0, 4100.0, ts++, results, 16, &n);     // ETH/USDT venue 2 (arb price)
@@ -89,7 +89,7 @@ static void test_same_venue_triangle_accepted() {
     size_t n = 0;
 
     // Push all three legs with SAME venue (venue_id = 1)
-    uint64_t ts = ticks_now_ns();
+    uint64_t ts = ticks_now_cycles();
     engine_eval_tick_sync(eng, 1, 2, 1, 99000.0, 100000.0, ts++, results, 16, &n);  // USDT/BTC
     engine_eval_tick_sync(eng, 2, 3, 1, 0.039, 0.04, ts++, results, 16, &n);        // BTC/ETH
     engine_eval_tick_sync(eng, 3, 1, 1, 4100.0, 4100.0, ts++, results, 16, &n);     // ETH/USDT (arb price)
@@ -134,7 +134,7 @@ static void test_single_venue_mode_rejection() {
     // Push tick from venue 1 (should be rejected)
     result_t results[16];
     size_t n = 0;
-    uint64_t ts = ticks_now_ns();
+    uint64_t ts = ticks_now_cycles();
     engine_eval_tick_sync(eng, 1, 2, 1, 99000.0, 100000.0, ts, results, 16, &n);
 
     engine_get_stats(eng, &stats_after);
@@ -172,7 +172,7 @@ static void test_single_venue_mode_acceptance() {
     // Push all ticks from venue 0 (should be accepted)
     result_t results[16];
     size_t n = 0;
-    uint64_t ts = ticks_now_ns();
+    uint64_t ts = ticks_now_cycles();
     engine_eval_tick_sync(eng, 1, 2, 0, 99000.0, 100000.0, ts++, results, 16, &n);
     engine_eval_tick_sync(eng, 2, 3, 0, 0.039, 0.04, ts++, results, 16, &n);
     engine_eval_tick_sync(eng, 3, 1, 0, 4100.0, 4100.0, ts++, results, 16, &n);
@@ -209,7 +209,7 @@ static void test_inverted_cell_provenance() {
     // Push tick for USDT/BTC (indices 1,2) from venue 5
     result_t results[16];
     size_t n = 0;
-    uint64_t ts = ticks_now_ns();
+    uint64_t ts = ticks_now_cycles();
     engine_eval_tick_sync(eng, 1, 2, 5, 99000.0, 100000.0, ts, results, 16, &n);
 
     // Now push ticks to complete a triangle using the inverted pair (BTC/USDT = 2,1)
@@ -265,12 +265,12 @@ static void test_stats_extension() {
 }
 
 // =============================================================================
-// TEST 7: Stale detection (oldest_leg_age_ns calculation)
-// Verify oldest_leg_age_ns is computed correctly and stale_ticks_seen increments
+// TEST 7: Stale detection (oldest_leg_age_cycles calculation)
+// Verify oldest_leg_age_cycles is computed correctly and stale_ticks_seen increments
 // =============================================================================
 static void test_stale_detection() {
     printf("\n─────────────────────────────────────────────────────────────────\n");
-    printf("TEST 7: Stale detection (oldest_leg_age_ns)\n");
+    printf("TEST 7: Stale detection (oldest_leg_age_cycles)\n");
     printf("─────────────────────────────────────────────────────────────────\n");
 
     engine_t* eng = create_test_engine();
@@ -289,7 +289,7 @@ static void test_stale_detection() {
     size_t n = 0;
 
     // Push legs with increasing timestamps (simulating stale first leg)
-    uint64_t now = ticks_now_ns();
+    uint64_t now = ticks_now_cycles();
     uint64_t old_ts = now - 500000;  // 500μs ago (stale)
 
     // Leg 1: old timestamp (500μs ago)
@@ -300,20 +300,20 @@ static void test_stale_detection() {
     engine_eval_tick_sync(eng, 3, 1, 1, 4100.0, 4100.0, now, results, 16, &n);
 
     if (n > 0) {
-        // Check oldest_leg_age_ns is approximately correct
+        // Check oldest_leg_age_cycles is approximately correct
         // Oldest leg was 500μs ago relative to eval time (now)
         uint64_t expected_age = now - old_ts;  // ~500000 ns
-        uint64_t actual_age = results[0].oldest_leg_age_ns;
+        uint64_t actual_age = results[0].oldest_leg_age_cycles;
 
         // Allow 10% tolerance for timing jitter
         bool age_correct = (actual_age >= expected_age * 0.9) && (actual_age <= expected_age * 1.1 + 100000);
 
         if (age_correct) {
-            printf("  oldest_leg_age_ns = %lu ns (expected ~%lu ns)\n", actual_age, expected_age);
+            printf("  oldest_leg_age_cycles = %lu ns (expected ~%lu ns)\n", actual_age, expected_age);
             TEST_PASS("stale_detection (age calculation)");
         } else {
             char msg[128];
-            snprintf(msg, sizeof(msg), "oldest_leg_age_ns=%lu, expected ~%lu", actual_age, expected_age);
+            snprintf(msg, sizeof(msg), "oldest_leg_age_cycles=%lu, expected ~%lu", actual_age, expected_age);
             TEST_FAIL("stale_detection (age calculation)", msg);
         }
 

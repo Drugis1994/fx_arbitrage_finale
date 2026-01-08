@@ -5,6 +5,7 @@
 #include "adapter_state.h"
 #include "../order_event_bus/order_event_bus_core.h"
 #include "utils/timer.h"
+#include "utils/ticks.h"
 #include "utils/logger.h"
 
 namespace adapter {
@@ -43,14 +44,18 @@ void init_adapter_state(AdapterClass *adapter, const venue_config_t *cfg) {
     s.use_fix = cfg->use_fix != 0;
     s.ws_ping_sec = cfg->ws_ping_interval_sec > 0 ? cfg->ws_ping_interval_sec : params::network::DEFAULT_PING_SEC;
     s.depth_levels = cfg->depth_levels > 0 ? cfg->depth_levels : params::buffers::DEPTH_LEVELS;
+    if (s.depth_levels > params::buffers::ORDERBOOK_CAPACITY) {
+        s.depth_levels = params::buffers::ORDERBOOK_CAPACITY;
+    }
     s.rest_rate = cfg->rate_limit_per_sec > 0 ? cfg->rate_limit_per_sec : Traits::default_rate_limit;
     s.rest_burst = cfg->rate_limit_burst > 0 ? cfg->rate_limit_burst : Traits::default_rate_burst;
-    s.conn_stats.msg_count_start.store(mono_ns_fast());
+    s.conn_stats.msg_count_start.store(ticks_now_cycles());
+    s.max_connection_age_cycles = ticks_ns_to_cycles(CommonState::MAX_CONNECTION_AGE_NS);
 
-    // HFT: Use shared io_context if provided
+    // HFT: Use shared loop if provided
     if (cfg->shared_ioc) {
-        s.ioc = static_cast<boost::asio::io_context *>(cfg->shared_ioc);
-        s.owns_ioc = false;
+        s.loop = static_cast<usockets_hft::Loop *>(cfg->shared_ioc);
+        s.owns_loop = false;
     }
 }
 

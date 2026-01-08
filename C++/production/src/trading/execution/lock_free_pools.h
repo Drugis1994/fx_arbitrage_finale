@@ -71,7 +71,7 @@ inline order_handle_t* pool_acquire_order_handle() noexcept {
             // Reset fields
             h->venue_order = nullptr;
             h->valid_qty = 0.0;
-            h->submit_ns = 0;
+            h->submit_cycles = 0;
             h->from_heap = false;  // Pool-allocated
             std::memset(&h->request, 0, sizeof(h->request));
             // Reset event-driven signal fields

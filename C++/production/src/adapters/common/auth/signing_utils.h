@@ -11,12 +11,7 @@
 #include <string>
 #include <string_view>
 
-// Suppress OpenSSL 3.0 deprecation warnings for low-level SHA256/SHA512
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#include <openssl/sha.h>
-#pragma GCC diagnostic pop
-
+#include "digest_utils.h"
 #include "hmac_ultra.h"
 #include "hmac_sha512.h"
 #include "parsing/fast_format.h"
@@ -140,8 +135,10 @@ inline ScratchBuffer& scratch_buffer() {
                                                   std::string_view query,
                                                   std::string_view body,
                                                   std::string_view timestamp) {
-    unsigned char body_hash[SHA512_DIGEST_LENGTH];
-    SHA512(reinterpret_cast<const unsigned char*>(body.data()), body.size(), body_hash);
+    unsigned char body_hash[SHA512_BYTES];
+    if (!digest_sha512(body, body_hash)) {
+        return {};
+    }
     auto body_hash_hex = fast_fmt::sha512_to_hex(body_hash);
 
     auto& buf = scratch_buffer();
@@ -161,16 +158,14 @@ inline ScratchBuffer& scratch_buffer() {
                                                   std::string_view uri,
                                                   std::string_view nonce,
                                                   std::string_view postdata) {
-    unsigned char sha256_result[SHA256_DIGEST_LENGTH];
-    SHA256_CTX ctx;
-    SHA256_Init(&ctx);
-    SHA256_Update(&ctx, nonce.data(), nonce.size());
-    SHA256_Update(&ctx, postdata.data(), postdata.size());
-    SHA256_Final(sha256_result, &ctx);
+    unsigned char sha256_result[SHA256_BYTES];
+    if (!digest_sha256_concat(nonce, postdata, sha256_result)) {
+        return {};
+    }
 
     auto& buf = scratch_buffer();
     buf.append(uri);
-    buf.append_bytes(sha256_result, SHA256_DIGEST_LENGTH);
+    buf.append_bytes(sha256_result, SHA256_BYTES);
     return hmac_sha512_b64_ultra(secret_raw, buf.view());
 }
 

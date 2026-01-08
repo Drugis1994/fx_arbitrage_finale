@@ -3,6 +3,7 @@
 #include "runtime/runtime.h"
 #include "engine/routes.h"
 #include "core/utils/timer.h"
+#include "utils/ticks.h"
 #include "core/config/params.h"
 #include <cstdio>
 #include <algorithm>
@@ -19,19 +20,28 @@ std::atomic<uint64_t> g_positive_opportunities{0};
 std::atomic<uint64_t> g_opportunities_raw{0};
 std::atomic<uint64_t> g_opportunities_dropped{0};
 
-std::atomic<uint64_t> g_latency_sum_ns{0};
+std::atomic<uint64_t> g_latency_sum_cycles{0};
 std::atomic<uint64_t> g_latency_count{0};
 // Separate cache lines for min/max to avoid false sharing under contention
-alignas(params::tuning::CACHE_LINE) std::atomic<uint64_t> g_latency_max_ns{0};
-alignas(params::tuning::CACHE_LINE) std::atomic<uint64_t> g_latency_min_ns{UINT64_MAX};
+alignas(params::tuning::CACHE_LINE) std::atomic<uint64_t> g_latency_max_cycles{0};
+alignas(params::tuning::CACHE_LINE) std::atomic<uint64_t> g_latency_min_cycles{UINT64_MAX};
 std::atomic<uint64_t> g_latency_buckets[params::tuning::LATENCY_BUCKET_COUNT] = {};
+std::atomic<uint64_t> g_ingest_to_decision_sum_cycles{0};
+std::atomic<uint64_t> g_ingest_to_decision_count{0};
+alignas(params::tuning::CACHE_LINE) std::atomic<uint64_t> g_ingest_to_decision_max_cycles{0};
+alignas(params::tuning::CACHE_LINE) std::atomic<uint64_t> g_ingest_to_decision_min_cycles{UINT64_MAX};
+std::atomic<uint64_t> g_ingest_to_decision_buckets[params::tuning::LATENCY_BUCKET_COUNT] = {};
+std::atomic<uint64_t> g_ingest_to_decision_sum_cycles_by_venue[MAX_VENUE_STATS] = {};
+std::atomic<uint64_t> g_ingest_to_decision_count_by_venue[MAX_VENUE_STATS] = {};
+std::atomic<uint64_t> g_ingest_to_decision_min_cycles_by_venue[MAX_VENUE_STATS] = {};
+std::atomic<uint64_t> g_ingest_to_decision_max_cycles_by_venue[MAX_VENUE_STATS] = {};
 
 std::atomic<uint64_t> g_loop_count{0};
-std::atomic<uint64_t> g_loop_total_ns{0};
-std::atomic<uint64_t> g_loop_poll_ns{0};
-std::atomic<uint64_t> g_loop_coordinator_ns{0};
-std::atomic<uint64_t> g_loop_pair_arb_ns{0};
-std::atomic<uint64_t> g_loop_max_ns{0};
+std::atomic<uint64_t> g_loop_total_cycles{0};
+std::atomic<uint64_t> g_loop_poll_cycles{0};
+std::atomic<uint64_t> g_loop_coordinator_cycles{0};
+std::atomic<uint64_t> g_loop_pair_arb_cycles{0};
+std::atomic<uint64_t> g_loop_max_cycles{0};
 std::atomic<uint64_t> g_loop_active_count{0};
 
 std::atomic<uint64_t> g_edge_buckets[EDGE_BUCKETS] = {};
@@ -46,17 +56,17 @@ std::atomic<uint64_t> g_quotes_invalid_indices{0};
 std::atomic<uint64_t> g_last_quote_time[MAX_VENUE_STATS] = {};
 
 std::atomic<uint64_t> g_ioc_heartbeat{0};
-std::atomic<uint64_t> g_ioc_last_heartbeat_ns{0};
+std::atomic<uint64_t> g_ioc_last_heartbeat_cycles{0};
 
 std::atomic<uint64_t> g_pair_arb_found{0};
 
 // T3 Fast Path metrics
 std::atomic<uint64_t> g_t3_signals_verified{0};
 std::atomic<uint64_t> g_t3_signals_rejected{0};
-std::atomic<uint64_t> g_t3_queue_latency_sum_ns{0};
+std::atomic<uint64_t> g_t3_queue_latency_sum_cycles{0};
 std::atomic<uint64_t> g_t3_queue_latency_count{0};
-std::atomic<uint64_t> g_t3_queue_latency_max_ns{0};
-std::atomic<uint64_t> g_t3_verify_latency_sum_ns{0};
+std::atomic<uint64_t> g_t3_queue_latency_max_cycles{0};
+std::atomic<uint64_t> g_t3_verify_latency_sum_cycles{0};
 std::atomic<uint64_t> g_t3_verify_latency_count{0};
 std::atomic<uint64_t> g_t3_queue_depth_max{0};
 
@@ -166,7 +176,7 @@ void init_route_stats(runtime_ctx* ctx, const std::vector<VenueCtx>& venues) {
 
 StageSnapshot capture_stage_snapshot() {
     StageSnapshot snap{};
-    snap.ts_ns = timer::mono_ns();
+    snap.ts_cycles = ticks_now_cycles();
     snap.quotes_total = g_quotes_received.load(std::memory_order_relaxed);
     snap.opps_raw = g_opportunities_raw.load(std::memory_order_relaxed);
     snap.opps_filtered = g_opportunities_found.load(std::memory_order_relaxed);
@@ -186,7 +196,8 @@ StageSnapshot capture_stage_snapshot() {
 
 void log_stage_delta(const StageSnapshot& start, const StageSnapshot& end,
                      const std::vector<VenueCtx>& venues, int stage_idx, int max_stages) {
-    uint64_t delta_ns = (end.ts_ns > start.ts_ns) ? (end.ts_ns - start.ts_ns) : 0;
+    uint64_t delta_cycles = (end.ts_cycles > start.ts_cycles) ? (end.ts_cycles - start.ts_cycles) : 0;
+    uint64_t delta_ns = delta_cycles > 0 ? tsc_to_ns(delta_cycles) : 0;
     double secs = delta_ns > 0 ? (double)delta_ns / params::timing::NS_TO_SEC_DIVISOR : 0.0;
     uint64_t quotes = end.quotes_total - start.quotes_total;
     uint64_t opps_raw = end.opps_raw - start.opps_raw;

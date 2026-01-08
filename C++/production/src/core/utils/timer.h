@@ -54,6 +54,16 @@ inline uint64_t mono_ns() {
 }
 
 /**
+ * Get monotonic time in cycles (TSC/CNTVCT).
+ *
+ * Performance: ~2-3ns (no conversion)
+ * Use for: hot-path timestamps and cycle-based deltas
+ */
+[[gnu::always_inline]] inline uint64_t mono_cycles() {
+    return tsc_cycles();
+}
+
+/**
  * Ultra-fast monotonic nanoseconds (~4-5ns).
  *
  * Performance: ~4-5ns (2x faster than mono_ns)

@@ -75,9 +75,12 @@ uint64_t hash_quote_key(const char *pair, double bid, double ask) {
 }
 }  // namespace
 
-static void print_signal_leg_details(TradingBot *bot, int mid_idx, int end_idx) {
-    if (!bot || !bot->cfg.print_leg_details)
-        return;
+static void print_signal_leg_details(TradingBot *bot, int mid_idx, int end_idx, uint64_t now_cycles) {
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        if (!bot || !bot->cfg.print_leg_details)
+            return;
+        if (now_cycles == 0)
+            return;
 
     double start_amount = bot->cfg.max_notional_start;
     if (bot->cfg.depth_factor > 0.0 && bot->cfg.depth_factor <= 1.0) {
@@ -86,7 +89,7 @@ static void print_signal_leg_details(TradingBot *bot, int mid_idx, int end_idx) 
     if (!(start_amount > 0.0))
         return;
 
-    const uint64_t now_ns = ticks_now_ns();
+    const tick_time_t max_quote_age_cycles = bot->timing.max_quote_age_cycles;
 
     tri_leg_result_t l1{};
     tri_leg_result_t l2{};
@@ -94,17 +97,17 @@ static void print_signal_leg_details(TradingBot *bot, int mid_idx, int end_idx) 
     const double fee_bps = bot->cached_taker_fee_bps;
     const double fee_mult = fee_multiplier(fee_bps);
 
-    if (!async_plan_leg(bot, bot->start_idx, mid_idx, start_amount, &l1))
+    if (!async_plan_leg(bot, bot->start_idx, mid_idx, start_amount, &l1, now_cycles))
         return;
     double l1_gross = compute_filled_recv(l1.inverted, l1.planned_units, l1.planned_price);
     double l1_net = l1_gross * fee_mult;
 
-    if (!async_plan_leg(bot, mid_idx, end_idx, l1_net, &l2))
+    if (!async_plan_leg(bot, mid_idx, end_idx, l1_net, &l2, now_cycles))
         return;
     double l2_gross = compute_filled_recv(l2.inverted, l2.planned_units, l2.planned_price);
     double l2_net = l2_gross * fee_mult;
 
-    if (!async_plan_leg(bot, end_idx, bot->start_idx, l2_net, &l3))
+    if (!async_plan_leg(bot, end_idx, bot->start_idx, l2_net, &l3, now_cycles))
         return;
     double l3_gross = compute_filled_recv(l3.inverted, l3.planned_units, l3.planned_price);
     double l3_net = l3_gross * fee_mult;
@@ -132,11 +135,13 @@ static void print_signal_leg_details(TradingBot *bot, int mid_idx, int end_idx) 
         double bid = have_aq ? aq.bid : 0.0;
         double ask = have_aq ? aq.ask : 0.0;
         double mid = (bid > 0.0 && ask > 0.0) ? (bid + ask) * 0.5 : 0.0;
-        uint64_t local_ns = have_aq && aq.ts_local ? tsc_to_ns_fast(aq.ts_local) : 0;
+        uint64_t local_cycles = have_aq && aq.ts_local_cycles ? aq.ts_local_cycles : 0;
+        uint64_t local_ns = local_cycles ? tsc_to_ns(local_cycles) : 0;
         double quote_age_ms = -1.0;
-        if (local_ns > 0 && now_ns >= local_ns) {
-            quote_age_ms = (double)(now_ns - local_ns) / params::timing::NS_TO_MS_DIVISOR;
-            if (quote_age_ms > params::timing::MAX_QUOTE_AGE_MS) {
+        if (local_cycles > 0 && now_cycles >= local_cycles) {
+            tick_time_t age_cycles = now_cycles - local_cycles;
+            quote_age_ms = ticks_cycles_to_ms_f(age_cycles);
+            if (max_quote_age_cycles > 0 && age_cycles > max_quote_age_cycles) {
                 signal_invalid = true;
             }
         }
@@ -182,7 +187,7 @@ static void print_signal_leg_details(TradingBot *bot, int mid_idx, int end_idx) 
                 "fee=%.6f net=%.6f\n",
                 label, from, to, pair, side,
                 bid, ask, mid, leg->planned_price, fee_bps,
-                static_cast<unsigned long long>(have_aq ? aq.ts_exchange : 0ULL),
+                static_cast<unsigned long long>(have_aq ? aq.ts_exchange_cycles : 0ULL),
                 static_cast<unsigned long long>(local_ns),
                 quote_age_ms,
                 have_aq ? venue_quote_source_str(aq.source) : "UNKNOWN",
@@ -199,15 +204,15 @@ static void print_signal_leg_details(TradingBot *bot, int mid_idx, int end_idx) 
     double net_return_0 = 0.0;
     auto plan_with_fee = [&](double fee, tri_leg_result_t *a, tri_leg_result_t *b, tri_leg_result_t *c,
                              double *gross_out, double *net_out) -> bool {
-        if (!async_plan_leg(bot, bot->start_idx, mid_idx, start_amount, a))
+        if (!async_plan_leg(bot, bot->start_idx, mid_idx, start_amount, a, now_cycles))
             return false;
         double g1 = compute_filled_recv(a->inverted, a->planned_units, a->planned_price);
         double n1 = g1 * fee_multiplier(fee);
-        if (!async_plan_leg(bot, mid_idx, end_idx, n1, b))
+        if (!async_plan_leg(bot, mid_idx, end_idx, n1, b, now_cycles))
             return false;
         double g2 = compute_filled_recv(b->inverted, b->planned_units, b->planned_price);
         double n2 = g2 * fee_multiplier(fee);
-        if (!async_plan_leg(bot, end_idx, bot->start_idx, n2, c))
+        if (!async_plan_leg(bot, end_idx, bot->start_idx, n2, c, now_cycles))
             return false;
         double g3 = compute_filled_recv(c->inverted, c->planned_units, c->planned_price);
         double n3 = g3 * fee_multiplier(fee);
@@ -297,7 +302,13 @@ static void print_signal_leg_details(TradingBot *bot, int mid_idx, int end_idx) 
             "TRI_SIGNAL_SUMMARY start=%.6f final=%.6f edge=%.2fbps fee=%.2fbps\n",
             start_amount, l3_net, edge_bps, fee_bps);
 
-    tri_audit_request_freeze(now_ns);
+    tri_audit_request_freeze(now_cycles);
+    } else {
+        (void)bot;
+        (void)mid_idx;
+        (void)end_idx;
+        (void)now_cycles;
+    }
 }
 
 // =============================================================================
@@ -327,6 +338,26 @@ int trading_bot_init(TradingBot *bot, runtime_ctx *rt, const char *start_ccy,
     if (bot->cfg.daily_loss_limit < params::risk::LARGE_LOSS_WARNING_USD) {
         log_warn("trading", "config_danger", "daily_loss_limit=%.1f allows large losses!", bot->cfg.daily_loss_limit);
     }
+
+    // Precompute cycle thresholds for hot path
+    bot->timing.max_quote_age_cycles =
+        ticks_ns_to_cycles(static_cast<uint64_t>(params::timing::MAX_QUOTE_AGE_MS * params::timing::NS_PER_MS));
+    bot->timing.max_result_age_cycles =
+        ticks_ns_to_cycles(params::timing::RESULT_MAX_AGE_NS);
+    bot->timing.max_snap_age_cycles = (bot->cfg.max_snap_age_ms > 0.0)
+        ? ticks_ns_to_cycles(static_cast<uint64_t>(bot->cfg.max_snap_age_ms * params::timing::NS_PER_MS))
+        : 0;
+    bot->timing.max_ingest_to_decision_cycles = (bot->cfg.max_ingest_to_decision_ms > 0.0)
+        ? ticks_ns_to_cycles(static_cast<uint64_t>(bot->cfg.max_ingest_to_decision_ms * params::timing::NS_PER_MS))
+        : 0;
+    bot->timing.max_order_latency_cycles = (bot->cfg.max_order_latency_ms > 0.0)
+        ? ticks_ns_to_cycles(static_cast<uint64_t>(bot->cfg.max_order_latency_ms * params::timing::NS_PER_MS))
+        : 0;
+    bot->timing.max_data_gap_cycles = (bot->cfg.max_data_gap_ms > 0.0)
+        ? ticks_ns_to_cycles(static_cast<uint64_t>(bot->cfg.max_data_gap_ms * params::timing::NS_PER_MS))
+        : 0;
+    bot->timing.decision_min_interval_cycles = ticks_ns_to_cycles(bot->cfg.decision_min_interval_ns);
+    bot->timing.order_timeout_cycles = ticks_ns_to_cycles(bot->cfg.order_timeout_ns);
 
     bot->start_idx = idx_of_ccy(rt, start_ccy);
     bot->n_ccy = runtime_ccy_count(rt);
@@ -421,7 +452,7 @@ int trading_bot_init(TradingBot *bot, runtime_ctx *rt, const char *start_ccy,
 // MAIN STEP LOOP
 // =============================================================================
 
-int trading_bot_try_execute(TradingBot *bot, const result_t *r, uint64_t now_ns) {
+int trading_bot_try_execute(TradingBot *bot, const result_t *r, uint64_t now_cycles) {
     if (!bot || !r)
         return 0;
     if (!bot->trading_enabled)
@@ -431,14 +462,17 @@ int trading_bot_try_execute(TradingBot *bot, const result_t *r, uint64_t now_ns)
     if (r->leg1_venue_id != venue_id || r->leg2_venue_id != venue_id || r->leg3_venue_id != venue_id)
         return 0;
 
-    if (r->ts_ns > 0 && params::timing::RESULT_MAX_AGE_NS > 0) {
-        uint64_t age_ns = (now_ns > r->ts_ns) ? (now_ns - r->ts_ns) : 0;
-        if (age_ns > params::timing::RESULT_MAX_AGE_NS) {
-            if (bot->cfg.print_decisions) {
-                log_warn("trading", "stale_result", "v%d: result age %.3fms > %.3fms",
-                         venue_id,
-                         (double)age_ns / params::timing::NS_TO_MS_DIVISOR,
-                         (double)params::timing::RESULT_MAX_AGE_NS / params::timing::NS_TO_MS_DIVISOR);
+    const tick_time_t max_result_age_cycles = bot->timing.max_result_age_cycles;
+    if (r->ts_cycles > 0 && max_result_age_cycles > 0) {
+        uint64_t age_cycles = (now_cycles > r->ts_cycles) ? (now_cycles - r->ts_cycles) : 0;
+        if (age_cycles > max_result_age_cycles) {
+            if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+                if (bot->cfg.print_decisions) {
+                    log_warn("trading", "stale_result", "v%d: result age %.3fms > %.3fms",
+                             venue_id,
+                             ticks_cycles_to_ms_f(age_cycles),
+                             ticks_cycles_to_ms_f(max_result_age_cycles));
+                }
             }
             metrics::inc_result_age_dropped();
             return 0;
@@ -446,8 +480,10 @@ int trading_bot_try_execute(TradingBot *bot, const result_t *r, uint64_t now_ns)
     }
 
     if (!venue_is_healthy(venue_id)) [[unlikely]] {
-        if (bot->cfg.print_decisions) {
-            log_warn("trading", "venue_unhealthy", "v%d: paused (recent disconnect)", venue_id);
+        if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+            if (bot->cfg.print_decisions) {
+                log_warn("trading", "venue_unhealthy", "v%d: paused (recent disconnect)", venue_id);
+            }
         }
         return 0;
     }
@@ -458,13 +494,15 @@ int trading_bot_try_execute(TradingBot *bot, const result_t *r, uint64_t now_ns)
         return 0;
 
     arb_error_info_t pre_info{};
-    arb_error_t pre_err = risk_ctx_pre_execute_check(bot->risk_context, mid_idx, end_idx, now_ns, &pre_info);
+    arb_error_t pre_err = risk_ctx_pre_execute_check(bot->risk_context, mid_idx, end_idx, now_cycles, &pre_info);
     if (arb_failed(pre_err)) {
-        if (bot->cfg.print_decisions) {
-            log_warn("trading", "pre_execute_blocked",
-                     "blocked: %s (leg=%d thr=%.4f obs=%.4f)",
-                     arb_error_name(pre_err),
-                     pre_info.leg_idx, pre_info.threshold, pre_info.observed);
+        if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+            if (bot->cfg.print_decisions) {
+                log_warn("trading", "pre_execute_blocked",
+                         "blocked: %s (leg=%d thr=%.4f obs=%.4f)",
+                         arb_error_name(pre_err),
+                         pre_info.leg_idx, pre_info.threshold, pre_info.observed);
+            }
         }
         return 0;
     }
@@ -473,25 +511,23 @@ int trading_bot_try_execute(TradingBot *bot, const result_t *r, uint64_t now_ns)
     if (!risk_ctx_check_edge(bot->risk_context, edge_bps))
         return 0;
 
-    double ingest_ms = (double)r->ingest_to_decision_ns / params::timing::NS_TO_MS_DIVISOR;
-    if (bot->cfg.max_ingest_to_decision_ms > 0.0 &&
-        ingest_ms > bot->cfg.max_ingest_to_decision_ms)
+    if (bot->timing.max_ingest_to_decision_cycles > 0 &&
+        r->ingest_to_decision_cycles > bot->timing.max_ingest_to_decision_cycles)
         return 0;
 
+    const tick_time_t max_quote_age_cycles = bot->timing.max_quote_age_cycles;
     auto is_blocking_quote = [&](int from_idx, int to_idx, int inverted) -> bool {
         int base_idx = (inverted == 0) ? from_idx : to_idx;
         int quote_idx = (inverted == 0) ? to_idx : from_idx;
         runtime_audit_quote_t aq{};
         if (runtime_audit_get(bot->rt, venue_id, base_idx, quote_idx, &aq) == 0)
             return false;
-        if (aq.ts_exchange == 0)
-            return true;
-        if (aq.ts_local == 0)
+        if (aq.ts_local_cycles == 0)
             return false;
-        uint64_t local_ns = tsc_to_ns_fast(aq.ts_local);
-        if (local_ns > 0 && now_ns >= local_ns) {
-            double quote_age_ms = (double)(now_ns - local_ns) / params::timing::NS_TO_MS_DIVISOR;
-            if (quote_age_ms > params::timing::MAX_QUOTE_AGE_MS)
+        uint64_t local_cycles = aq.ts_local_cycles;
+        if (local_cycles > 0 && now_cycles >= local_cycles) {
+            tick_time_t age_cycles = now_cycles - local_cycles;
+            if (max_quote_age_cycles > 0 && age_cycles > max_quote_age_cycles)
                 return true;
         }
         return false;
@@ -504,19 +540,26 @@ int trading_bot_try_execute(TradingBot *bot, const result_t *r, uint64_t now_ns)
     if (block_signal)
         return 0;
 
-    if (bot->cfg.print_decisions) {
-        const char *start_ccy = runtime_ccy_at(bot->rt, bot->start_idx);
-        const char *mid_ccy = runtime_ccy_at(bot->rt, mid_idx);
-        const char *end_ccy = runtime_ccy_at(bot->rt, end_idx);
-        printf("SIGNAL: %s->%s->%s->%s edge=%.2fbps ingest=%.1fms\n",
-               start_ccy, mid_ccy, end_ccy, start_ccy, edge_bps, ingest_ms);
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        if (bot->cfg.print_decisions) {
+            const char *start_ccy = runtime_ccy_at(bot->rt, bot->start_idx);
+            const char *mid_ccy = runtime_ccy_at(bot->rt, mid_idx);
+            const char *end_ccy = runtime_ccy_at(bot->rt, end_idx);
+            double ingest_ms = ticks_cycles_to_ms_f(r->ingest_to_decision_cycles);
+            printf("SIGNAL: %s->%s->%s->%s edge=%.2fbps ingest=%.1fms\n",
+                   start_ccy, mid_ccy, end_ccy, start_ccy, edge_bps, ingest_ms);
+        }
     }
 
-    if (bot->cfg.print_leg_details) {
-        tri_audit_note_signal(now_ns);
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        if (bot->cfg.print_leg_details) {
+            tri_audit_note_signal(now_cycles);
+        }
     }
 
-    print_signal_leg_details(bot, mid_idx, end_idx);
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        print_signal_leg_details(bot, mid_idx, end_idx, now_cycles);
+    }
 
     if (trading_bot_start_triangle_async(bot, mid_idx, end_idx,
                                          result_leg1_inverted(r), result_leg2_inverted(r), result_leg3_inverted(r),
@@ -540,7 +583,7 @@ size_t trading_bot_step(TradingBot *bot) {
     if (!bot || !bot->rt) [[unlikely]]
         return 0;
 
-    uint64_t now_ns = ticks_now_ns();
+    uint64_t last_result_cycles = 0;
 
     // Tick active execution first
     if (bot->active_tri) {
@@ -562,7 +605,11 @@ size_t trading_bot_step(TradingBot *bot) {
 
         for (size_t k = 0; k < nrows; ++k) {
             result_t *r = &tmp[k];
-            if (!placed && trading_bot_try_execute(bot, r, now_ns)) [[unlikely]]
+            uint64_t now_cycles = r->ts_cycles;
+            if (now_cycles == 0) [[unlikely]]
+                continue;
+            last_result_cycles = now_cycles;
+            if (!placed && trading_bot_try_execute(bot, r, now_cycles)) [[unlikely]]
                 placed = 1;
         }
 
@@ -570,26 +617,28 @@ size_t trading_bot_step(TradingBot *bot) {
             break;
     }
 
-    if (bot->cfg.print_leg_details) {
-        uint64_t audit_now = ticks_now_ns();
-        if (tri_audit_start_freeze_if_requested(audit_now)) {
-            size_t drained = 0;
-            for (size_t batch = 0; batch < params::tuning::POLL_MAX_BATCHES_SYNC; ++batch) {
-                size_t nrows = 0;
-                if (!runtime_poll(bot->rt, tmp, CHUNK, &nrows) || nrows == 0)
-                    break;
-                drained += nrows;
+    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+        if (bot->cfg.print_leg_details && last_result_cycles != 0) {
+            uint64_t audit_now = last_result_cycles;
+            if (tri_audit_start_freeze_if_requested(audit_now)) {
+                size_t drained = 0;
+                for (size_t batch = 0; batch < params::tuning::POLL_MAX_BATCHES_SYNC; ++batch) {
+                    size_t nrows = 0;
+                    if (!runtime_poll(bot->rt, tmp, CHUNK, &nrows) || nrows == 0)
+                        break;
+                    drained += nrows;
+                }
+                uint64_t until_cycles = tri_audit_freeze_until_cycles();
+                fprintf(stderr,
+                        "TRI_AUDIT_FREEZE start_ns=%llu until_ns=%llu drained=%zu\n",
+                        static_cast<unsigned long long>(tsc_to_ns(audit_now)),
+                        static_cast<unsigned long long>(tsc_to_ns(until_cycles)),
+                        drained);
             }
-            uint64_t until = tri_audit_freeze_until_ns();
-            fprintf(stderr,
-                    "TRI_AUDIT_FREEZE start_ns=%llu until_ns=%llu drained=%zu\n",
-                    static_cast<unsigned long long>(audit_now),
-                    static_cast<unsigned long long>(until),
-                    drained);
-        }
-        if (tri_audit_freeze_completed(audit_now)) {
-            fprintf(stderr, "TRI_AUDIT_FREEZE_DONE now_ns=%llu\n",
-                    static_cast<unsigned long long>(audit_now));
+            if (tri_audit_freeze_completed(audit_now)) {
+                fprintf(stderr, "TRI_AUDIT_FREEZE_DONE now_ns=%llu\n",
+                        static_cast<unsigned long long>(tsc_to_ns(audit_now)));
+            }
         }
     }
 

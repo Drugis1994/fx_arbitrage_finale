@@ -16,28 +16,28 @@ void get_leg_meta(const engine_t *e, int a0, int b0, leg_view *out) {
     size_t idx = (size_t)a0 * e->n_ccy + b0;
     const auto& cell = e->cells[idx];
     out->venue_id = cell.venue_id;
-    out->ts_ns = cell.ts_ns;
+    out->ts_cycles = cell.ts_cycles;
     out->inverted = cell.inverted;
     if (cell.inverted) [[unlikely]] {
         size_t src_idx = (size_t)b0 * e->n_ccy + a0;
         const auto& src = e->cells[src_idx];
         out->venue_id = src.venue_id;
-        out->ts_ns = src.ts_ns;
+        out->ts_cycles = src.ts_cycles;
     }
 }
 
 void build_result(result_t *r, engine_t *e, int route_id, int mid0, int end0,
                   const leg_view &l1, const leg_view &l2, const leg_view &l3,
-                  double edge, double pnl, uint64_t ts) {
+                  double edge, double pnl, tick_time_t ts_cycles) {
     // Hot data
     r->pnl = pnl;
     r->edge = edge;
-    r->ts_ns = ts;
+    r->ts_cycles = ts_cycles;
 
     // Latency tracking - compute before storing (source timestamps not stored)
-    r->ingest_to_decision_ns = sat_sub_u64(ts, e->snapshot_tick_ts_ns);
-    uint64_t oldest_ts = min3_u64(l1.ts_ns, l2.ts_ns, l3.ts_ns);
-    r->oldest_leg_age_ns = sat_sub_u64(ts, oldest_ts);
+    r->ingest_to_decision_cycles = sat_sub_u64(ts_cycles, e->snapshot_tick_ts_cycles);
+    tick_time_t oldest_ts_cycles = min3_u64(l1.ts_cycles, l2.ts_cycles, l3.ts_cycles);
+    r->oldest_leg_age_cycles = sat_sub_u64(ts_cycles, oldest_ts_cycles);
 
     // Route identification (use smaller types)
     r->route_id = static_cast<uint16_t>(route_id);
@@ -46,6 +46,12 @@ void build_result(result_t *r, engine_t *e, int route_id, int mid0, int end0,
     r->leg1_venue_id = static_cast<uint8_t>(l1.venue_id);
     r->leg2_venue_id = static_cast<uint8_t>(l2.venue_id);
     r->leg3_venue_id = static_cast<uint8_t>(l3.venue_id);
+    int ingest_venue_id = e->snapshot_tick_venue_id;
+    if (ingest_venue_id >= 0 && ingest_venue_id <= UINT8_MAX) {
+        r->ingest_venue_id = static_cast<uint8_t>(ingest_venue_id);
+    } else {
+        r->ingest_venue_id = 0xFF;
+    }
 
     // Pack flags into single byte
     r->flags = (l1.inverted ? RESULT_FLAG_LEG1_INV : 0)
@@ -54,7 +60,7 @@ void build_result(result_t *r, engine_t *e, int route_id, int mid0, int end0,
              | RESULT_FLAG_EXECUTABLE;
 
     // Track stale ticks (non-atomic - single writer)
-    if (r->oldest_leg_age_ns > e->stale_threshold_ns) {
+    if (r->oldest_leg_age_cycles > e->stale_threshold_cycles) {
         ++e->stale_ticks_seen;
     }
     // Note: fin (final_base) can be computed as start_qty * (1 + edge) if needed
@@ -81,7 +87,7 @@ bool emit_result(engine_t *e, const result_t &r) {
 // =============================================================================
 
 bool update_matrix_cell(engine_t *e, int i0, int j0, int venue_id,
-                        double bid, double ask, uint64_t ts_ns) {
+                        double bid, double ask, tick_time_t ts_cycles) {
     const int n = e->n_ccy;
     size_t idx = (size_t)i0 * n + j0;
     size_t idx_inv = (size_t)j0 * n + i0;
@@ -116,12 +122,12 @@ bool update_matrix_cell(engine_t *e, int i0, int j0, int venue_id,
     if (changed) {
         auto& cell = e->cells[idx];
         cell.venue_id = venue_id;
-        cell.ts_ns = ts_ns;
+        cell.ts_cycles = ts_cycles;
         cell.inverted = 0;
 
         auto& cell_inv = e->cells[idx_inv];
         cell_inv.venue_id = venue_id;
-        cell_inv.ts_ns = ts_ns;
+        cell_inv.ts_cycles = ts_cycles;
         cell_inv.inverted = 1;
     }
 
@@ -141,7 +147,7 @@ void eval_all_routes(engine_t *e) {
     const int n = e->n_ccy;
     const int start0 = e->start0;
     const double start_qty = e->start_qty;
-    const uint64_t ts = ticks_now_ns();
+    const tick_time_t ts_cycles = ticks_now_cycles();
 
     const int prefetch_mode = (n < params::tuning::PREFETCH_L1_THRESHOLD) ? 0 :
                               (n < params::tuning::PREFETCH_L2_THRESHOLD) ? 1 : 2;
@@ -242,7 +248,7 @@ void eval_all_routes(engine_t *e) {
                 get_leg_meta(e, end0, start0, &l3);
 
                 result_t r;
-                build_result(&r, e, k + u + 1, mid0, end0, l1, l2, l3, edge[u], pnl[u], ts);
+                build_result(&r, e, k + u + 1, mid0, end0, l1, l2, l3, edge[u], pnl[u], ts_cycles);
                 emit_result(e, r);
             }
         }
@@ -339,7 +345,7 @@ void eval_all_routes(engine_t *e) {
                 get_leg_meta(e, end0, start0, &l3);
 
                 result_t r;
-                build_result(&r, e, k + u + 1, mid0, end0, l1, l2, l3, edge[u], pnl[u], ts);
+                build_result(&r, e, k + u + 1, mid0, end0, l1, l2, l3, edge[u], pnl[u], ts_cycles);
                 emit_result(e, r);
             }
         }
@@ -354,13 +360,14 @@ void eval_all_routes(engine_t *e) {
         double p2 = fast_ask(e, mid0, end0);
         double p3 = fast_bid(e, end0, start0);
 
-        if (!(p1 > 0.0) || !(p2 > 0.0) || !(p3 > 0.0)) continue;
+        const bool prices_ok = (p1 > 0.0) & (p2 > 0.0) & (p3 > 0.0);
 
         int v1 = fast_get_venue(e, start0, mid0);
         int v2 = fast_get_venue(e, mid0, end0);
         int v3 = fast_get_venue(e, end0, start0);
 
-        if (v1 != v2 || v2 != v3) [[unlikely]] continue;
+        const bool venue_ok = (v1 == v2) & (v2 == v3);
+        if (!(prices_ok & venue_ok)) [[unlikely]] continue;
 
         double tri_fee = compute_tri_fee_mult(e, v1, v2, v3);
         double product = p1 * p2 * p3 * tri_fee;
@@ -376,7 +383,7 @@ void eval_all_routes(engine_t *e) {
         get_leg_meta(e, end0, start0, &l3);
 
         result_t r;
-        build_result(&r, e, k + 1, mid0, end0, l1, l2, l3, edge_val, pnl_val, ts);
+        build_result(&r, e, k + 1, mid0, end0, l1, l2, l3, edge_val, pnl_val, ts_cycles);
         emit_result(e, r);
     }
 }
@@ -417,7 +424,7 @@ void eval_affected_routes(engine_t *e, const std::vector<int>& affected_pairs) {
     const int n = e->n_ccy;
     const int start0 = e->start0;
     const double start_qty = e->start_qty;
-    const uint64_t ts = ticks_now_ns();
+    const tick_time_t ts_cycles = ticks_now_cycles();
     const int n_routes = static_cast<int>(route_ids.size());
     int k_idx = 0;
 
@@ -528,7 +535,7 @@ void eval_affected_routes(engine_t *e, const std::vector<int>& affected_pairs) {
                 get_leg_meta(e, end0, start0, &l3);
 
                 result_t r;
-                build_result(&r, e, batch_k[u] + 1, mid0, end0, l1, l2, l3, out_edge[u], out_pnl[u], ts);
+                build_result(&r, e, batch_k[u] + 1, mid0, end0, l1, l2, l3, out_edge[u], out_pnl[u], ts_cycles);
                 emit_result(e, r);
             }
         }
@@ -568,7 +575,7 @@ void eval_affected_routes(engine_t *e, const std::vector<int>& affected_pairs) {
         get_leg_meta(e, end0, start0, &l3);
 
         result_t r;
-        build_result(&r, e, k + 1, mid0, end0, l1, l2, l3, edge_val, pnl_val, ts);
+        build_result(&r, e, k + 1, mid0, end0, l1, l2, l3, edge_val, pnl_val, ts_cycles);
         emit_result(e, r);
     }
 }

@@ -102,7 +102,9 @@ engine_t *engine_alloc_common(int n_ccy, int start_i_1b) {
 
     e->single_venue_mode = false;
     e->single_venue_id = -1;
-    e->stale_threshold_ns = params::timing::ENGINE_STALE_THRESHOLD_NS;
+    e->snapshot_tick_venue_id = -1;
+    e->last_tick_venue_id = -1;
+    e->stale_threshold_cycles = ticks_ns_to_cycles(params::timing::ENGINE_STALE_THRESHOLD_NS);
 
     size_t NN = static_cast<size_t>(n_ccy) * static_cast<size_t>(n_ccy);
 
@@ -297,14 +299,14 @@ void engine_set_single_venue_mode(engine_t *e, int venue_id, bool enabled) {
     e->single_venue_id = enabled ? venue_id : -1;
 }
 
-void engine_set_stale_threshold_ns(engine_t *e, uint64_t threshold_ns) {
+void engine_set_stale_threshold_cycles(engine_t *e, tick_time_t threshold_cycles) {
     if (!e) [[unlikely]] return;
-    e->stale_threshold_ns = threshold_ns;
+    e->stale_threshold_cycles = threshold_cycles;
 }
 
 // Synchronous evaluation for benchmarks and single-threaded use
 int engine_eval_tick_sync(engine_t *e, int i_1b, int j_1b, int venue_id,
-                          double bid, double ask, uint64_t ts_ns,
+                          double bid, double ask, tick_time_t ts_cycles,
                           result_t *out, size_t cap, size_t *out_n) {
     if (!e || !out || !out_n || cap == 0) [[unlikely]] return 0;
     if (i_1b < 1 || i_1b > e->n_ccy || j_1b < 1 || j_1b > e->n_ccy) return 0;
@@ -318,10 +320,13 @@ int engine_eval_tick_sync(engine_t *e, int i_1b, int j_1b, int venue_id,
     }
 
     *out_n = 0;
-    const uint64_t now_ts = ts_ns ? ts_ns : ticks_now_ns();
+    if (ts_cycles == 0) [[unlikely]] {
+        return 0;
+    }
+    const tick_time_t ingest_cycles = ts_cycles;
 
     int i0 = i_1b - 1, j0 = j_1b - 1;
-    bool changed = update_matrix_cell(e, i0, j0, venue_id, bid, ask, now_ts);
+    bool changed = update_matrix_cell(e, i0, j0, venue_id, bid, ask, ingest_cycles);
     ++e->ticks_received;
 
     if (!changed && !e->eval_all_next) [[unlikely]] {
@@ -329,8 +334,10 @@ int engine_eval_tick_sync(engine_t *e, int i_1b, int j_1b, int venue_id,
     }
 
     e->snapshot_seq++;
-    e->snapshot_ts_ns = now_ts;
-    e->snapshot_tick_ts_ns = now_ts;
+    const tick_time_t decision_cycles = ticks_now_cycles();
+    e->snapshot_ts_cycles = decision_cycles;
+    e->snapshot_tick_ts_cycles = ingest_cycles;
+    e->snapshot_tick_venue_id = venue_id;
 
     if (e->routes.kind != ROUTES_KIND_TRI || !e->use_affected_routes) return 1;
 
@@ -345,7 +352,7 @@ int engine_eval_tick_sync(engine_t *e, int i_1b, int j_1b, int venue_id,
 
     const int start0 = e->start0;
     const double start_qty = e->start_qty;
-    const uint64_t eval_ts = ticks_now_ns();
+    const uint64_t eval_ts = decision_cycles;
     size_t n_written = 0;
 
     for (int k_idx = 0; k_idx < n_routes && n_written < cap; k_idx++) {
@@ -359,13 +366,14 @@ int engine_eval_tick_sync(engine_t *e, int i_1b, int j_1b, int venue_id,
         double p2 = fast_ask(e, mid0, end0);
         double p3 = fast_bid(e, end0, start0);
 
-        if (!(p1 > 0.0) || !(p2 > 0.0) || !(p3 > 0.0)) continue;
+        const bool prices_ok = (p1 > 0.0) & (p2 > 0.0) & (p3 > 0.0);
 
         int v1 = fast_get_venue(e, start0, mid0);
         int v2 = fast_get_venue(e, mid0, end0);
         int v3 = fast_get_venue(e, end0, start0);
 
-        if (v1 != v2 || v2 != v3) [[unlikely]] continue;
+        const bool venue_ok = (v1 == v2) & (v2 == v3);
+        if (!(prices_ok & venue_ok)) [[unlikely]] continue;
 
         double tri_fee = compute_tri_fee_mult(e, v1, v2, v3);
         double product = p1 * p2 * p3 * tri_fee;

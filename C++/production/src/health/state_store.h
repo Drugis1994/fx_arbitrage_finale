@@ -90,7 +90,7 @@ typedef struct persistent_order {
     double filled_qty;
     double avg_price;
     double commission;
-    uint64_t submit_ns;
+    uint64_t submit_cycles;
     uint64_t last_update_ns;
 } persistent_order_t;
 

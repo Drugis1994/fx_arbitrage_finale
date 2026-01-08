@@ -72,7 +72,7 @@ constexpr bool kOrderSocketExecutorOnly =
         auto *a = static_cast<AdapterClass*>(self->state); \
         a->get_state().runtime_ctx_ptr = static_cast<runtime_ctx*>(ctx); \
     } \
-    /* Preload metadata (blocking HTTP ops - call BEFORE io_context starts) */ \
+    /* Preload metadata (blocking HTTP ops - call BEFORE loop starts) */ \
     static int prefix##_preload_metadata(venue_stream_t *self, const char **symbols, size_t n) { \
         return static_cast<AdapterClass*>(self->state)->preload_metadata(symbols, n); \
     } \

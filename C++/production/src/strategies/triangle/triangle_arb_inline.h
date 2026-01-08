@@ -65,8 +65,8 @@ struct VerifiedTriangleSignal {
     double fee_bps;
 
     // Timestamps
-    uint64_t tick_ts_ns;
-    uint64_t verify_ts_ns;
+    uint64_t tick_ts_cycles;    // cycles
+    uint64_t verify_ts_cycles;  // cycles
 
     // Status
     bool verified;
@@ -305,7 +305,7 @@ inline int triangle_verify_inline(
     if (id3 < 0) id3 = venue::instrument_id_cache_lookup(venue_id, start_i, end_i);
 
     if (id1 < 0 || id2 < 0 || id3 < 0) [[unlikely]]
-        return 0;  // Cache miss - fall back to slow path
+        return 0;  // Cache miss - skip (no slow path in production)
 
     // ==========================================================================
     // T2: Read only required flat side for each leg (~10ns each)
@@ -314,12 +314,12 @@ inline int triangle_verify_inline(
     flat_ob::FlatOrderbook asks2, bids2;
     flat_ob::FlatOrderbook asks3, bids3;
 
-    bool ok1 = leg1_inv ? state->get_flat_bids_fast(id1, bids1)
-                        : state->get_flat_asks_fast(id1, asks1);
-    bool ok2 = leg2_inv ? state->get_flat_bids_fast(id2, bids2)
-                        : state->get_flat_asks_fast(id2, asks2);
-    bool ok3 = leg3_inv ? state->get_flat_bids_fast(id3, bids3)
-                        : state->get_flat_asks_fast(id3, asks3);
+    bool ok1 = leg1_inv ? state->get_flat_bids_fast(id1, bids1, venue_stream)
+                        : state->get_flat_asks_fast(id1, asks1, venue_stream);
+    bool ok2 = leg2_inv ? state->get_flat_bids_fast(id2, bids2, venue_stream)
+                        : state->get_flat_asks_fast(id2, asks2, venue_stream);
+    bool ok3 = leg3_inv ? state->get_flat_bids_fast(id3, bids3, venue_stream)
+                        : state->get_flat_asks_fast(id3, asks3, venue_stream);
 
     if (!ok1 || !ok2 || !ok3) [[unlikely]]
         return 0;  // Book not available
@@ -389,19 +389,13 @@ inline int triangle_verify_with_books(
 
     // Iterate through quantity levels
     // Use cumulative quantities from leg1 as checkpoints
-    for (uint32_t i = 0; i < book1.n_levels; ++i) {
-        double start_qty;
-
-        // Calculate start_qty based on leg1's cumulative depth
-        if (leg1_inv == 0) {
-            // BUY on leg1: start_qty is quote currency (what we spend)
-            start_qty = book1.cum_cost[i];  // Total quote spent at level i
-        } else {
-            // SELL on leg1: start_qty is base currency (what we have)
-            start_qty = book1.cum_qty[i];
-        }
-
-        if (start_qty < cfg.min_qty) continue;
+    const double* start_qty_levels = leg1_inv ? book1.cum_qty : book1.cum_cost;
+    uint32_t i = 0;
+    while (i < book1.n_levels && start_qty_levels[i] < cfg.min_qty) {
+        ++i;
+    }
+    for (; i < book1.n_levels; ++i) {
+        double start_qty = start_qty_levels[i];
         if (start_qty > cfg.max_qty) break;
 
         // Walk leg 1
@@ -643,7 +637,7 @@ struct TriangleInlineStats {
     std::atomic<uint64_t> verified{0};
     std::atomic<uint64_t> rejected_depth{0};
     std::atomic<uint64_t> rejected_edge{0};
-    std::atomic<uint64_t> latency_sum_ns{0};
+    std::atomic<uint64_t> latency_sum_cycles{0};  // cycles
     std::atomic<uint64_t> latency_count{0};
 };
 

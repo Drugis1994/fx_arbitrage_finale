@@ -13,7 +13,7 @@
  *
  * Usage:
  *   struct MyApiStats { std::atomic<uint64_t> orders_timeout{0}; };
- *   WsKeepaliveManager<MyApiStats> mgr(ioc, stats);
+ *   WsKeepaliveManager<MyApiStats> mgr(loop, stats);
  *   mgr.set_ping_sender([this]() { ws_client_->send_async(R"({"op":"ping"})", [](bool){}); });
  *   mgr.set_keepalive_interval_sec(300);
  *   mgr.start(pending_requests_, pending_mtx_);
@@ -24,6 +24,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -31,9 +32,10 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/steady_timer.hpp>
+#include "hft/hft_loop.h"
 #include "config/params.h"
+#include "core/utils/thread_utils.h"
+#include "utils/logger.h"
 
 // Generic pending request structure - exchange APIs use similar patterns
 struct WsPendingRequest {
@@ -54,9 +56,10 @@ public:
     using IsConnectedCallback = std::function<bool()>;
     using RequestMap = std::unordered_map<std::string, WsPendingRequest>;
 
-    explicit WsKeepaliveManager(boost::asio::io_context& ioc, WsKeepaliveStats stats = {})
-        : ioc_(ioc)
+    explicit WsKeepaliveManager(usockets_hft::Loop& loop, WsKeepaliveStats stats = {})
+        : loop_(loop)
         , stats_(stats)
+        , keepalive_timer_(loop_)
     {}
 
     ~WsKeepaliveManager() {
@@ -106,27 +109,21 @@ private:
     // =========================================================================
 
     void start_keepalive_timer() {
-        keepalive_timer_ = std::make_unique<boost::asio::steady_timer>(ioc_);
         schedule_keepalive();
     }
 
     void stop_keepalive_timer() {
-        if (keepalive_timer_) {
-            keepalive_timer_->cancel();
-            keepalive_timer_.reset();
-        }
+        keepalive_timer_.cancel();
     }
 
     void schedule_keepalive() {
-        if (!keepalive_timer_) return;
-        keepalive_timer_->expires_after(std::chrono::seconds(keepalive_interval_sec_));
-        keepalive_timer_->async_wait([this](const boost::system::error_code& ec) {
-            on_keepalive_timer(ec);
-        });
+        if (keepalive_interval_sec_ <= 0) return;
+        keepalive_timer_.start_once_ms(
+            static_cast<int>(keepalive_interval_sec_ * params::timing::MS_PER_SEC),
+            [this]() { on_keepalive_timer(); });
     }
 
-    void on_keepalive_timer(const boost::system::error_code& ec) {
-        if (ec) return;
+    void on_keepalive_timer() {
         if (!is_connected_ || !is_connected_()) return;
 
         // Send ping
@@ -145,6 +142,10 @@ private:
     void start_timeout_sweeper() {
         sweeper_running_.store(true, std::memory_order_relaxed);
         sweeper_thread_ = std::thread([this]() {
+            const char* exchange = stats_.exchange_name ? stats_.exchange_name : "ws";
+            char name[32];
+            std::snprintf(name, sizeof(name), "wska_%s", exchange);
+            thread_utils::set_thread_name(name);
             while (sweeper_running_.load(std::memory_order_relaxed)) {
                 std::unique_lock<std::mutex> lock(sweeper_mtx_);
                 sweeper_cv_.wait_for(lock, std::chrono::seconds(params::timing::WS_KEEPALIVE_SWEEPER_SEC), [this]() {
@@ -185,12 +186,13 @@ private:
                         stats_.orders_timeout->fetch_add(1, std::memory_order_relaxed);
                     }
 
-                    if (stats_.exchange_name) {
-                        fprintf(stderr, "%s: request %s timed out after %llu ms (op=%s)\n",
-                                stats_.exchange_name,
-                                it->first.c_str(),
-                                static_cast<unsigned long long>(age_us / params::timing::US_PER_MS),
-                                it->second.op.c_str());
+                    if constexpr (params::apps::ENABLE_HOT_LOGGING) {
+                        const char* exchange = stats_.exchange_name ? stats_.exchange_name : "ws";
+                        log_warn(exchange, "request_timeout",
+                                 "req=%s age_ms=%llu op=%s",
+                                 it->first.c_str(),
+                                 static_cast<unsigned long long>(age_us / params::timing::US_PER_MS),
+                                 it->second.op.c_str());
                     }
 
                     it = pending_requests_->erase(it);
@@ -209,7 +211,7 @@ private:
     }
 
     // Configuration
-    boost::asio::io_context& ioc_;
+    usockets_hft::Loop& loop_;
     WsKeepaliveStats stats_;
     PingCallback ping_sender_;
     IsConnectedCallback is_connected_;
@@ -217,7 +219,7 @@ private:
     uint64_t request_timeout_ms_{params::timing::ORDER_TIMEOUT_NS / params::timing::NS_PER_MS};
 
     // Keepalive timer
-    std::unique_ptr<boost::asio::steady_timer> keepalive_timer_;
+    usockets_hft::LoopTimer keepalive_timer_;
 
     // Timeout sweeper
     std::thread sweeper_thread_;

@@ -5,6 +5,7 @@
 #include <thread>
 
 #include "config/params.h"
+#include "core/utils/thread_utils.h"
 
 namespace async_log {
 
@@ -32,6 +33,7 @@ void write_entry(const log_entry_t& entry) {
 }
 
 void log_loop() {
+    thread_utils::set_thread_name("async_log");
     while (g_log_running.load(std::memory_order_acquire)) {
         bool wrote = false;
         size_t tail = g_log_tail.load(std::memory_order_relaxed);

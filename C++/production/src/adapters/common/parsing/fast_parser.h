@@ -15,6 +15,7 @@
 #include <cstring>
 #include <charconv>
 #include "utils/timer.h"
+#include "utils/ticks.h"
 #include "core/config/params.h"
 
 // Suppress -ffast-math warnings from third-party libraries
@@ -118,8 +119,8 @@ inline bool sv_equals(std::string_view sv, const char *str) {
 // Timestamp Helpers (wrappers for unified timer API)
 // =============================================================================
 
-/** Get current monotonic time in nanoseconds (for ts_local) */
-inline uint64_t now_ns() { return mono_ns_fast(); }
+/** Get current monotonic time in cycles (for ts_local) */
+inline uint64_t now_cycles() { return ticks_now_cycles(); }
 
 /** Get current wall clock time in milliseconds (for API timestamps) */
 inline uint64_t now_ms() { return timer::wall_ms(); }

@@ -1,9 +1,9 @@
 # Coinbase CDP Order Event Mapping (User WS)
 
 Sources:
-- Advanced Trade WebSocket Channels (user channel + order fields): https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/websocket/websocket-channels
-- WebSocket Overview (subscribe/unsubscribe; no order placement): https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/websocket/websocket-overview
-- WebSocket Authentication (JWT for private channels): https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/websocket/websocket-authentication
+- Advanced Trade WebSocket Channels (user channel + order fields): https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/Websocket/websocket-channels
+- WebSocket Overview (subscribe/unsubscribe; no order placement): https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/Websocket/websocket-overview
+- WebSocket Authentication (JWT for private channels): https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/Websocket/websocket-authentication
 - WebSocket Guide (endpoints, user-order endpoint): https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/guides/websocket
 
 ## Endpoint

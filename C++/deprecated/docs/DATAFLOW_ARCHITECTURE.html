@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Crypto Arbitrage System - Data Flow Architecture</title>
+    <style>
+        @page {
+            size: A3 landscape;
+            margin: 1cm;
+        }
+        body {
+            font-family: 'Courier New', monospace;
+            font-size: 9px;
+            line-height: 1.2;
+            background: #1a1a2e;
+            color: #eee;
+            padding: 20px;
+            max-width: 1600px;
+            margin: 0 auto;
+        }
+        .header {
+            text-align: center;
+            border: 3px double #4ecdc4;
+            padding: 15px;
+            margin-bottom: 20px;
+            background: #16213e;
+        }
+        .header h1 {
+            color: #4ecdc4;
+            font-size: 18px;
+            margin: 0;
+        }
+        .header h2 {
+            color: #ff6b6b;
+            font-size: 12px;
+            margin: 5px 0 0 0;
+        }
+        .section {
+            border: 1px solid #4ecdc4;
+            margin: 10px 0;
+            padding: 10px;
+            background: #16213e;
+        }
+        .section-title {
+            background: #4ecdc4;
+            color: #1a1a2e;
+            padding: 5px 10px;
+            margin: -10px -10px 10px -10px;
+            font-weight: bold;
+            font-size: 11px;
+        }
+        .step {
+            border: 1px solid #555;
+            margin: 8px 0;
+            padding: 8px;
+            background: #0f0f23;
+        }
+        .step-header {
+            background: linear-gradient(90deg, #ff6b6b, #4ecdc4);
+            color: #1a1a2e;
+            padding: 4px 8px;
+            margin: -8px -8px 8px -8px;
+            font-weight: bold;
+            font-size: 10px;
+        }
+        .code-block {
+            background: #0a0a15;
+            border: 1px solid #333;
+            padding: 8px;
+            margin: 5px 0;
+            border-radius: 4px;
+            overflow-x: auto;
+        }
+        .highlight {
+            color: #4ecdc4;
+        }
+        .warning {
+            color: #ff6b6b;
+        }
+        .success {
+            color: #2ecc71;
+        }
+        .latency {
+            color: #f39c12;
+            font-weight: bold;
+        }
+        .arrow {
+            color: #4ecdc4;
+            text-align: center;
+            font-size: 14px;
+            margin: 5px 0;
+        }
+        .diagram {
+            white-space: pre;
+            font-size: 8px;
+            line-height: 1.1;
+        }
+        .two-col {
+            display: flex;
+            gap: 10px;
+        }
+        .two-col > div {
+            flex: 1;
+        }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 10px 0;
+            font-size: 8px;
+        }
+        th, td {
+            border: 1px solid #4ecdc4;
+            padding: 4px 8px;
+            text-align: left;
+        }
+        th {
+            background: #4ecdc4;
+            color: #1a1a2e;
+        }
+        .footer {
+            text-align: center;
+            margin-top: 20px;
+            padding: 10px;
+            border-top: 2px solid #4ecdc4;
+            font-size: 8px;
+            color: #888;
+        }
+        @media print {
+            body {
+                background: white;
+                color: black;
+                font-size: 7px;
+            }
+            .section, .step {
+                background: white;
+                border-color: #333;
+            }
+            .header {
+                background: #f0f0f0;
+            }
+            .section-title, .step-header {
+                background: #ddd;
+                color: black;
+            }
+            .code-block {
+                background: #f5f5f5;
+            }
+        }
+    </style>
+</head>
+<body>
+
+<div class="header">
+    <h1>CRYPTO ARBITRAGE SYSTEM - DATA FLOW ARCHITECTURE</h1>
+    <h2>ZERO-SWITCH Architecture | End-to-End Latency: ~10-20μs</h2>
+</div>
+
+<div class="section">
+    <div class="section-title">SYSTEM OVERVIEW</div>
+    <div class="diagram">
+┌─────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                                                 │
+│   🌐 EXCHANGES          ──►  📡 WEBSOCKET      ──►  🔍 SIGNAL         ──►  ✅ VERIFY        ──►  📤 EXECUTE    │
+│   Binance, Coinbase          Receive &amp; Parse       Detection              Inline SIMD          Parallel Send  │
+│   Bybit, OKX, Kraken         ~5-10μs               ~6-10ns               ~50ns               ~50-500ns        │
+│                                                                                                                 │
+│   ════════════════════════════════════════════════════════════════════════════════════════════════════════════ │
+│                                      TOTAL INTERNAL LATENCY: ~10-20μs                                          │
+│   ════════════════════════════════════════════════════════════════════════════════════════════════════════════ │
+│                                                                                                                 │
+└─────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+    </div>
+</div>
+
+<div class="section">
+    <div class="section-title">STEP 1-3: DATA INGESTION (IO THREADS)</div>
+    <div class="two-col">
+        <div class="step">
+            <div class="step-header">STEP 1: WebSocket Receive <span class="latency">~1-5μs</span></div>
+            <div class="code-block">
+WsClientAsync (boost::asio)
+├── TCP Socket
+├── SSL/TLS Decrypt
+├── WebSocket Frame Parse
+└── Payload Extract
+
+File: adapters/common/Websocket/ws_client_async.cpp
+            </div>
+        </div>
+        <div class="step">
+            <div class="step-header">STEP 2: JSON Parsing (simdjson) <span class="latency">~3-8μs</span></div>
+            <div class="code-block">
+binance_ws_input.cpp::handle_message()
+
+1. FAST PATH DETECTION (før parsing):
+   if (msg[2] == 'u') → bookTicker  // Sparer 50-100ns
+   if (msg[2] == 'r') → SKIP subscription
+
+2. SIMDJSON ONDEMAND (zero-alloc):
+   auto&amp; parser = fast_json::get_parser();
+   auto doc = parser.iterate(buf, msg.size());
+
+3. EXTRACT: symbol, bid, ask, qty
+
+File: adapters/binance/binance_ws_input.cpp:227
+            </div>
+        </div>
+    </div>
+    <div class="step">
+        <div class="step-header">STEP 3: Symbol Lookup &amp; Quote Callback <span class="latency">~10-50ns</span></div>
+        <div class="code-block">
+FastSymbolCache&lt;512&gt; sym_cache_;
+int idx = sym_cache_.lookup("BTCUSDT");  // → instrument_id = 42
+
+venue_quote_t quote {
+  .venue_id      = VENUE_BINANCE (0),
+  .instrument_id = 42,
+  .bid           = 97500.00,
+  .ask           = 97501.00,
+  .bid_qty       = 1.5,
+  .ask_qty       = 2.0,
+  .ts_local      = tsc_cycles(),
+};
+
+cb_quote_(quote);  // → hft_eval.cpp::on_quote()
+        </div>
+    </div>
+</div>
+
+<div class="section">
+    <div class="section-title">STEP 4-5: ORDERBOOK UPDATE &amp; SIGNAL DETECTION (IO THREAD)</div>
+    <div class="two-col">
+        <div class="step">
+            <div class="step-header">STEP 4: FlatOrderbook Update <span class="latency">~5-15ns</span></div>
+            <div class="code-block">
+hft_eval.cpp::on_quote()
+
+// Seqlock protected write
+book.seq.store(seq + 1);     // Start
+book.best_bid = q.bid;
+book.best_ask = q.ask;
+book.bid_qty = q.bid_qty;
+book.update_ts = mono_ns();
+book.seq.store(seq + 2);     // End (even=valid)
+
+File: apps/events/hft_eval.cpp:174
+            </div>
+        </div>
+        <div class="step">
+            <div class="step-header">STEP 5: Signal Detection <span class="latency">~6-10ns</span></div>
+            <div class="code-block">
+pair_arb_cache_on_tick(cache, venue, i0, j0, bid, ask)
+
+1. PAIR LOOKUP (O(1) sparse hash, 8KB):
+   int pair_id = cache-&gt;pair_lookup_hash.lookup(i0, j0);
+
+2. UPDATE SoA QUOTE CACHE:
+   cache-&gt;quotes.bids[pair_id][venue_id] = bid;
+   cache-&gt;quotes.asks[pair_id][venue_id] = ask;
+
+3. UNROLLED 4-VENUE SCAN:
+   Find best_bid venue, best_ask venue
+
+4. CHECK: spread &gt; threshold?
+   → IF YES: INLINE VERIFICATION
+
+File: strategies/pair_arb/pair_eval.h:486
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="section">
+    <div class="section-title">STEP 6-7: ZERO-SWITCH INLINE VERIFICATION (IO THREAD) - KEY INNOVATION</div>
+    <div class="step">
+        <div class="step-header">STEP 6: Inline Depth Verification (SIMD) <span class="latency">~50ns</span></div>
+        <div class="diagram">
+pair_arb_inline.h::pair_arb_verify_inline()
+
+┌────────────────────┐    ┌────────────────────┐    ┌────────────────────┐    ┌────────────────────┐
+│  1. READ BOOKS     │───►│  2. SIMD L3 CHECK  │───►│  3. DEPTH SIM      │───►│  4. BALANCE CHECK  │
+│     (seqlock)      │    │    (quick-reject)  │    │    (full VWAP)     │    │    (2 currencies)  │
+│       ~10ns        │    │       ~2.3ns       │    │       ~16ns        │    │       ~10ns        │
+└────────────────────┘    └────────────────────┘    └────────────────────┘    └────────────────────┘
+
+OUTPUT: VerifiedPairArbSignal {
+  pair_str      = "BTCUSDT",
+  buy_venue_id  = COINBASE,
+  sell_venue_id = BYBIT,
+  buy_vwap      = 97496.50,
+  sell_vwap     = 97509.60,
+  optimal_qty   = 0.8,
+  net_spread_bps = 1.14,
+  pnl           = 8.88,
+  verified      = true,
+}
+
+File: strategies/pair_arb/pair_arb_inline.h:118
+        </div>
+    </div>
+    <div class="step">
+        <div class="step-header">STEP 7: Push to Verified Signal Queue <span class="latency">~5-10ns</span></div>
+        <div class="code-block">
+g_verified_signal_queue.push(signal);  // MPSC Lock-Free Ring Buffer (1024 slots)
+
+┌─────┬─────┬─────┬─────┬─────┬─────┬─────┬─────┐
+│  0  │  1  │  2  │ ... │ 512 │ ... │1023 │  0  │ ◄── Circular
+└─────┴─────┴─────┴─────┴─────┴─────┴─────┴─────┘
+       ▲
+       └── write_idx (atomic fetch_add)
+        </div>
+    </div>
+</div>
+
+<div class="section">
+    <div class="section-title">═══════════════ THREAD BOUNDARY (IO → MAIN) ═══════════════</div>
+</div>
+
+<div class="section">
+    <div class="section-title">STEP 8-10: MAIN LOOP &amp; ORDER SUBMISSION (MAIN THREAD)</div>
+    <div class="two-col">
+        <div class="step">
+            <div class="step-header">STEP 8: Main Loop Drain <span class="latency">~1-5μs</span></div>
+            <div class="code-block">
+Run.cpp::main() event loop
+
+while (running) {
+  tick_queue_drain();
+  triangle_seq_step();
+
+  // DRAIN PAIR ARB SIGNALS
+  size_t n = pair_arb_verify_step(
+    &amp;verifier, results, MAX);
+
+  for (i = 0; i &lt; n; i++) {
+    pair_arb_exec_submit(&amp;results[i]);
+  }
+
+  process_order_events();
+}
+
+File: apps/Run.cpp:905
+            </div>
+        </div>
+        <div class="step">
+            <div class="step-header">STEP 9-10: Convert &amp; Submit <span class="latency">~50-600ns</span></div>
+            <div class="code-block">
+// STEP 9: Convert signal → result
+pair_arb_depth_verifier.cpp:18
+
+// STEP 10: Submit order
+pair_arb_order_t order {
+  .slot_id       = 2,
+  .pair_str      = "BTCUSDT",
+  .buy_venue_id  = COINBASE,
+  .sell_venue_id = BYBIT,
+  .buy_price     = 97496.50,
+  .sell_price    = 97509.60,
+  .quantity      = 0.8,
+};
+
+g_order_queue.push(order);  // SPSC
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="section">
+    <div class="section-title">═══════════════ THREAD BOUNDARY (MAIN → SENDER) ═══════════════</div>
+</div>
+
+<div class="section">
+    <div class="section-title">STEP 11-14: ORDER EXECUTION (SENDER THREAD + EXCHANGES)</div>
+    <div class="step">
+        <div class="step-header">STEP 11: Parallel Order Dispatch <span class="latency">~50-500ns</span></div>
+        <div class="diagram">
+pair_arb_executor.cpp::sender_thread_loop()  [CPU-pinned]
+
+                    ════════════════════════════════════════════
+                              PARALLEL ORDER SEND
+                    ════════════════════════════════════════════
+
+        ┌──────────────────────┐              ┌──────────────────────┐
+        │      BUY ORDER       │              │      SELL ORDER      │
+        │       (IOC)          │              │       (IOC)          │
+        ├──────────────────────┤              ├──────────────────────┤
+        │ Venue: COINBASE      │              │ Venue: BYBIT         │
+        │ Side: BUY            │              │ Side: SELL           │
+        │ Symbol: BTC-USD      │              │ Symbol: BTCUSDT      │
+        │ Price: 97496.50      │              │ Price: 97509.60      │
+        │ Qty: 0.8             │              │ Qty: 0.8             │
+        └──────────┬───────────┘              └──────────┬───────────┘
+                   │                                     │
+                   ▼                                     ▼
+        ┌──────────────────────┐              ┌──────────────────────┐
+        │   COINBASE REST API  │              │    BYBIT REST API    │
+        │   Ed25519 signature  │              │   HMAC-SHA256 sig    │
+        └──────────────────────┘              └──────────────────────┘
+
+File: trading/execution/pair_arb_executor.cpp:150
+        </div>
+    </div>
+    <div class="two-col">
+        <div class="step">
+            <div class="step-header">STEP 12-13: Exchange Processing <span class="latency">~1-150ms</span></div>
+            <div class="code-block">
+🌐 EXCHANGE MATCHING ENGINE
+
+1. Order Received (NEW)
+2. Price Check vs Order Book
+3. Execute if price matches
+4. IOC: Fill or Kill
+5. Return FILL/REJECT event
+
+WebSocket Order Update Stream →
+            </div>
+        </div>
+        <div class="step">
+            <div class="step-header">STEP 14: Order Completion <span class="latency">async</span></div>
+            <div class="code-block">
+pair_arb_exec_on_order_event()
+
+IF both legs FILLED:
+┌─────────────────────────────┐
+│     TRADE COMPLETE!         │
+├─────────────────────────────┤
+│ Pair:    BTCUSDT            │
+│ Buy:     0.8 @ 97496.50     │
+│ Sell:    0.8 @ 97510.00     │
+│ Gross:   $10.80             │
+│ Fees:    -$1.92             │
+│ Net P&amp;L: $8.88 ✅           │
+└─────────────────────────────┘
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="section">
+    <div class="section-title">LATENCY BREAKDOWN</div>
+    <table>
+        <tr>
+            <th>Step</th>
+            <th>Operation</th>
+            <th>File</th>
+            <th>Latency</th>
+            <th>Thread</th>
+        </tr>
+        <tr><td>1</td><td>WebSocket Receive</td><td>ws_client_async.cpp</td><td class="latency">~1-5μs</td><td>IO</td></tr>
+        <tr><td>2</td><td>JSON Parse (simdjson)</td><td>binance_ws_input.cpp:227</td><td class="latency">~3-8μs</td><td>IO</td></tr>
+        <tr><td>3</td><td>Symbol Lookup &amp; Callback</td><td>binance_ws_input.cpp:270</td><td class="latency">~10-50ns</td><td>IO</td></tr>
+        <tr><td>4</td><td>Orderbook Update (seqlock)</td><td>hft_eval.cpp:174</td><td class="latency">~5-15ns</td><td>IO</td></tr>
+        <tr><td>5</td><td>Signal Detection</td><td>pair_eval.h:486</td><td class="latency">~6-10ns</td><td>IO</td></tr>
+        <tr style="background:#2a4a2a"><td>6</td><td><strong>INLINE Depth Verify (SIMD)</strong></td><td>pair_arb_inline.h:118</td><td class="latency">~50ns</td><td>IO</td></tr>
+        <tr><td>7</td><td>Queue Push (lock-free)</td><td>pair_arb_inline.h</td><td class="latency">~5-10ns</td><td>IO</td></tr>
+        <tr><td>8</td><td>Main Loop Drain</td><td>Run.cpp:905</td><td class="latency">~1-5μs</td><td>Main</td></tr>
+        <tr><td>9</td><td>Signal → Result Convert</td><td>pair_arb_depth_verifier.cpp:18</td><td class="latency">~100-500ns</td><td>Main</td></tr>
+        <tr><td>10</td><td>Order Submission</td><td>pair_arb_executor.h</td><td class="latency">~50-100ns</td><td>Main</td></tr>
+        <tr><td>11</td><td>Sender Thread Dispatch</td><td>pair_arb_executor.cpp:150</td><td class="latency">~50-500ns</td><td>Sender</td></tr>
+        <tr><td>12-14</td><td>Network + Exchange + Events</td><td>-</td><td class="latency">~1-150ms</td><td>Async</td></tr>
+    </table>
+    <div class="code-block" style="text-align:center; font-size:12px;">
+<span class="success">═══════════════════════════════════════════════════════════════════════════</span>
+<span class="success">TOTAL INTERNAL (tick → order send):  ~10-20μs</span>
+<span class="success">═══════════════════════════════════════════════════════════════════════════</span>
+    </div>
+</div>
+
+<div class="section">
+    <div class="section-title">THREADING MODEL</div>
+    <div class="diagram">
+┌─────────────────┐   ┌─────────────────┐   ┌─────────────────┐   ┌─────────────────┐
+│   IO THREAD 0   │   │   IO THREAD 1   │   │   IO THREAD 2   │   │   IO THREAD N   │
+│   (BINANCE)     │   │   (COINBASE)    │   │   (BYBIT)       │   │   (...)         │
+│                 │   │                 │   │                 │   │                 │
+│ • WS receive    │   │ • WS receive    │   │ • WS receive    │   │ • WS receive    │
+│ • JSON parse    │   │ • JSON parse    │   │ • JSON parse    │   │ • JSON parse    │
+│ • Orderbook upd │   │ • Orderbook upd │   │ • Orderbook upd │   │ • Orderbook upd │
+│ • Signal detect │   │ • Signal detect │   │ • Signal detect │   │ • Signal detect │
+│ • INLINE verify │   │ • INLINE verify │   │ • INLINE verify │   │ • INLINE verify │
+└────────┬────────┘   └────────┬────────┘   └────────┬────────┘   └────────┬────────┘
+         │                     │                     │                     │
+         └─────────────────────┴─────────────────────┴─────────────────────┘
+                                       │
+                                       ▼
+                     ┌─────────────────────────────────────┐
+                     │      g_verified_signal_queue        │
+                     │         (MPSC Lock-Free)            │
+                     └─────────────────┬───────────────────┘
+                                       │
+                                       ▼
+                     ┌─────────────────────────────────────┐
+                     │          MAIN THREAD                │
+                     │ • Drain queues • Triangle eval      │
+                     │ • Order submit • Event processing   │
+                     └─────────────────┬───────────────────┘
+                                       │
+                                       ▼
+                     ┌─────────────────────────────────────┐
+                     │        SENDER THREAD (CPU-pinned)   │
+                     │ • Parallel REST dispatch            │
+                     └─────────────────────────────────────┘
+    </div>
+</div>
+
+<div class="section">
+    <div class="section-title">KEY OPTIMIZATIONS</div>
+    <div class="two-col">
+        <div class="code-block">
+<span class="highlight">ZERO-SWITCH ARCHITECTURE</span>
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+OLD: Quote → Signal → Queue → Drain → Verify
+     (~800-1000ns)
+
+NEW: Quote → Signal + Verify inline → Queue
+     (~50-70ns)
+
+<span class="success">15x LATENCY REDUCTION</span>
+        </div>
+        <div class="code-block">
+<span class="highlight">OTHER OPTIMIZATIONS</span>
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+• simdjson ondemand (zero-alloc)
+• Fast path detection (before parse)
+• Seqlock orderbooks
+• SIMD depth verification (ARM NEON)
+• Lock-free MPSC/SPSC queues
+• SoA cache layout
+• CPU-pinned sender thread
+        </div>
+    </div>
+</div>
+
+<div class="footer">
+    <p>Crypto Arbitrage System - Data Flow Architecture v1.0</p>
+    <p>Generated: January 2026 | ZERO-SWITCH Architecture</p>
+</div>
+
+</body>
+</html>

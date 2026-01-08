@@ -75,6 +75,10 @@ public:
         order_bus_to_config_[bus_id] = config_id;
         if (config_id < MAX_CONFIG_ID) {
             config_to_order_bus_[config_id] = bus_id;
+            if (config_to_health_[config_id] == VENUE_ID_INVALID &&
+                next_health_index_ < params::health::MAX_VENUES) {
+                config_to_health_[config_id] = next_health_index_++;
+            }
         }
         return true;
     }
@@ -86,6 +90,8 @@ public:
     void reset() {
         order_bus_to_config_.fill(VENUE_ID_INVALID);
         config_to_order_bus_.fill(VENUE_ID_INVALID);
+        config_to_health_.fill(VENUE_ID_INVALID);
+        next_health_index_ = 0;
     }
 
     // =========================================================================
@@ -112,6 +118,17 @@ public:
             return VENUE_ID_INVALID;
         }
         return config_to_order_bus_[config_id];
+    }
+
+    /**
+     * Convert config ID to health index (0..n_venues-1) based on registration order.
+     * @return health index, or VENUE_ID_INVALID if not mapped
+     */
+    [[nodiscard]] int to_health_id(int config_id) const noexcept {
+        if (config_id < 0 || config_id >= MAX_CONFIG_ID) {
+            return VENUE_ID_INVALID;
+        }
+        return config_to_health_[config_id];
     }
 
     /**
@@ -177,6 +194,8 @@ private:
     // Bidirectional mapping arrays
     std::array<int, MAX_VENUES> order_bus_to_config_;
     std::array<int, MAX_CONFIG_ID> config_to_order_bus_;
+    std::array<int, MAX_CONFIG_ID> config_to_health_;
+    int next_health_index_{0};
 };
 
 // =============================================================================

@@ -20,6 +20,10 @@ struct KrakenChecksumLevel {
     double qty{0.0};
     uint8_t price_len{0};
     uint8_t qty_len{0};
+    uint8_t price_trim_all{0};
+    uint8_t price_trim_int{0};
+    uint8_t qty_trim_all{0};
+    uint8_t qty_trim_int{0};
     char price_digits[KRAKEN_CHECKSUM_STR_MAX]{};
     char qty_digits[KRAKEN_CHECKSUM_STR_MAX]{};
 };

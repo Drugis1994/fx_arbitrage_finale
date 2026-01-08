@@ -59,11 +59,11 @@ typedef struct health_checker_config {
     const char** venue_names;             // Venue name strings (optional)
     size_t min_venues_connected;          // Minimum venues for HEALTHY (default: 1)
 
-    // Data freshness
+    // Data freshness (ns input; converted to cycles internally)
     uint64_t quote_stale_threshold_ns;    // Max time since last quote (default: 5s)
     uint64_t heartbeat_stale_threshold_ns;// Max time since last heartbeat (default: 30s)
 
-    // Circuit breaker
+    // Circuit breaker (ns input; converted to cycles internally)
     uint64_t max_circuit_breaker_trips;   // Max trips before UNHEALTHY (default: 10)
     uint64_t circuit_breaker_window_ns;   // Window for counting trips (default: 60s)
 

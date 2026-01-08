@@ -5,8 +5,10 @@
 #include "metrics_exporter.h"
 #include "metrics.h"
 #include "utils/timer.h"
+#include "utils/ticks.h"
 #include "core/config/params.h"
 #include "utils/logger.h"
+#include "core/utils/thread_utils.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -108,7 +110,7 @@ struct metrics_exporter {
     std::atomic<uint64_t> connections_accepted;
     std::atomic<uint64_t> connections_active;
     std::atomic<uint64_t> bytes_sent;
-    std::atomic<uint64_t> last_request_ns;
+    std::atomic<uint64_t> last_request_cycles;
 };
 
 // =============================================================================
@@ -323,6 +325,8 @@ static size_t format_prometheus_metrics(metrics_exporter_t* exp, char* buf, size
            order_lat->count.load(std::memory_order_relaxed));
 
     // Per-venue metrics
+    uint64_t now_cycles = ticks_now_cycles();
+
     APPEND("# HELP %s_venue_quotes_total Quotes received per venue\n", prefix);
     APPEND("# TYPE %s_venue_quotes_total counter\n", prefix);
     for (int i = 0; i < METRICS_MAX_VENUES && i < params::health::DEFAULT_N_VENUES; i++) {
@@ -333,6 +337,36 @@ static size_t format_prometheus_metrics(metrics_exporter_t* exp, char* buf, size
     }
     APPEND("\n");
 
+    APPEND("# HELP %s_venue_orders_sent_total Orders sent per venue\n", prefix);
+    APPEND("# TYPE %s_venue_orders_sent_total counter\n", prefix);
+    for (int i = 0; i < METRICS_MAX_VENUES && i < params::health::DEFAULT_N_VENUES; i++) {
+        auto* v = metrics_venue(i);
+        APPEND("%s_venue_orders_sent_total{venue=\"%s\"} %" PRIu64 "\n", prefix,
+               params::health::DEFAULT_VENUE_NAMES[i],
+               v->orders_sent.load(std::memory_order_relaxed));
+    }
+    APPEND("\n");
+
+    APPEND("# HELP %s_venue_orders_filled_total Orders filled per venue\n", prefix);
+    APPEND("# TYPE %s_venue_orders_filled_total counter\n", prefix);
+    for (int i = 0; i < METRICS_MAX_VENUES && i < params::health::DEFAULT_N_VENUES; i++) {
+        auto* v = metrics_venue(i);
+        APPEND("%s_venue_orders_filled_total{venue=\"%s\"} %" PRIu64 "\n", prefix,
+               params::health::DEFAULT_VENUE_NAMES[i],
+               v->orders_filled.load(std::memory_order_relaxed));
+    }
+    APPEND("\n");
+
+    APPEND("# HELP %s_venue_orders_rejected_total Orders rejected per venue\n", prefix);
+    APPEND("# TYPE %s_venue_orders_rejected_total counter\n", prefix);
+    for (int i = 0; i < METRICS_MAX_VENUES && i < params::health::DEFAULT_N_VENUES; i++) {
+        auto* v = metrics_venue(i);
+        APPEND("%s_venue_orders_rejected_total{venue=\"%s\"} %" PRIu64 "\n", prefix,
+               params::health::DEFAULT_VENUE_NAMES[i],
+               v->orders_rejected.load(std::memory_order_relaxed));
+    }
+    APPEND("\n");
+
     APPEND("# HELP %s_order_event_dropped_per_venue Order events dropped per venue\n", prefix);
     APPEND("# TYPE %s_order_event_dropped_per_venue counter\n", prefix);
     for (int i = 0; i < METRICS_MAX_VENUES && i < params::health::DEFAULT_N_VENUES; i++) {
@@ -340,6 +374,43 @@ static size_t format_prometheus_metrics(metrics_exporter_t* exp, char* buf, size
         APPEND("%s_order_event_dropped_per_venue{venue=\"%s\"} %" PRIu64 "\n", prefix,
                params::health::DEFAULT_VENUE_NAMES[i],
                v->order_event_dropped.load(std::memory_order_relaxed));
+    }
+    APPEND("\n");
+
+    APPEND("# HELP %s_venue_reconnects_total Reconnects per venue\n", prefix);
+    APPEND("# TYPE %s_venue_reconnects_total counter\n", prefix);
+    for (int i = 0; i < METRICS_MAX_VENUES && i < params::health::DEFAULT_N_VENUES; i++) {
+        auto* v = metrics_venue(i);
+        APPEND("%s_venue_reconnects_total{venue=\"%s\"} %" PRIu64 "\n", prefix,
+               params::health::DEFAULT_VENUE_NAMES[i],
+               v->reconnect_count.load(std::memory_order_relaxed));
+    }
+    APPEND("\n");
+
+    APPEND("# HELP %s_venue_last_quote_ns Last observed quote timestamp (ns)\n", prefix);
+    APPEND("# TYPE %s_venue_last_quote_ns gauge\n", prefix);
+    for (int i = 0; i < METRICS_MAX_VENUES && i < params::health::DEFAULT_N_VENUES; i++) {
+        auto* v = metrics_venue(i);
+        uint64_t last_cycles = v->last_quote_cycles.load(std::memory_order_relaxed);
+        uint64_t last_ns = last_cycles ? ticks_cycles_to_ns(last_cycles) : 0;
+        APPEND("%s_venue_last_quote_ns{venue=\"%s\"} %" PRIu64 "\n", prefix,
+               params::health::DEFAULT_VENUE_NAMES[i],
+               last_ns);
+    }
+    APPEND("\n");
+
+    APPEND("# HELP %s_venue_quote_age_ns Age since last quote (ns)\n", prefix);
+    APPEND("# TYPE %s_venue_quote_age_ns gauge\n", prefix);
+    for (int i = 0; i < METRICS_MAX_VENUES && i < params::health::DEFAULT_N_VENUES; i++) {
+        auto* v = metrics_venue(i);
+        uint64_t last_cycles = v->last_quote_cycles.load(std::memory_order_relaxed);
+        uint64_t age_ns = 0;
+        if (last_cycles > 0 && now_cycles >= last_cycles) {
+            uint64_t age_cycles = now_cycles - last_cycles;
+            age_ns = ticks_cycles_to_ns(age_cycles);
+        }
+        APPEND("%s_venue_quote_age_ns{venue=\"%s\"} %" PRIu64 "\n", prefix,
+               params::health::DEFAULT_VENUE_NAMES[i], age_ns);
     }
     APPEND("\n");
 
@@ -399,10 +470,9 @@ static health_status_t aggregate_health(metrics_exporter_t* exp, char* details, 
     }
 
     health_status_t worst = HEALTH_OK;
+    char checks_buf[params::health::HEALTH_REPORT_BUFFER_SIZE];
     size_t pos = 0;
-    pos += snprintf(details + pos, cap - pos, "{\"status\":");
-    size_t status_pos = pos;
-    pos += snprintf(details + pos, cap - pos, "\"ok\",\"checks\":[");  // Placeholder
+    checks_buf[0] = '\0';
 
     bool first = true;
     {
@@ -412,7 +482,7 @@ static health_status_t aggregate_health(metrics_exporter_t* exp, char* details, 
             health_result_t result;
             result.status = HEALTH_OK;
             result.message[0] = '\0';
-            result.last_check_ns = timer::mono_ns();
+            result.last_check_cycles = ticks_now_cycles();
 
             check.fn(check.ctx, &result);
 
@@ -421,20 +491,29 @@ static health_status_t aggregate_health(metrics_exporter_t* exp, char* details, 
             }
 
             if (!first) {
-                pos += snprintf(details + pos, cap - pos, ",");
+                int n = snprintf(checks_buf + pos, sizeof(checks_buf) - pos, ",");
+                if (n > 0 && static_cast<size_t>(n) < sizeof(checks_buf) - pos) {
+                    pos += static_cast<size_t>(n);
+                } else {
+                    pos = sizeof(checks_buf) - 1;
+                    break;
+                }
             }
             first = false;
-            pos += snprintf(details + pos, cap - pos,
+            int n = snprintf(checks_buf + pos, sizeof(checks_buf) - pos,
                 "{\"name\":\"%s\",\"status\":\"%s\",\"message\":\"%s\"}",
                 check.name, health_status_name(result.status), result.message);
+            if (n > 0 && static_cast<size_t>(n) < sizeof(checks_buf) - pos) {
+                pos += static_cast<size_t>(n);
+            } else {
+                pos = sizeof(checks_buf) - 1;
+                break;
+            }
         }
     }
 
-    pos += snprintf(details + pos, cap - pos, "]}");
-
-    // Go back and fix status
-    const char* status_str = health_status_name(worst);
-    memcpy(details + status_pos + 1, status_str, strlen(status_str));
+    snprintf(details, cap, "{\"status\":\"%s\",\"checks\":[%s]}",
+             health_status_name(worst), checks_buf);
 
     return worst;
 }
@@ -446,7 +525,7 @@ static health_status_t aggregate_health(metrics_exporter_t* exp, char* details, 
 static void handle_request(metrics_exporter_t* exp, socket_t client_fd,
                            const char* method, const char* path) {
     exp->requests_total.fetch_add(1, std::memory_order_relaxed);
-    exp->last_request_ns.store(timer::mono_ns(), std::memory_order_relaxed);
+    exp->last_request_cycles.store(ticks_now_cycles(), std::memory_order_relaxed);
 
     static char response_buf[RESPONSE_BUFFER_SIZE];
     int bytes_sent = 0;
@@ -517,6 +596,7 @@ static bool parse_http_request(const char* buf, size_t len, char* method, char* 
 // =============================================================================
 
 static void server_loop(metrics_exporter_t* exp) {
+    thread_utils::set_thread_name("metrics");
     char recv_buf[HTTP_BUFFER_SIZE];
     char method[params::buffers::TIMESTAMP_BUFFER_SIZE];
     char path[params::buffers::LOG_LINE_BUFFER_SIZE];
@@ -589,7 +669,7 @@ metrics_exporter_t* metrics_exporter_create(const metrics_exporter_config_t* cfg
     exp->connections_accepted.store(0, std::memory_order_relaxed);
     exp->connections_active.store(0, std::memory_order_relaxed);
     exp->bytes_sent.store(0, std::memory_order_relaxed);
-    exp->last_request_ns.store(0, std::memory_order_relaxed);
+    exp->last_request_cycles.store(0, std::memory_order_relaxed);
 
     memset(exp->health_checks, 0, sizeof(exp->health_checks));
     memset(exp->custom_gauges, 0, sizeof(exp->custom_gauges));
@@ -776,7 +856,7 @@ void metrics_exporter_get_stats(metrics_exporter_t* exp, metrics_exporter_stats_
     out->connections_accepted = exp->connections_accepted.load(std::memory_order_relaxed);
     out->connections_active = exp->connections_active.load(std::memory_order_relaxed);
     out->bytes_sent = exp->bytes_sent.load(std::memory_order_relaxed);
-    out->last_request_ns = exp->last_request_ns.load(std::memory_order_relaxed);
+    out->last_request_cycles = exp->last_request_cycles.load(std::memory_order_relaxed);
 }
 
 // =============================================================================

@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Crypto Arbitrage System - Vertical Data Flow</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+            color: #eee;
+            min-height: 100vh;
+            padding: 40px 20px;
+        }
+        .container {
+            max-width: 800px;
+            margin: 0 auto;
+        }
+        h1 {
+            text-align: center;
+            font-size: 2.2em;
+            margin-bottom: 10px;
+            color: #00d4ff;
+            text-shadow: 0 0 20px rgba(0, 212, 255, 0.5);
+        }
+        .subtitle {
+            text-align: center;
+            color: #888;
+            margin-bottom: 40px;
+            font-size: 1.1em;
+        }
+
+        /* Flow container */
+        .flow {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 0;
+        }
+
+        /* Each step block */
+        .step {
+            width: 100%;
+            max-width: 650px;
+            background: linear-gradient(145deg, #1e3a5f 0%, #1a2d47 100%);
+            border: 2px solid #2d5a87;
+            border-radius: 12px;
+            padding: 24px 28px;
+            position: relative;
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
+        }
+
+        .step:hover {
+            border-color: #00d4ff;
+            box-shadow: 0 8px 40px rgba(0, 212, 255, 0.2);
+        }
+
+        /* Arrow between blocks */
+        .arrow {
+            width: 4px;
+            height: 40px;
+            background: linear-gradient(180deg, #2d5a87 0%, #00d4ff 50%, #2d5a87 100%);
+            position: relative;
+        }
+        .arrow::after {
+            content: '';
+            position: absolute;
+            bottom: -8px;
+            left: 50%;
+            transform: translateX(-50%);
+            border-left: 10px solid transparent;
+            border-right: 10px solid transparent;
+            border-top: 12px solid #00d4ff;
+        }
+
+        /* Step header */
+        .step-header {
+            display: flex;
+            align-items: center;
+            margin-bottom: 16px;
+        }
+        .step-number {
+            width: 36px;
+            height: 36px;
+            background: linear-gradient(135deg, #00d4ff 0%, #0099cc 100%);
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: bold;
+            font-size: 1.1em;
+            color: #1a1a2e;
+            margin-right: 14px;
+            flex-shrink: 0;
+        }
+        .step-title {
+            font-size: 1.3em;
+            font-weight: 600;
+            color: #fff;
+        }
+
+        /* Step content */
+        .step-content {
+            color: #ccc;
+            line-height: 1.6;
+        }
+        .step-content strong {
+            color: #00d4ff;
+        }
+
+        /* Latency badge */
+        .latency {
+            display: inline-block;
+            background: rgba(0, 212, 255, 0.15);
+            border: 1px solid #00d4ff;
+            color: #00d4ff;
+            padding: 3px 10px;
+            border-radius: 20px;
+            font-size: 0.85em;
+            font-weight: 600;
+            margin-left: 10px;
+        }
+
+        /* Thread indicator */
+        .thread {
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 4px;
+            font-size: 0.75em;
+            font-weight: 600;
+            margin-top: 10px;
+        }
+        .thread-io { background: #2ecc71; color: #1a1a2e; }
+        .thread-main { background: #e74c3c; color: #fff; }
+        .thread-sender { background: #f39c12; color: #1a1a2e; }
+
+        /* Code/file references */
+        .file {
+            font-family: 'Consolas', 'Monaco', monospace;
+            background: rgba(0, 0, 0, 0.3);
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-size: 0.85em;
+            color: #9ecfff;
+        }
+
+        /* Key points list */
+        .points {
+            margin-top: 12px;
+            padding-left: 20px;
+        }
+        .points li {
+            margin-bottom: 6px;
+            color: #bbb;
+        }
+        .points li::marker {
+            color: #00d4ff;
+        }
+
+        /* Section dividers */
+        .section-label {
+            text-align: center;
+            padding: 15px 30px;
+            background: rgba(0, 212, 255, 0.1);
+            border: 1px dashed #00d4ff;
+            border-radius: 8px;
+            color: #00d4ff;
+            font-weight: 600;
+            font-size: 0.95em;
+            margin: 10px 0;
+            width: 100%;
+            max-width: 650px;
+        }
+
+        /* Footer */
+        .footer {
+            text-align: center;
+            margin-top: 50px;
+            color: #666;
+            font-size: 0.9em;
+        }
+
+        /* Summary box */
+        .summary {
+            max-width: 650px;
+            margin: 40px auto 0;
+            background: linear-gradient(145deg, #1a4a1a 0%, #1a3a1a 100%);
+            border: 2px solid #2ecc71;
+            border-radius: 12px;
+            padding: 24px 28px;
+        }
+        .summary h3 {
+            color: #2ecc71;
+            margin-bottom: 15px;
+        }
+        .summary-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px 30px;
+        }
+        .summary-item {
+            display: flex;
+            justify-content: space-between;
+        }
+        .summary-label { color: #aaa; }
+        .summary-value { color: #2ecc71; font-weight: 600; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Crypto Arbitrage System</h1>
+        <p class="subtitle">Complete Data Flow: WebSocket to Order Execution</p>
+
+        <div class="flow">
+
+            <!-- STEP 1 -->
+            <div class="step">
+                <div class="step-header">
+                    <div class="step-number">1</div>
+                    <div class="step-title">WebSocket Connection</div>
+                    <span class="latency">~1ms</span>
+                </div>
+                <div class="step-content">
+                    <strong>6 exchanges</strong> connect via TLS WebSocket streams.
+                    Each venue runs on dedicated <strong>IO thread</strong> (Boost ASIO).
+                    <ul class="points">
+                        <li>Binance, Bybit, OKX, Kraken, Coinbase, KuCoin</li>
+                        <li>Subscribes to: bookTicker, aggTrade, depth@100ms</li>
+                        <li>Auto-reconnect with exponential backoff</li>
+                    </ul>
+                    <span class="thread thread-io">IO THREAD (per venue)</span>
+                </div>
+            </div>
+
+            <div class="arrow"></div>
+
+            <!-- STEP 2 -->
+            <div class="step">
+                <div class="step-header">
+                    <div class="step-number">2</div>
+                    <div class="step-title">JSON Parsing</div>
+                    <span class="latency">~80ns</span>
+                </div>
+                <div class="step-content">
+                    <strong>simdjson ondemand</strong> parser with zero-allocation buffer.
+                    Fast-path detection via raw string inspection before parsing.
+                    <ul class="points">
+                        <li>bookTicker detected by <code>msg[2]=='u'</code> (~80% of messages)</li>
+                        <li>Thread-local parser + padded buffer (no malloc)</li>
+                        <li>Subscription responses skipped entirely</li>
+                    </ul>
+                    <span class="file">adapters/{venue}/{venue}_ws_input.cpp</span>
+                    <span class="thread thread-io">IO THREAD</span>
+                </div>
+            </div>
+
+            <div class="arrow"></div>
+
+            <!-- STEP 3 -->
+            <div class="step">
+                <div class="step-header">
+                    <div class="step-number">3</div>
+                    <div class="step-title">Symbol Resolution</div>
+                    <span class="latency">~5ns</span>
+                </div>
+                <div class="step-content">
+                    <strong>FastSymbolCache</strong> lookup: venue symbol → canonical + indices.
+                    Pre-built at startup, immutable during runtime.
+                    <ul class="points">
+                        <li>"BTCUSDT" → "BTC/USDT" + i0=0, j0=1</li>
+                        <li>FNV-1a hash for O(1) lookup</li>
+                        <li>Cache entry has pre-resolved pair indices</li>
+                    </ul>
+                    <span class="file">adapters/common/fast_symbol_cache.h</span>
+                    <span class="thread thread-io">IO THREAD</span>
+                </div>
+            </div>
+
+            <div class="arrow"></div>
+
+            <!-- STEP 4 -->
+            <div class="step">
+                <div class="step-header">
+                    <div class="step-number">4</div>
+                    <div class="step-title">Quote Callback</div>
+                    <span class="latency">~2ns</span>
+                </div>
+                <div class="step-content">
+                    <strong>venue_quote_t</strong> struct passed to registered callback.
+                    Contains: bid/ask/sizes, venue_id, canonical symbol, i0/j0.
+                    <ul class="points">
+                        <li>TSC timestamp captured at callback entry</li>
+                        <li>Zero-copy: data stays in stack-allocated struct</li>
+                        <li>Callback pointer set during adapter init</li>
+                    </ul>
+                    <span class="file">core/venue/venue_types.h</span>
+                    <span class="thread thread-io">IO THREAD</span>
+                </div>
+            </div>
+
+            <div class="arrow"></div>
+
+            <div class="section-label">⚡ HOT PATH BEGINS - INLINE ON IO THREAD</div>
+
+            <div class="arrow"></div>
+
+            <!-- STEP 5 -->
+            <div class="step">
+                <div class="step-header">
+                    <div class="step-number">5</div>
+                    <div class="step-title">FlatOrderbook Update</div>
+                    <span class="latency">~8ns</span>
+                </div>
+                <div class="step-content">
+                    <strong>Seqlock-protected</strong> orderbook with slot-based storage.
+                    Writer increments sequence, updates BBO, increments again.
+                    <ul class="points">
+                        <li>64-byte aligned price_cell_t for cache efficiency</li>
+                        <li>Readers spin-wait on odd sequence (write in progress)</li>
+                        <li>Separate book per venue×symbol (dense array)</li>
+                    </ul>
+                    <span class="file">trading/planning/flat_orderbook.h</span>
+                    <span class="thread thread-io">IO THREAD (writer)</span>
+                </div>
+            </div>
+
+            <div class="arrow"></div>
+
+            <!-- STEP 6 -->
+            <div class="step">
+                <div class="step-header">
+                    <div class="step-number">6</div>
+                    <div class="step-title">PairArbCache Tick</div>
+                    <span class="latency">~18ns</span>
+                </div>
+                <div class="step-content">
+                    <strong>pair_arb_cache_on_tick()</strong> - Core arbitrage detection.
+                    SoA layout: all bids in one array, all asks in another.
+                    <ul class="points">
+                        <li>Update price in venue slot: <code>bids[v][pair] = bid</code></li>
+                        <li>Find best bid/ask across venues (SIMD min/max)</li>
+                        <li>Check spread vs threshold (fees + min_spread)</li>
+                    </ul>
+                    <span class="file">strategies/pair_arb/pair_eval.h</span>
+                    <span class="thread thread-io">IO THREAD</span>
+                </div>
+            </div>
+
+            <div class="arrow"></div>
+
+            <!-- STEP 7 -->
+            <div class="step">
+                <div class="step-header">
+                    <div class="step-number">7</div>
+                    <div class="step-title">Inline Depth Verification</div>
+                    <span class="latency">~50ns</span>
+                </div>
+                <div class="step-content">
+                    <strong>pair_arb_verify_inline()</strong> - SIMD depth scan.
+                    Verifies liquidity exists at detected spread.
+                    <ul class="points">
+                        <li>ARM NEON vectorized VWAP calculation</li>
+                        <li>Simulates fill at target quantity</li>
+                        <li>Calculates slippage-adjusted PnL</li>
+                    </ul>
+                    <span class="file">strategies/pair_arb/pair_arb_inline.h</span>
+                    <span class="thread thread-io">IO THREAD</span>
+                </div>
+            </div>
+
+            <div class="arrow"></div>
+
+            <!-- STEP 8 -->
+            <div class="step">
+                <div class="step-header">
+                    <div class="step-number">8</div>
+                    <div class="step-title">Signal Queue Push</div>
+                    <span class="latency">~15ns</span>
+                </div>
+                <div class="step-content">
+                    <strong>g_verified_signal_queue.push()</strong> - Lock-free MPSC queue.
+                    Pre-verified signal pushed directly from IO thread.
+                    <ul class="points">
+                        <li>VerifiedPairArbSignal: pair, venues, VWAP, qty, PnL</li>
+                        <li>Bounded queue (4096 slots) with overflow drop</li>
+                        <li>Single atomic CAS for push operation</li>
+                    </ul>
+                    <span class="file">strategies/pair_arb/pair_arb_inline.h</span>
+                    <span class="thread thread-io">IO THREAD</span>
+                </div>
+            </div>
+
+            <div class="arrow"></div>
+
+            <div class="section-label">🔄 THREAD BOUNDARY: IO → MAIN LOOP</div>
+
+            <div class="arrow"></div>
+
+            <!-- STEP 9 -->
+            <div class="step">
+                <div class="step-header">
+                    <div class="step-number">9</div>
+                    <div class="step-title">Main Loop Drain</div>
+                    <span class="latency">~100ns</span>
+                </div>
+                <div class="step-content">
+                    <strong>pair_arb_verify_step()</strong> - Drains verified signal queue.
+                    Converts VerifiedPairArbSignal → pair_arb_result.
+                    <ul class="points">
+                        <li>Batched drain: up to 64 signals per iteration</li>
+                        <li>T3 metrics: latency tracking, queue depth</li>
+                        <li>Main loop runs at ~100μs interval</li>
+                    </ul>
+                    <span class="file">trading/planning/pair_arb_depth_verifier.cpp</span>
+                    <span class="thread thread-main">MAIN THREAD</span>
+                </div>
+            </div>
+
+            <div class="arrow"></div>
+
+            <!-- STEP 10 -->
+            <div class="step">
+                <div class="step-header">
+                    <div class="step-number">10</div>
+                    <div class="step-title">Risk Gate Check</div>
+                    <span class="latency">~50ns</span>
+                </div>
+                <div class="step-content">
+                    <strong>Pre-trade risk validation</strong> before order dispatch.
+                    Balance check, position limits, rate limits.
+                    <ul class="points">
+                        <li>BalanceCache: atomic balance tracking per currency</li>
+                        <li>Max position size per pair</li>
+                        <li>Order rate limiting (venue-specific)</li>
+                    </ul>
+                    <span class="file">trading/risk/balance_cache.h</span>
+                    <span class="thread thread-main">MAIN THREAD</span>
+                </div>
+            </div>
+
+            <div class="arrow"></div>
+
+            <!-- STEP 11 -->
+            <div class="step">
+                <div class="step-header">
+                    <div class="step-number">11</div>
+                    <div class="step-title">Order Command Queue</div>
+                    <span class="latency">~20ns</span>
+                </div>
+                <div class="step-content">
+                    <strong>g_order_cmd_queue.push()</strong> - SPSC to sender thread.
+                    OrderCommand contains: venue, symbol, side, price, qty.
+                    <ul class="points">
+                        <li>Lock-free bounded queue (1024 slots)</li>
+                        <li>Command includes pre-computed signature data</li>
+                        <li>Leg pairing: buy_cmd + sell_cmd together</li>
+                    </ul>
+                    <span class="file">execution/order_command.h</span>
+                    <span class="thread thread-main">MAIN THREAD</span>
+                </div>
+            </div>
+
+            <div class="arrow"></div>
+
+            <div class="section-label">🔄 THREAD BOUNDARY: MAIN → SENDER</div>
+
+            <div class="arrow"></div>
+
+            <!-- STEP 12 -->
+            <div class="step">
+                <div class="step-header">
+                    <div class="step-number">12</div>
+                    <div class="step-title">Order Signing</div>
+                    <span class="latency">~800ns</span>
+                </div>
+                <div class="step-content">
+                    <strong>Ed25519 / HMAC-SHA256</strong> signature generation.
+                    CPU-pinned sender thread for consistent latency.
+                    <ul class="points">
+                        <li>Binance: Ed25519 (~800ns) or HMAC (~400ns)</li>
+                        <li>Pre-allocated signature buffers</li>
+                        <li>Timestamp generated just before send</li>
+                    </ul>
+                    <span class="file">adapters/common/auth/ed25519_sign.h</span>
+                    <span class="thread thread-sender">SENDER THREAD</span>
+                </div>
+            </div>
+
+            <div class="arrow"></div>
+
+            <!-- STEP 13 -->
+            <div class="step">
+                <div class="step-header">
+                    <div class="step-number">13</div>
+                    <div class="step-title">WebSocket Order Send</div>
+                    <span class="latency">~50μs</span>
+                </div>
+                <div class="step-content">
+                    <strong>Async WebSocket write</strong> to exchange order endpoint.
+                    Non-blocking send with completion callback.
+                    <ul class="points">
+                        <li>Both legs sent in parallel (buy + sell)</li>
+                        <li>Uses dedicated order WebSocket connection</li>
+                        <li>JSON payload pre-serialized in sender thread</li>
+                    </ul>
+                    <span class="file">adapters/{venue}/{venue}_async_orders.cpp</span>
+                    <span class="thread thread-sender">SENDER THREAD</span>
+                </div>
+            </div>
+
+            <div class="arrow"></div>
+
+            <!-- STEP 14 -->
+            <div class="step">
+                <div class="step-header">
+                    <div class="step-number">14</div>
+                    <div class="step-title">Order Event Processing</div>
+                    <span class="latency">~1-5ms RTT</span>
+                </div>
+                <div class="step-content">
+                    <strong>OrderEventBus</strong> handles fill/reject/cancel events.
+                    Updates balances, positions, and metrics.
+                    <ul class="points">
+                        <li>Fill: Update BalanceCache, record PnL</li>
+                        <li>Reject: Log reason, increment reject counter</li>
+                        <li>Partial: Track remaining qty for exit</li>
+                    </ul>
+                    <span class="file">adapters/order_event_bus/order_event_bus.h</span>
+                    <span class="thread thread-io">IO THREAD (callback)</span>
+                </div>
+            </div>
+
+        </div>
+
+        <!-- Summary -->
+        <div class="summary">
+            <h3>📊 Performance Summary</h3>
+            <div class="summary-grid">
+                <div class="summary-item">
+                    <span class="summary-label">Tick-to-Signal:</span>
+                    <span class="summary-value">~90ns</span>
+                </div>
+                <div class="summary-item">
+                    <span class="summary-label">Signal-to-Queue:</span>
+                    <span class="summary-value">~15ns</span>
+                </div>
+                <div class="summary-item">
+                    <span class="summary-label">Queue-to-Order:</span>
+                    <span class="summary-value">~200ns</span>
+                </div>
+                <div class="summary-item">
+                    <span class="summary-label">Order-to-Wire:</span>
+                    <span class="summary-value">~50μs</span>
+                </div>
+                <div class="summary-item">
+                    <span class="summary-label">Total Internal:</span>
+                    <span class="summary-value">~50μs</span>
+                </div>
+                <div class="summary-item">
+                    <span class="summary-label">Network RTT:</span>
+                    <span class="summary-value">1-5ms</span>
+                </div>
+                <div class="summary-item">
+                    <span class="summary-label">Throughput:</span>
+                    <span class="summary-value">9.5M ticks/sec</span>
+                </div>
+                <div class="summary-item">
+                    <span class="summary-label">P50 Latency:</span>
+                    <span class="summary-value">40ns</span>
+                </div>
+            </div>
+        </div>
+
+        <p class="footer">
+            Generated: January 2025 | ZERO-SWITCH Architecture v2.0
+        </p>
+    </div>
+</body>
+</html>

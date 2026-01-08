@@ -64,7 +64,7 @@ static constexpr size_t PAIR_ARB_COMPLETED_QUEUE_SIZE = params::buffers::PAIR_AR
 typedef struct alignas(params::tuning::CACHE_LINE) pair_arb_order_t {
     // CACHE LINE 1: Hot identifiers + buy leg (64 bytes)
     uint64_t order_id;                    // Unique order identifier
-    uint64_t signal_ts_ns;                // Signal timestamp for latency tracking
+    uint64_t signal_ts_cycles;                // Signal timestamp (cycles)
     int32_t buy_venue_id;                 // Venue to buy on
     int8_t buy_side;                      // Always 1 (BUY)
     int8_t _pad1[3];
@@ -109,8 +109,8 @@ typedef struct pair_arb_leg_state_t {
     double filled_qty;
     double avg_price;
     double commission;
-    uint64_t ack_ts_ns;
-    uint64_t fill_ts_ns;
+    uint64_t ack_ts_cycles;                   // cycles
+    uint64_t fill_ts_cycles;                  // cycles
     uint8_t resolved;                     // 1 = terminal state
     uint8_t status;                       // OrderStatus value
     uint8_t _pad[6];
@@ -129,10 +129,10 @@ typedef struct alignas(params::tuning::CACHE_LINE * 2) pair_arb_exec_state_t {
     int32_t sell_venue_id;
 
     // Timing
-    uint64_t signal_ts_ns;
-    uint64_t sent_ts_ns;
-    uint64_t first_fill_ts_ns;
-    uint64_t complete_ts_ns;
+    uint64_t signal_ts_cycles;                // cycles
+    uint64_t sent_ts_cycles;                  // cycles
+    uint64_t first_fill_ts_cycles;            // cycles
+    uint64_t complete_ts_cycles;              // cycles
 
     // Status
     pair_arb_exec_status_t status;
@@ -164,7 +164,7 @@ typedef struct pair_arb_exec_config_t {
     int sender_core;                      // CPU core for sender thread (-1 = no pinning)
     int reconciler_core;                  // CPU core for reconciler (-1 = no pinning)
 
-    // Timeouts (nanoseconds)
+    // Timeouts (ns input; convert to cycles)
     uint64_t leg_timeout_ns;              // Per-leg timeout (default: 500ms)
     uint64_t total_timeout_ns;            // Total order timeout (default: 2s)
 
@@ -271,7 +271,7 @@ typedef struct pair_arb_exec_stats_t {
     uint64_t orders_failed;
     uint64_t orders_timeout;
 
-    // Latency (nanoseconds)
+    // Latency (cycles)
     uint64_t avg_signal_to_send_ns;
     uint64_t avg_total_order_ns;
     uint64_t max_signal_to_send_ns;
@@ -393,7 +393,7 @@ public:
 
     OrderBuilder& edge(double bps) { order_.expected_edge_bps = bps; return *this; }
     OrderBuilder& notional(double usd) { order_.notional_usd = usd; return *this; }
-    OrderBuilder& timestamp(uint64_t ts) { order_.signal_ts_ns = ts; return *this; }
+    OrderBuilder& timestamp(uint64_t ts) { order_.signal_ts_cycles = ts; return *this; }
 
     const pair_arb_order_t& build() const { return order_; }
     uint64_t submit() { return pair_arb_exec_submit(&order_); }

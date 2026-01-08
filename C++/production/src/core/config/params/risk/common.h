@@ -17,7 +17,7 @@ namespace risk {
     constexpr double MAX_EDGE_BPS_UNSET      = 0.0;     // Config default: no max edge
 
     // Slippage limits (basis points)
-    constexpr double MAX_SLIP_BPS            = 50.0;    // Max slippage per trade
+    constexpr double MAX_SLIP_BPS            = 20.0;    // Max slippage per trade
     constexpr double MAX_SLIP_BPS_UNSET      = 9999.0;  // Config default: no slip limit
     constexpr double MAX_EXIT_SLIP_BPS       = 100.0;   // Max slippage på exit
     constexpr double MAX_EXIT_COST_BPS       = 50.0;    // Max exit kostnad

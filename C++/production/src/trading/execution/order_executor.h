@@ -152,7 +152,7 @@ typedef struct order_handle_t {
     async_order_t* venue_order;     // Underlying venue order handle
     order_request_t request;        // Copy of original request (for slippage calc)
     double valid_qty;               // Quantity after LOT_SIZE rounding
-    uint64_t submit_ns;             // Submission timestamp for RTT
+    uint64_t submit_cycles;             // Submission timestamp for RTT (cycles)
     bool from_heap;                 // True if heap-allocated (vs pool), for safe release
 
     // Event-driven fill detection: IO thread sets these when order completes

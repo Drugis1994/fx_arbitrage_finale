@@ -155,8 +155,8 @@ private:
         // Reset scalar fields
         order->id = 0;
         order->venue_id = 0;
-        order->submit_time_ns = 0;
-        order->complete_time_ns = 0;
+        order->submit_time_cycles = 0;
+        order->complete_time_cycles = 0;
         order->error_msg = nullptr;
         order->user_data = nullptr;
 

@@ -14,7 +14,7 @@ namespace health {
     constexpr int    DEFAULT_N_VENUES        = 7;       // Default number of exchanges
     constexpr int    MAX_VENUES              = buffers::MAX_VENUES; // HEALTH_MAX_VENUES
     inline constexpr const char* DEFAULT_VENUE_NAMES[MAX_VENUES] = {
-        "binance", "bybit", "okx", "coinbase", "gateio", "kraken", "kucoin",
+        "binance", "okx", "kraken", "bybit", "coinbase", "gateio", "kucoin",
         "venue7", "venue8", "venue9", "venue10", "venue11", "venue12",
         "venue13", "venue14", "venue15"
     };

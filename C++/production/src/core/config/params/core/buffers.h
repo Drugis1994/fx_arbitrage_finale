@@ -43,24 +43,28 @@ namespace buffers {
     constexpr size_t FIXED_POOL_DEFAULT_SIZE = 4096;    // FixedPool default capacity
 
     // Depth simulation
-    constexpr int    DEPTH_LEVELS            = 5;       // Default depth levels
+    constexpr int    DEPTH_LEVELS            = 20;      // Default depth levels (HFT sizing)
     constexpr int    DEPTH_LEVELS_EXTENDED   = 20;      // Extended depth for pair arb
     constexpr int    MAX_EXIT_HOPS           = 4;       // Maximum legs in exit path
     constexpr int    MAX_EXIT_PATHS          = 32;      // Maximum paths to evaluate
     constexpr int    BFS_QUEUE_SIZE          = 256;     // LEGACY / UNUSED
-    constexpr int    ORDERBOOK_CAPACITY      = 100;     // FlatOrderBook levels
+    constexpr int    ORDERBOOK_CAPACITY      = 32;      // FullBook levels (align with FLAT_OB_MAX_LEVELS)
     constexpr int    SLOT_ORDERBOOK_LEVELS   = 50;      // SlotOrderBook max levels
     constexpr int    HFT_TOP_LEVELS          = 10;      // HFT orderbook seqlock levels
     constexpr size_t FLAT_OB_MAX_LEVELS      = 32;      // Flat orderbook SIMD levels (power of 2)
+    constexpr size_t DEPTH_DELTA_RING_SIZE   = 64;      // Bounded delta buffer (power of 2)
+    constexpr size_t DEPTH_DELTA_MAX_LEVELS  = static_cast<size_t>(ORDERBOOK_CAPACITY);
     constexpr int    DEPTH_CACHE_ARRAYS      = 3;       // Number of depth cache arrays per bot
     constexpr size_t TEMP_BALANCE_ARRAY_SIZE = 100;     // Temporary balance array for get_balance_impl()
 
     // Socket buffers (HFT optimized)
-    constexpr size_t SO_RCVBUF_SIZE          = 262144;  // 256 KB burst handling
-    constexpr size_t SO_SNDBUF_SIZE          = 65536;   // 64 KB order batching
-    constexpr size_t WS_READ_BUFFER          = 65536;   // 64 KB
+    constexpr size_t SO_RCVBUF_SIZE          = 524288;  // 512 KB burst handling
+    constexpr size_t SO_SNDBUF_SIZE          = 131072;  // 128 KB order batching
+    constexpr size_t WS_READ_BUFFER          = 262144;  // 256 KB
     constexpr size_t MAX_WS_MESSAGE          = 2097152; // 2 MB default
     constexpr size_t BINANCE_MAX_WS_MESSAGE  = 524288;  // 512 KB Binance WS API
+    constexpr size_t WS_INGRESS_RING_SIZE    = 64;      // Per-venue ingress ring slots (power of 2)
+    constexpr size_t WS_INGRESS_SLOT_BYTES   = MAX_WS_MESSAGE;  // Per-slot payload cap
 
     // String/format buffers
     constexpr size_t PAIR_STR_SIZE           = 32;
@@ -152,7 +156,7 @@ namespace buffers {
     constexpr double MAX_LOAD_FACTOR         = 0.75;
 
     // Parser buffers
-    constexpr size_t PARSER_DEFAULT_CAPACITY = 65536;   // 64KB
+    constexpr size_t PARSER_DEFAULT_CAPACITY = 524288;  // 512KB
     constexpr size_t PARSER_INITIAL_SIZE     = 4096;    // LEGACY / UNUSED
 
     // Temporary format buffers (used throughout adapters)
