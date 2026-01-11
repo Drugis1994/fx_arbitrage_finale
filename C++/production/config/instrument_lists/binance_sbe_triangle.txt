@@ -1,0 +1,7 @@
+#!venue_id: 1
+#!start_ccy: USDT
+#!name: binance
+
+BTC/USDT
+ETH/USDT
+ETH/BTC

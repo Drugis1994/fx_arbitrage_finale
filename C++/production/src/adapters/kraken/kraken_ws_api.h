@@ -11,40 +11,44 @@
  * - Request/response format: {"method": "add_order", "params": {...}, "req_id": N}
  *
  * Usage:
- *   KrakenWsApi api(ioc, "api_key", "api_secret", "https://api.kraken.com");
+ *   KrakenWsApi api("api_key", "api_secret", "https://api.kraken.com");
  *   api.connect();  // Fetches token and connects
  *   api.place_ioc_order("BTC/USD", "buy", 0.001, 50000.0, [](bool ok, const std::string& resp) {
  *       if (ok) printf("Order placed: %s\n", resp.c_str());
  *   });
  */
 
-#include <string>
-#include <functional>
 #include <atomic>
-#include <mutex>
-#include <unordered_map>
+#include <condition_variable>
+#include <functional>
 #include <memory>
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/steady_timer.hpp>
-#include "core/config/params.h"
+#include <mutex>
+#include <string>
+#include <thread>
 
-class WsClientAsync;
+#include "core/config/params.h"
+#include "venue/venue_stream.h"
+#include "kraken_ws_protocol.h"
+#include "kraken_constants.h"
+#include "kraken_ws_transport.h"
+#include "kraken_ws_auth.h"
+#include "kraken_ws_order_entry.h"
+#include "kraken_ws_user_stream.h"
 
 class KrakenWsApi {
 public:
     using OrderCallback = std::function<void(bool success, const std::string& response)>;
 
-    KrakenWsApi(boost::asio::io_context& ioc,
-                const std::string& api_key,
+    KrakenWsApi(const std::string& api_key,
                 const std::string& api_secret,
-                const std::string& rest_url = "https://api.kraken.com");
+                const std::string& rest_url = adapter::kraken::kRestBaseUrl);
     ~KrakenWsApi();
 
     // Connection management
     void connect();
     void disconnect();
     bool is_connected() const;
-    void set_venue_id(int id) { venue_id_ = id; }
+    void set_venue_id(int id);
 
     // Order methods (all async with callback)
     // Note: Kraken doesn't have true market orders - we use IOC with aggressive price
@@ -52,6 +56,15 @@ public:
                          const std::string& side,        // "buy" or "sell"
                          double quantity,
                          double price,                   // Required for Kraken
+                         OrderCallback cb);
+
+    void place_ioc_order(const std::string& symbol,
+                         const std::string& side,
+                         double quantity,
+                         double price,
+                         async_order_t* async_order,
+                         on_async_order_cb async_cb,
+                         void* async_user,
                          OrderCallback cb);
 
     // Convenience: "market-like" order using IOC with price from book
@@ -62,77 +75,90 @@ public:
                             double aggressive_price,     // Best bid (sell) or ask (buy)
                             OrderCallback cb);
 
+    void place_market_order(const std::string& symbol,
+                            const std::string& side,
+                            double quantity,
+                            double aggressive_price,
+                            async_order_t* async_order,
+                            on_async_order_cb async_cb,
+                            void* async_user,
+                            OrderCallback cb);
+
     // Statistics
-    uint64_t orders_sent() const { return orders_sent_.load(std::memory_order_relaxed); }
-    uint64_t orders_acked() const { return orders_acked_.load(std::memory_order_relaxed); }
-    uint64_t orders_failed() const { return orders_failed_.load(std::memory_order_relaxed); }
+    uint64_t orders_sent() const;
+    uint64_t orders_acked() const;
+    uint64_t orders_failed() const;
     double avg_latency_us() const;
 
     // Token status
     bool has_valid_token() const;
     int64_t token_expires_in_ms() const;
 
-    // Dead Man's Switch - automatically cancels all orders if connection drops
+    // WS-only reconciliation snapshots
+    bool wait_for_balances_snapshot(int timeout_ms);
+    bool wait_for_executions_snapshot(int timeout_ms);
+    size_t copy_balances(venue_balance_t* out, size_t max);
+    size_t copy_open_orders(venue_order_t* out, size_t max);
+    adapter::kraken::ws::ReconcileError reconcile_error(std::string* detail = nullptr,
+                                                        uint64_t* ts_ms = nullptr) const;
+    void clear_reconcile_error();
+    void note_snapshot_timeout(std::string_view channel);
+
+    // Cancel all open orders (optional reconcile step)
+    void cancel_all_orders();
+    void cancel_all_orders_after_once(int timeout_sec);
+
+    // Dead Man's Switch - cancel_all_orders_after (kept fresh on a timer)
     // https://docs.kraken.com/api/docs/websocket-v2/cancel_after/
     void enable_dead_mans_switch(int timeout_sec = params::venues::kraken::DEAD_MANS_SWITCH_SEC);
     void disable_dead_mans_switch();
-    bool is_dead_mans_switch_enabled() const { return cancel_after_timeout_sec_ > 0; }
+    bool is_dead_mans_switch_enabled() const {
+        return cancel_after_timeout_sec_.load(std::memory_order_relaxed) > 0;
+    }
 
 private:
+    void set_reconcile_error(adapter::kraken::ws::ReconcileError code, std::string_view detail);
+
     // Dead Man's Switch
     void send_cancel_after(int timeout_sec);
     void schedule_cancel_after_refresh();
-    std::unique_ptr<boost::asio::steady_timer> cancel_after_timer_;
-    int cancel_after_timeout_sec_{0};  // 0 = disabled
-    // Token management
-    bool fetch_ws_token();
-    void schedule_token_refresh();
-    std::string sign_request(const std::string& uri, const std::string& nonce,
-                             const std::string& postdata);
+    void cancel_after_loop();
+    std::atomic<int> cancel_after_timeout_sec_{0};  // 0 = disabled
+    std::atomic<bool> cancel_after_running_{false};
+    std::atomic<bool> cancel_after_stop_{false};
+    std::mutex cancel_after_mtx_;
+    std::condition_variable cancel_after_cv_;
+    std::thread cancel_after_thread_;
 
     // WebSocket handling
     void on_message(std::string_view msg);
     void on_error(std::string_view err);
-    std::string generate_request_id();
-    void send_order_request(const std::string& order_type,
-                            const std::string& symbol,
-                            const std::string& side,
-                            double quantity,
-                            double price,
-                            const std::string& time_in_force,
-                            OrderCallback cb);
+    void on_ws_connect();
+    void handle_subscribe_ack(simdjson::ondemand::document& doc);
 
-    boost::asio::io_context& ioc_;
+    std::mutex api_mtx_;
     std::string api_key_;
     std::string api_secret_;
     std::string rest_url_;
     std::string ws_url_;
 
-    std::shared_ptr<WsClientAsync> ws_client_;
+    adapter::KrakenWsTransport transport_;
+    adapter::KrakenWsAuth auth_;
+    adapter::KrakenWsUserStream user_stream_;
+    adapter::KrakenWsOrderEntry order_entry_;
     std::atomic<bool> connected_{false};
     std::atomic<bool> authenticated_{false};
     int venue_id_{-1};
 
-    // Token management
-    std::string ws_token_;
-    int64_t token_expire_time_ms_{0};
-    std::unique_ptr<boost::asio::steady_timer> token_refresh_timer_;
-    std::mutex token_mtx_;
+    std::atomic<int> reconcile_error_code_{0};
+    std::atomic<uint64_t> reconcile_error_ts_ms_{0};
+    mutable std::mutex reconcile_error_mtx_;
+    std::string reconcile_error_detail_;
 
-    // Request tracking for response matching
-    struct PendingRequest {
-        OrderCallback callback;
-        uint64_t send_time_us;
-    };
-    std::unordered_map<std::string, PendingRequest> pending_requests_;
-    std::mutex pending_mtx_;
-
-    // Request ID counter
-    std::atomic<uint64_t> request_id_{1};
-
-    // Statistics
-    std::atomic<uint64_t> orders_sent_{0};
-    std::atomic<uint64_t> orders_acked_{0};
-    std::atomic<uint64_t> orders_failed_{0};
-    std::atomic<uint64_t> total_latency_us_{0};
+    std::atomic<uint64_t> executions_req_id_{0};
+    std::atomic<uint64_t> balances_req_id_{0};
+    std::atomic<bool> executions_subscribed_{false};
+    std::atomic<bool> balances_subscribed_{false};
+    std::atomic<bool> executions_snapshot_expected_{true};
+    std::atomic<bool> balances_snapshot_expected_{true};
 };

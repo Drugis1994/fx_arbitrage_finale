@@ -18,8 +18,11 @@
 #include "registry/symbol_limits_registry.h"
 #include "core/config/params.h"
 #include <nlohmann/json.hpp>
+#include <array>
 #include <chrono>
+#include <cctype>
 #include <thread>
+#include <utility>
 
 using json = nlohmann::json;
 using namespace simdjson;
@@ -27,6 +30,109 @@ using namespace simdjson;
 namespace adapter {
 namespace {
 constexpr size_t kMaxWsMessageBytes = ws::DEFAULT_MAX_MESSAGE_BYTES;
+constexpr size_t kMaxHttpBodyLogBytes = 160;
+constexpr size_t kSignedQueryPad = 128;
+constexpr char kHexMap[] = "0123456789ABCDEF";
+
+enum class WsEventKind : uint8_t {
+    kUnknown = 0,
+    kTrade,
+    kAggTrade,
+    kDepthUpdate,
+    kBookTicker,
+    kUserAccount,
+    kUserExec
+};
+
+inline bool is_unreserved_or_sep(unsigned char c) noexcept {
+    if ((c >= 'A' && c <= 'Z') ||
+        (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9')) {
+        return true;
+    }
+    return c == '-' || c == '_' || c == '.' || c == '~' || c == '&' || c == '=';
+}
+
+size_t percent_encode_into(std::string_view in, char* out, size_t out_cap) {
+    size_t out_len = 0;
+    for (unsigned char c : in) {
+        if (is_unreserved_or_sep(c)) {
+            if (out_len + 1 > out_cap) return 0;
+            out[out_len++] = static_cast<char>(c);
+        } else {
+            if (out_len + 3 > out_cap) return 0;
+            out[out_len++] = '%';
+            out[out_len++] = kHexMap[(c >> 4) & 0xF];
+            out[out_len++] = kHexMap[c & 0xF];
+        }
+    }
+    return out_len;
+}
+
+WsEventKind classify_event(std::string_view sv) noexcept {
+    switch (sv.size()) {
+        case 5:
+            if (sv == "trade") return WsEventKind::kTrade;
+            break;
+        case 7:
+            if (sv == "aggTrade") return WsEventKind::kAggTrade;
+            break;
+        case 10:
+            if (sv == "bookTicker") return WsEventKind::kBookTicker;
+            break;
+        case 11:
+            if (sv == "depthUpdate") return WsEventKind::kDepthUpdate;
+            break;
+        case 22:
+            if (sv == "executionReport") return WsEventKind::kUserExec;
+            break;
+        case 24:
+            if (sv == "outboundAccountPosition") return WsEventKind::kUserAccount;
+            break;
+        default:
+            break;
+    }
+    return WsEventKind::kUnknown;
+}
+
+bool stream_symbol_upper(std::string_view stream, char* out, size_t out_cap, std::string_view& out_sv) {
+    size_t end = stream.find('@');
+    if (end == std::string_view::npos) end = stream.size();
+    if (end == 0 || end + 1 > out_cap) return false;
+    for (size_t i = 0; i < end; ++i) {
+        unsigned char c = static_cast<unsigned char>(stream[i]);
+        out[i] = static_cast<char>(std::toupper(c));
+    }
+    out[end] = '\0';
+    out_sv = std::string_view(out, end);
+    return true;
+}
+
+std::string http_body_prefix(const std::string& body) {
+    if (body.empty()) return {};
+    size_t len = body.size();
+    if (len > kMaxHttpBodyLogBytes) len = kMaxHttpBodyLogBytes;
+    std::string prefix = body.substr(0, len);
+    for (char& c : prefix) {
+        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+    }
+    return prefix;
+}
+
+void log_http_failure(const char* event, int curl_ret, const HttpResponse& resp) {
+    if (curl_ret != 0) {
+        log_warn("binance", event, "curl_ret=%d", curl_ret);
+        return;
+    }
+    if (resp.status != params::http::STATUS_OK) {
+        std::string prefix = http_body_prefix(resp.body);
+        if (!prefix.empty()) {
+            log_warn("binance", event, "status=%ld body_prefix=%s", resp.status, prefix.c_str());
+        } else {
+            log_warn("binance", event, "status=%ld", resp.status);
+        }
+    }
+}
 }
 
 // Book Snapshots: See binance_book_snapshot.cpp
@@ -52,6 +158,19 @@ double BinanceAdapter::sj_get_double(ondemand::value& v) {
     return 0.0;
 }
 
+bool BinanceAdapter::sj_try_get_double(ondemand::value& v, double& out) {
+    auto d = v.get_double();
+    if (!d.error()) {
+        out = d.value_unsafe();
+        return true;
+    }
+    auto sv = v.get_string();
+    if (!sv.error()) {
+        return fast_parse::parse_double(sv.value_unsafe(), out);
+    }
+    return false;
+}
+
 uint64_t BinanceAdapter::sj_get_uint64(ondemand::value& v) {
     auto u = v.get_uint64();
     if (!u.error()) return u.value_unsafe();
@@ -63,6 +182,19 @@ uint64_t BinanceAdapter::sj_get_uint64(ondemand::value& v) {
     return 0;
 }
 
+bool BinanceAdapter::sj_try_get_uint64(ondemand::value& v, uint64_t& out) {
+    auto u = v.get_uint64();
+    if (!u.error()) {
+        out = u.value_unsafe();
+        return true;
+    }
+    auto sv = v.get_string();
+    if (!sv.error()) {
+        return fast_parse::parse_uint64(sv.value_unsafe(), out);
+    }
+    return false;
+}
+
 int64_t BinanceAdapter::sj_get_int64(ondemand::value& v) {
     auto i = v.get_int64();
     if (!i.error()) return i.value_unsafe();
@@ -72,6 +204,19 @@ int64_t BinanceAdapter::sj_get_int64(ondemand::value& v) {
         if (fast_parse::parse_int64(sv.value_unsafe(), out)) return out;
     }
     return 0;
+}
+
+bool BinanceAdapter::sj_try_get_int64(ondemand::value& v, int64_t& out) {
+    auto i = v.get_int64();
+    if (!i.error()) {
+        out = i.value_unsafe();
+        return true;
+    }
+    auto sv = v.get_string();
+    if (!sv.error()) {
+        return fast_parse::parse_int64(sv.value_unsafe(), out);
+    }
+    return false;
 }
 
 // =============================================================================
@@ -166,27 +311,71 @@ int BinanceAdapter::connect_impl(const char** symbols, size_t n_symbols, int cha
 // Signing (Ed25519 preferred, HMAC-SHA256 fallback)
 // =============================================================================
 std::string BinanceAdapter::sign_query(const std::string& query) {
+    std::string encoded;
+    encoded.resize(query.size() * 3);
+    size_t enc_len = percent_encode_into(query, encoded.data(), encoded.size());
+    if (enc_len == 0) return {};
+    encoded.resize(enc_len);
+    return sign_query_encoded(encoded);
+}
+
+std::string BinanceAdapter::sign_query_encoded(std::string_view encoded) {
     // Use Ed25519 if available (fastest)
     if (ed25519_signer_ && ed25519_signer_->is_valid()) {
-        return ed25519_signer_->sign(query);
+        return ed25519_signer_->sign(std::string(encoded));
     }
     // Use ultra-fast HMAC with IPAD/OPAD pre-computation (~70ns)
     if (hmac_signer_.is_valid()) {
-        return std::string(hmac_signer_.sign_hex(query));
+        return std::string(hmac_signer_.sign_hex(encoded));
     }
     // Fallback to thread-local ultra-fast path
-    return std::string(auth::hmac_sha256_hex_ultra(state_.api_secret, query));
+    return std::string(auth::hmac_sha256_hex_ultra(state_.api_secret, encoded));
 }
 
 // Zero-allocation signing for prebuilt orders (hot path)
 // Returns string_view to thread-local buffer - ZERO ALLOCATION
 std::string_view BinanceAdapter::sign_query_view(std::string_view query) {
+    thread_local std::array<char, params::buffers::QUERY_BUFFER_SIZE * 3 + kSignedQueryPad> buf{};
+    size_t enc_len = percent_encode_into(query, buf.data(), buf.size());
+    if (enc_len == 0) return {};
+    return sign_query_view_encoded(std::string_view(buf.data(), enc_len));
+}
+
+std::string_view BinanceAdapter::sign_query_view_encoded(std::string_view encoded) {
     // Use ultra-fast HMAC with IPAD/OPAD pre-computation (~70ns)
     if (hmac_signer_.is_valid()) {
-        return hmac_signer_.sign_hex(query);
+        return hmac_signer_.sign_hex(encoded);
     }
     // Fallback to thread-local ultra-fast path
-    return auth::hmac_sha256_hex_ultra(state_.api_secret, query);
+    return auth::hmac_sha256_hex_ultra(state_.api_secret, encoded);
+}
+
+std::string BinanceAdapter::build_signed_query(std::string_view raw_query) {
+    std::string encoded;
+    encoded.resize(raw_query.size() * 3);
+    size_t enc_len = percent_encode_into(raw_query, encoded.data(), encoded.size());
+    if (enc_len == 0) return {};
+    encoded.resize(enc_len);
+    std::string sig = sign_query_encoded(encoded);
+    encoded += "&signature=";
+    encoded += sig;
+    return encoded;
+}
+
+std::string_view BinanceAdapter::build_signed_query_view(std::string_view raw_query) {
+    thread_local std::array<char, params::buffers::QUERY_BUFFER_SIZE * 3 + kSignedQueryPad> buf{};
+    size_t enc_len = percent_encode_into(raw_query, buf.data(), buf.size());
+    if (enc_len == 0) return {};
+    std::string_view encoded(buf.data(), enc_len);
+    std::string_view sig = sign_query_view_encoded(encoded);
+
+    static constexpr char kSigPrefix[] = "&signature=";
+    size_t total_len = enc_len + (sizeof(kSigPrefix) - 1) + sig.size();
+    if (total_len > buf.size()) return {};
+
+    std::memcpy(buf.data() + enc_len, kSigPrefix, sizeof(kSigPrefix) - 1);
+    std::memcpy(buf.data() + enc_len + (sizeof(kSigPrefix) - 1), sig.data(), sig.size());
+    return std::string_view(buf.data(), total_len);
 }
 
 // =============================================================================
@@ -218,9 +407,24 @@ std::string BinanceAdapter::build_subscribe_payload(const std::vector<std::strin
     std::vector<std::string> streams;
     streams.reserve(symbols.size() * params::buffers::STREAMS_PER_SYMBOL_MAX);
 
+    int requested_depth = state_.depth_levels > 0 ? state_.depth_levels
+                                                  : params::venues::binance::WS_DEPTH_LEVELS;
+    int ws_depth_levels = (requested_depth == 5 || requested_depth == 10 || requested_depth == 20)
+                              ? requested_depth
+                              : 0;  // 0 = use diff depth stream
+    if (ws_depth_levels > 0 && symbols.size() > 1) {
+        log_warn("binance", "depth_levels", "partial depth unsupported for multi-symbol; using diff depth");
+        ws_depth_levels = 0;
+    }
+    if (ws_depth_levels > 0 && symbols.size() == 1) {
+        single_partial_depth_symbol_ = symbol_to_venue(symbols.front());
+    } else {
+        single_partial_depth_symbol_.clear();
+    }
+
     for (const auto& sym : symbols) {
         std::string bn_sym = symbol_to_venue(sym);
-        for (char& c : bn_sym) c = std::tolower(c);
+        for (char& c : bn_sym) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
         if (channels & CHANNEL_QUOTES) {
             streams.push_back(bn_sym + "@bookTicker");
@@ -229,8 +433,14 @@ std::string BinanceAdapter::build_subscribe_payload(const std::vector<std::strin
             streams.push_back(bn_sym + "@aggTrade");
         }
         if (channels & CHANNEL_DEPTH) {
-            // Depth update interval: params::venues::binance::DEPTH_UPDATE_MS
-            streams.push_back(bn_sym + "@depth@" + std::to_string(params::venues::binance::DEPTH_UPDATE_MS) + "ms");
+            // Prefer partial-depth snapshot stream when depth_levels is supported (5/10/20).
+            if (ws_depth_levels > 0) {
+                streams.push_back(bn_sym + "@depth" + std::to_string(ws_depth_levels) + "@" +
+                                  std::to_string(params::venues::binance::DEPTH_UPDATE_MS) + "ms");
+            } else {
+                // Diff depth stream (requires REST snapshot + sequence tracking).
+                streams.push_back(bn_sym + "@depth@" + std::to_string(params::venues::binance::DEPTH_UPDATE_MS) + "ms");
+            }
         }
     }
 
@@ -272,17 +482,18 @@ void BinanceAdapter::load_exchange_info(const std::vector<std::string>& symbols)
     HttpResponse resp;
     int ret = http_get(url.c_str(), {}, resp);
     if (!http_helpers::check_http_result(ret, resp, params::http::STATUS_OK, [this]{ backoff_on_429(); })) {
-        log_event("binance", "exchangeInfo_failed", "status=%ld", resp.status);
+        log_http_failure("exchangeInfo_failed", ret, resp);
         return;
     }
     decay_backoff();
 
-    // Parse with simdjson DOM
-    auto& parser = fast_json::get_dom_parser();
+    // Parse with a dedicated simdjson DOM parser (exchangeInfo can be large).
     padded_string padded(resp.body);
+    dom::parser parser;
     dom::element doc;
-    if (parser.parse(padded).get(doc)) {
-        log_event("binance", "exchangeInfo_parse_error", "JSON parse failed");
+    if (auto err = parser.parse(padded).get(doc); err) {
+        log_event("binance", "exchangeInfo_parse_error", "JSON parse failed: %s",
+                  simdjson::error_message(err));
         return;
     }
 
@@ -363,16 +574,15 @@ void BinanceAdapter::load_trading_fees() {
     char query_buf[params::buffers::TEMP_FORMAT_BUFFER_MEDIUM];
     snprintf(query_buf, sizeof(query_buf), "recvWindow=%d&timestamp=%llu",
              params::venues::binance::RECV_WINDOW_MS, (unsigned long long)ts);
-    std::string query = query_buf;
-    std::string sig = sign_query(query);
-    query += "&signature=" + sig;
+    std::string signed_query = build_signed_query(query_buf);
 
-    std::string url = state_.rest_url + "/api/v3/account?" + query;
+    std::string url = state_.rest_url + "/api/v3/account?" + signed_query;
     std::vector<std::string> headers = {api_header_};
 
     HttpResponse resp;
     int ret = http_get(url.c_str(), headers, resp);
     if (!http_helpers::check_http_result(ret, resp, params::http::STATUS_OK, [this]{ backoff_on_429(); })) {
+        log_http_failure("fees_failed", ret, resp);
         return;
     }
     decay_backoff();
@@ -381,7 +591,10 @@ void BinanceAdapter::load_trading_fees() {
     auto& parser = fast_json::get_dom_parser();
     padded_string padded(resp.body);
     dom::element doc;
-    if (parser.parse(padded).get(doc)) return;
+    if (parser.parse(padded).get(doc)) {
+        log_warn("binance", "fees_parse_error", "JSON parse failed");
+        return;
+    }
 
     double taker = 0, maker = 0;
     (void)doc["takerCommission"].get_double().get(taker);
@@ -405,6 +618,7 @@ int64_t BinanceAdapter::fetch_server_time_ms() {
     HttpResponse resp;
     int ret = http_get(url.c_str(), {}, resp);
     if (!http_helpers::check_http_result(ret, resp, params::http::STATUS_OK, [this]{ backoff_on_429(); })) {
+        log_http_failure("time_sync_failed", ret, resp);
         return 0;
     }
 
@@ -488,6 +702,7 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
     // For JSON SUBSCRIBE, messages come in raw format (no stream wrapper)
     ondemand::object data_obj;
     bool is_combined = false;
+    std::string_view stream_sv;
     {
         auto stream_check = doc["stream"];
         is_combined = !stream_check.error();
@@ -498,6 +713,8 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
         doc_result = parser.iterate(buf_ptr, msg.size(), buf_cap);
         if (doc_result.error()) return;
         doc = std::move(doc_result).value_unsafe();
+        auto stream_val = doc["stream"].get_string();
+        if (!stream_val.error()) stream_sv = stream_val.value_unsafe();
         auto data_result = doc["data"].get_object();
         if (data_result.error()) return;
         data_obj = data_result.value_unsafe();
@@ -507,7 +724,7 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
     // bookTicker: {"u":..., "s":..., "b":..., ...} - starts with "u"
     // events: {"e":"type", ...} - starts with "e"
     // subscription response: {"result":..., "id":...} - starts with "r"
-    std::string_view event_type;
+    WsEventKind event_kind = WsEventKind::kUnknown;
     bool is_bookTicker_raw = false;
 
     if (!is_combined) {
@@ -525,15 +742,27 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
             data_obj = obj_result.value_unsafe();
 
             auto e_field = data_obj["e"].get_string();
-            if (!e_field.error()) event_type = e_field.value_unsafe();
+            if (!e_field.error()) {
+                event_kind = classify_event(e_field.value_unsafe());
+            }
         }
     } else {
         auto e_field = data_obj["e"].get_string();
-        if (!e_field.error()) event_type = e_field.value_unsafe();
+        if (!e_field.error()) {
+            event_kind = classify_event(e_field.value_unsafe());
+        }
+    }
+
+    // Partial depth streams may omit "e"; treat presence of lastUpdateId as depth update.
+    if (event_kind == WsEventKind::kUnknown && !is_bookTicker_raw) {
+        auto last_id_probe = data_obj["lastUpdateId"];
+        if (!last_id_probe.error()) {
+            event_kind = WsEventKind::kDepthUpdate;
+        }
     }
 
     // === Trade ===
-    if (event_type == "trade" || event_type == "aggTrade") [[likely]] {
+    if (event_kind == WsEventKind::kTrade || event_kind == WsEventKind::kAggTrade) [[likely]] {
         if (state_.cb_trade) [[likely]] {
             venue_trade_t trade{};
 
@@ -546,8 +775,8 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
 
             auto p_val = data_obj["p"];
             auto q_val = data_obj["q"];
-            trade.price = sj_get_double(p_val.value_unsafe());
-            trade.size = sj_get_double(q_val.value_unsafe());
+            if (!sj_try_get_double(p_val.value_unsafe(), trade.price)) return;
+            if (!sj_try_get_double(q_val.value_unsafe(), trade.size)) return;
 
             auto m_val = data_obj["m"].get_bool();
             trade.is_buy = !m_val.error() ? (m_val.value_unsafe() ? 0 : 1) : -1;
@@ -558,7 +787,12 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
                          (long long)sj_get_int64(t_val.value_unsafe()));
 
             auto T_val = data_obj["T"];
-            trade.ts_exchange = !T_val.error() ? sj_get_uint64(T_val.value_unsafe()) * NS_PER_MS : 0;
+            if (!T_val.error()) {
+                uint64_t ts_exch = 0;
+                if (sj_try_get_uint64(T_val.value_unsafe(), ts_exch)) {
+                    trade.ts_exchange = ts_exch * NS_PER_MS;
+                }
+            }
             trade.ts_local = tsc_cycles();
             state_.cb_trade(&trade, state_.cb_trade_user);
         }
@@ -566,20 +800,39 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
     }
 
     // === Depth Update ===
-    if (event_type == "depthUpdate") [[likely]] {
+    if (event_kind == WsEventKind::kDepthUpdate) [[likely]] {
+        std::string_view sym_sv;
+        char sym_buf[params::buffers::SYMBOL_MAX_LENGTH + 1];
         auto sym_val = data_obj["s"].get_string();
-        if (sym_val.error()) return;
-        std::string_view sym_sv = sym_val.value_unsafe();
+        if (!sym_val.error()) {
+            sym_sv = sym_val.value_unsafe();
+        } else if (is_combined && !stream_sv.empty()) {
+            if (!stream_symbol_upper(stream_sv, sym_buf, sizeof(sym_buf), sym_sv)) return;
+        } else if (!single_partial_depth_symbol_.empty()) {
+            sym_sv = single_partial_depth_symbol_;
+        } else {
+            return;
+        }
 
         const auto* entry = state_.sym_cache.lookup(sym_sv);
 
         auto U_val = data_obj["U"];
         auto u_val = data_obj["u"];
-        if (U_val.error() || u_val.error()) return;
+        auto last_id_val = data_obj["lastUpdateId"];
+        bool is_diff = !U_val.error() && !u_val.error();
+        bool is_partial_snapshot = !is_diff && !last_id_val.error();
+        if (!is_diff && !is_partial_snapshot) return;
 
         std::string sym(sym_sv);
-        uint64_t first_id = sj_get_uint64(U_val.value_unsafe());
-        uint64_t final_id = sj_get_uint64(u_val.value_unsafe());
+        uint64_t first_id = 0;
+        uint64_t final_id = 0;
+        uint64_t last_id = 0;
+        if (is_diff) {
+            if (!sj_try_get_uint64(U_val.value_unsafe(), first_id)) return;
+            if (!sj_try_get_uint64(u_val.value_unsafe(), final_id)) return;
+        } else {
+            if (!sj_try_get_uint64(last_id_val.value_unsafe(), last_id)) return;
+        }
 
         venue_quote_t quote{};
         bool emit_quote = false;
@@ -601,7 +854,58 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
         {
             // Read current state (lock-free read from front buffer)
             const auto& front = book.front();
-            if (!front.ready) {
+            if (is_partial_snapshot) {
+                auto& back = book.begin_write();
+                back.clear();
+
+                auto parse_level = [](auto&& lvl) {
+                    auto arr = lvl.get_array().value_unsafe();
+                    auto it = arr.begin();
+                    auto px_elem = (*it).value_unsafe(); ++it;
+                    auto qty_elem = (*it).value_unsafe();
+                    double px = 0.0;
+                    double qty = 0.0;
+                    if (!sj_try_get_double(px_elem, px)) return std::pair<double, double>{0.0, 0.0};
+                    if (!sj_try_get_double(qty_elem, qty)) return std::pair<double, double>{0.0, 0.0};
+                    return std::pair<double, double>{px, qty};
+                };
+
+                auto bids_arr = data_obj["b"].get_array();
+                if (bids_arr.error()) {
+                    bids_arr = data_obj["bids"].get_array();
+                }
+                auto asks_arr = data_obj["a"].get_array();
+                if (asks_arr.error()) {
+                    asks_arr = data_obj["asks"].get_array();
+                }
+                if (!bids_arr.error() && !asks_arr.error()) {
+                    back.load_sorted_snapshot(bids_arr.value_unsafe(), asks_arr.value_unsafe(), parse_level);
+                    n_bids = static_cast<size_t>(back.bid_count);
+                    n_asks = static_cast<size_t>(back.ask_count);
+                }
+                back.update_id = last_id;
+                back.ready = back.bid_count > 0 && back.ask_count > 0;
+                book.end_write();
+
+                const auto& updated = book.front();
+                if (state_.cb_quote && updated.ready && !updated.bids_empty() && !updated.asks_empty()) {
+                    init_quote(quote, sym, entry);
+                    quote.source = VENUE_QUOTE_SOURCE_SYNTHETIC;
+                    quote.bid = updated.best_bid();
+                    quote.bid_size = updated.best_bid_size();
+                    quote.ask = updated.best_ask();
+                    quote.ask_size = updated.best_ask_size();
+                    auto e_val = data_obj["E"];
+                    if (!e_val.error()) {
+                        uint64_t ts_exch = 0;
+                        if (sj_try_get_uint64(e_val.value_unsafe(), ts_exch)) {
+                            quote.ts_exchange = ts_exch * NS_PER_MS;
+                        }
+                    }
+                    quote.ts_local = tsc_cycles();
+                    emit_quote = true;
+                }
+            } else if (!front.ready) {
                 need_snapshot = true;
             } else if (final_id < front.update_id + 1) {
                 // Stale update; ignore
@@ -620,8 +924,10 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
                         auto it = arr.begin();
                         auto px_elem = (*it).value_unsafe(); ++it;
                         auto qty_elem = (*it).value_unsafe();
-                        double px = sj_get_double(px_elem);
-                        double qty = sj_get_double(qty_elem);
+                        double px = 0.0;
+                        double qty = 0.0;
+                        if (!sj_try_get_double(px_elem, px)) continue;
+                        if (!sj_try_get_double(qty_elem, qty)) continue;
                         back.set_bid(px, qty);  // SoA: handles qty=0 as erase
                         n_bids++;
                     }
@@ -633,8 +939,10 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
                         auto it = arr.begin();
                         auto px_elem = (*it).value_unsafe(); ++it;
                         auto qty_elem = (*it).value_unsafe();
-                        double px = sj_get_double(px_elem);
-                        double qty = sj_get_double(qty_elem);
+                        double px = 0.0;
+                        double qty = 0.0;
+                        if (!sj_try_get_double(px_elem, px)) continue;
+                        if (!sj_try_get_double(qty_elem, qty)) continue;
                         back.set_ask(px, qty);  // SoA: handles qty=0 as erase
                         n_asks++;
                     }
@@ -653,7 +961,12 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
                     quote.ask = updated.best_ask();
                     quote.ask_size = updated.best_ask_size();
                     auto e_val = data_obj["E"];
-                    quote.ts_exchange = !e_val.error() ? sj_get_uint64(e_val.value_unsafe()) * NS_PER_MS : 0;
+                    if (!e_val.error()) {
+                        uint64_t ts_exch = 0;
+                        if (sj_try_get_uint64(e_val.value_unsafe(), ts_exch)) {
+                            quote.ts_exchange = ts_exch * NS_PER_MS;
+                        }
+                    }
                     quote.ts_local = tsc_cycles();
                     emit_quote = true;
                 }
@@ -668,8 +981,8 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
         if (state_.cb_depth) {
             venue_depth_t depth{};
             init_depth(depth, sym, entry);
-            depth.is_snapshot = 0;
-            depth.update_id = final_id;
+            depth.is_snapshot = is_partial_snapshot ? 1 : 0;
+            depth.update_id = is_partial_snapshot ? last_id : final_id;
             depth.ts_local = tsc_cycles();
             depth.n_bids = n_bids;
             depth.n_asks = n_asks;
@@ -681,7 +994,7 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
 
     // === Book Ticker ===
     // For raw bookTicker format (detected by "u" as first key), need fresh parse
-    bool is_quote = (event_type == "bookTicker") || is_bookTicker_raw;
+    bool is_quote = (event_kind == WsEventKind::kBookTicker) || is_bookTicker_raw;
 
     if (is_quote && state_.cb_quote) [[likely]] {
         // Re-parse document for bookTicker fields
@@ -706,22 +1019,25 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
         auto ask_val = data_obj["a"];
         auto ask_sz_val = data_obj["A"];
 
-        quote.bid = sj_get_double(bid_val.value_unsafe());
-        quote.bid_size = sj_get_double(bid_sz_val.value_unsafe());
-        quote.ask = sj_get_double(ask_val.value_unsafe());
-        quote.ask_size = sj_get_double(ask_sz_val.value_unsafe());
+        if (!sj_try_get_double(bid_val.value_unsafe(), quote.bid)) return;
+        if (!sj_try_get_double(bid_sz_val.value_unsafe(), quote.bid_size)) return;
+        if (!sj_try_get_double(ask_val.value_unsafe(), quote.ask)) return;
+        if (!sj_try_get_double(ask_sz_val.value_unsafe(), quote.ask_size)) return;
         auto e_val = data_obj["E"];
-        quote.ts_exchange = !e_val.error() ? sj_get_uint64(e_val.value_unsafe()) * NS_PER_MS : 0;
+        if (!e_val.error()) {
+            uint64_t ts_exch = 0;
+            if (sj_try_get_uint64(e_val.value_unsafe(), ts_exch)) {
+                quote.ts_exchange = ts_exch * NS_PER_MS;
+            }
+        }
         quote.ts_local = tsc_cycles();
         state_.cb_quote(&quote, state_.cb_quote_user);
         return;
     }
 
     // === User Stream (simdjson DOM) ===
-    if (event_type == "outboundAccountPosition" || event_type == "executionReport") {
+    if (event_kind == WsEventKind::kUserAccount || event_kind == WsEventKind::kUserExec) {
         auto& parser = fast_json::get_dom_parser();
-        auto& ws_buf = fast_json::get_ws_buffer();
-        const char* buf_ptr = ws_buf.prepare(msg);
         dom::element doc;
         if (parser.parse(buf_ptr, msg.size(), false).get(doc)) return;
 
@@ -730,7 +1046,10 @@ void BinanceAdapter::handle_ws_message(std::string_view msg) {
         if (doc["data"].get(data)) {
             data = doc;  // No wrapper, use doc directly
         }
-        handle_user_stream(event_type, data);
+        const char* user_event = (event_kind == WsEventKind::kUserExec)
+                                     ? "executionReport"
+                                     : "outboundAccountPosition";
+        handle_user_stream(user_event, data);
     }
 }
 

@@ -10,8 +10,11 @@
 #include <memory>
 #include <atomic>
 #include "kraken_ws_output.h"
+#include "kraken_constants.h"
 
 namespace adapter {
+
+class KrakenWsClientUsocket;
 
 class KrakenAdapter : public BaseAdapter<KrakenAdapter> {
 public:
@@ -22,6 +25,8 @@ public:
     void load_exchange_info(const std::vector<std::string>& symbols);
     void init_extra_state(const venue_config_t* cfg);
     void configure_ws_client(WsClientAsync& client);
+    int connect_impl(const char** symbols, size_t n_symbols, int channels);
+    void disconnect_impl();
 
     int get_balances_impl(venue_balance_t* out, size_t max, size_t* n);
     int get_balance_impl(const char* ccy, double* free, double* locked);
@@ -39,37 +44,42 @@ public:
 
     void init_ws_order_api();
     void on_disconnect();
+    void request_book_resync(const char* reason, const char* symbol = nullptr);
 
     friend class KrakenWsIn;
 
 private:
     mutable std::mutex rest_mutex_;
     int depth_levels_{params::venues::kraken::DEPTH_LEVELS};
+    uint64_t last_balances_ms_{0};
+    uint64_t last_open_orders_ms_{0};
+    std::shared_ptr<KrakenWsClientUsocket> ws_public_;
 
     std::string sign_request(const std::string& uri, const std::string& nonce,
                              const std::string& postdata);
 
     void apply_book_side_bid(flat_book::bids_t& book, simdjson::dom::array arr);
     void apply_book_side_ask(flat_book::asks_t& book, simdjson::dom::array arr);
-
     // WebSocket Order API (dedicated io_context thread)
     std::unique_ptr<KrakenWsOut> ws_out_;
     std::atomic<bool> ws_out_enabled_{false};
     std::atomic<uint64_t> ws_orders_sent_{0};
+    int ws_reconcile_timeout_ms_{params::venues::kraken::WS_RECONCILE_TIMEOUT_MS};
+    bool ws_reconcile_cancel_all_{false};
+    int ws_reconcile_cancel_after_sec_{0};
+    bool ws_reconcile_fallback_rest_{false};
+    std::atomic<bool> ws_reconcile_cancel_sent_{false};
     // ws_orders_fallback now in CommonState (state_.ws_orders_fallback)
 
-    bool parse_ws_fill(const std::string& response, const std::string& kr_sym,
-                       const char* side, venue_fill_t* out);
-    bool fetch_order_fill_rest(const std::string& order_id, venue_fill_t* out);
-    bool fetch_order_fill_with_retry(const std::string& order_id, venue_fill_t* out);
+    // WS order responses are ACK-only; fills come from executions stream.
 };
 
 template<>
 struct AdapterTraits<KrakenAdapter> {
     static constexpr const char* name = "kraken";
     static constexpr const char* venue_key = VENUE_KRAKEN_WS;
-    static constexpr const char* default_rest_url = "https://api.kraken.com";
-    static constexpr const char* default_ws_url = "wss://ws.kraken.com";
+    static constexpr const char* default_rest_url = kraken::kRestBaseUrl;
+    static constexpr const char* default_ws_url = kraken::kWsPublicV2;
     // Kraken rate limit: 15 units max, 0.33 units/sec decay (starter tier)
     static constexpr int default_rate_limit = params::venues::kraken::RATE_LIMIT;
     static constexpr int default_rate_burst = params::venues::kraken::RATE_BURST;

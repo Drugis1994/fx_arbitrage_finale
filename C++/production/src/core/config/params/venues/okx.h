@@ -23,8 +23,12 @@ namespace venues {
         constexpr int WS_PING_SEC            = 25;       // Conservative before 30s timeout
         constexpr int WS_KEEPALIVE_SEC       = 25;
         constexpr int WS_API_MAX_RETRIES     = 0;        // 0 = infinite retries for WS API
+        constexpr int APP_PONG_TIMEOUT_MS    = 25000;    // App-level pong timeout (<30s)
         // Depth
         constexpr int DEPTH_LEVELS           = 5;        // books5, books, books-l2-tbt
+        constexpr int DEPTH_LEVELS_TBT_50    = 50;       // books50-l2-tbt threshold
+        // Orders
+        constexpr int ORDER_EXP_TIME_MS      = 1000;     // expTime = now + 1000ms (configurable)
         // Timestamp: ISO 8601 format (YYYY-MM-DDTHH:MM:SS.sssZ)
     }
 }

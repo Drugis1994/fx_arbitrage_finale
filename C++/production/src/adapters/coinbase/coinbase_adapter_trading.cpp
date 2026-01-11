@@ -436,31 +436,37 @@ async_order_t* CoinbaseAdapter::place_market_async_impl(const char* symbol, cons
         }
     }
 
-    static std::atomic<uint64_t> s_order_id{1};
+    RequestId req_id = next_request_id();
     // Use object pool (falls back to heap if exhausted)
     async_order_t* order = order_pool_.acquire();
     if (!order) order = new async_order_t{};
-    order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
+    order->id = req_id.seq;
     order->venue_id = state_.venue_id;
     async_order_status_store(order, ASYNC_ORDER_PENDING);
     order->submit_time_ns = tsc_cycles();
     order->user_data = user;
 
-    std::string client_order_id = generate_nonce();
+    std::string client_order_id(req_id.view());
     PendingAsyncOrder pending;
     pending.order = order;
     pending.callback = cb;
     pending.user = user;
-    pending.client_order_id = client_order_id;
-    pending.symbol = product_id;
-    pending.side = side;
+    rest_helpers::safe_strcpy(pending.client_order_id, client_order_id);
+    rest_helpers::safe_strcpy(pending.symbol, product_id);
+    rest_helpers::safe_strcpy(pending.side, side);
     pending.ref_price = ref_price;
     pending.qty = size;
     pending.deadline_ns = order->submit_time_ns + pending_order_timeout_ns_;
 
     {
         std::lock_guard<std::mutex> lock(pending_orders_mtx_);
-        pending_orders_[client_order_id] = pending;
+        if (!add_pending(req_id.seq, std::move(pending))) {
+            order->complete_time_ns = tsc_cycles();
+            order->error_msg = "Pending ring full";
+            async_order_status_update(order, ASYNC_ORDER_ERROR);
+            if (cb) cb(order, user);
+            return order;
+        }
     }
 
     RestOrderTask task;
@@ -497,31 +503,37 @@ async_order_t* CoinbaseAdapter::place_ioc_async_impl(const char* symbol, const c
 
     std::string product_id = symbol_to_venue(symbol);
 
-    static std::atomic<uint64_t> s_order_id{1};
+    RequestId req_id = next_request_id();
     // Use object pool (falls back to heap if exhausted)
     async_order_t* order = order_pool_.acquire();
     if (!order) order = new async_order_t{};
-    order->id = s_order_id.fetch_add(1, std::memory_order_relaxed);
+    order->id = req_id.seq;
     order->venue_id = state_.venue_id;
     async_order_status_store(order, ASYNC_ORDER_PENDING);
     order->submit_time_ns = tsc_cycles();
     order->user_data = user;
 
-    std::string client_order_id = generate_nonce();
+    std::string client_order_id(req_id.view());
     PendingAsyncOrder pending;
     pending.order = order;
     pending.callback = cb;
     pending.user = user;
-    pending.client_order_id = client_order_id;
-    pending.symbol = product_id;
-    pending.side = side;
+    rest_helpers::safe_strcpy(pending.client_order_id, client_order_id);
+    rest_helpers::safe_strcpy(pending.symbol, product_id);
+    rest_helpers::safe_strcpy(pending.side, side);
     pending.ref_price = price;
     pending.qty = size;
     pending.deadline_ns = order->submit_time_ns + pending_order_timeout_ns_;
 
     {
         std::lock_guard<std::mutex> lock(pending_orders_mtx_);
-        pending_orders_[client_order_id] = pending;
+        if (!add_pending(req_id.seq, std::move(pending))) {
+            order->complete_time_ns = tsc_cycles();
+            order->error_msg = "Pending ring full";
+            async_order_status_update(order, ASYNC_ORDER_ERROR);
+            if (cb) cb(order, user);
+            return order;
+        }
     }
 
     RestOrderTask task;
@@ -561,14 +573,7 @@ int CoinbaseAdapter::poll_async_order_impl(async_order_t* order) {
     bool found = false;
     {
         std::lock_guard<std::mutex> lock(pending_orders_mtx_);
-        for (auto it = pending_orders_.begin(); it != pending_orders_.end(); ++it) {
-            if (it->second.order == order) {
-                pending = std::move(it->second);
-                pending_orders_.erase(it);
-                found = true;
-                break;
-            }
-        }
+        found = remove_pending(order->id, pending);
     }
 
     order->complete_time_ns = now;
@@ -584,12 +589,8 @@ void CoinbaseAdapter::free_async_order_impl(async_order_t* order) {
     if (!order) return;
     {
         std::lock_guard<std::mutex> lock(pending_orders_mtx_);
-        for (auto it = pending_orders_.begin(); it != pending_orders_.end(); ++it) {
-            if (it->second.order == order) {
-                pending_orders_.erase(it);
-                break;
-            }
-        }
+        PendingAsyncOrder pending;
+        remove_pending(order->id, pending);
     }
     order_pool_.release(order);  // Returns to pool or deletes if heap-allocated
 }
@@ -603,19 +604,24 @@ void CoinbaseAdapter::update_pending_async_order(const OrderEvent& ev, double le
 
     {
         std::lock_guard<std::mutex> lock(pending_orders_mtx_);
-        auto it = pending_orders_.find(ev.client_order_id);
-        if (it == pending_orders_.end() && !ev.venue_order_id.empty()) {
-            for (auto iter = pending_orders_.begin(); iter != pending_orders_.end(); ++iter) {
-                if (iter->second.venue_order_id == ev.venue_order_id) {
-                    it = iter;
-                    break;
-                }
+        uint64_t seq = 0;
+        PendingSlot* slot = nullptr;
+        if (!ev.client_order_id.empty()) {
+            if (fast_parse::parse_uint64(ev.client_order_id, seq)) {
+                slot = find_pending_slot(seq);
             }
         }
-        if (it == pending_orders_.end()) return;
+        if (!slot && !ev.venue_order_id.empty()) {
+            if (venue_index_find(ev.venue_order_id, seq)) {
+                slot = find_pending_slot(seq);
+            }
+        }
+        if (!slot) return;
 
-        if (!ev.venue_order_id.empty() && it->second.venue_order_id.empty()) {
-            it->second.venue_order_id = ev.venue_order_id;
+        PendingAsyncOrder& cur = slot->order;
+        if (!ev.venue_order_id.empty() && cur.venue_order_id[0] == '\0') {
+            rest_helpers::safe_strcpy(cur.venue_order_id, ev.venue_order_id);
+            venue_index_insert(cur.venue_order_id, slot->seq);
         }
 
         if (ev.type == OrderEventType::ACKED) {
@@ -623,16 +629,16 @@ void CoinbaseAdapter::update_pending_async_order(const OrderEvent& ev, double le
         }
 
         if (ev.type == OrderEventType::PARTIAL) {
-            if (it->second.order) {
-                it->second.order->fill.venue_id = state_.venue_id;
-                rest_helpers::safe_strcpy(it->second.order->fill.symbol, it->second.symbol);
-                rest_helpers::safe_strcpy(it->second.order->fill.side, it->second.side);
+            if (cur.order) {
+                cur.order->fill.venue_id = state_.venue_id;
+                rest_helpers::safe_strcpy(cur.order->fill.symbol, cur.symbol);
+                rest_helpers::safe_strcpy(cur.order->fill.side, cur.side);
                 if (!ev.venue_order_id.empty()) {
-                    rest_helpers::safe_strcpy(it->second.order->fill.order_id, ev.venue_order_id);
+                    rest_helpers::safe_strcpy(cur.order->fill.order_id, ev.venue_order_id);
                 }
-                it->second.order->fill.size = ev.filled_qty;
-                it->second.order->fill.price = ev.avg_price > 0.0 ? ev.avg_price : it->second.ref_price;
-                it->second.order->fill.ts_local = tsc_cycles();
+                cur.order->fill.size = ev.filled_qty;
+                cur.order->fill.price = ev.avg_price > 0.0 ? ev.avg_price : cur.ref_price;
+                cur.order->fill.ts_local = tsc_cycles();
             }
             return;
         }
@@ -647,8 +653,8 @@ void CoinbaseAdapter::update_pending_async_order(const OrderEvent& ev, double le
             return;
         }
 
-        pending = std::move(it->second);
-        pending_orders_.erase(it);
+        seq = slot->seq;
+        remove_pending(seq, pending);
     }
 
     if (!finalize || !pending.order) return;
@@ -660,7 +666,7 @@ void CoinbaseAdapter::update_pending_async_order(const OrderEvent& ev, double le
         pending.order->fill.venue_id = state_.venue_id;
         if (!ev.venue_order_id.empty()) {
             rest_helpers::safe_strcpy(pending.order->fill.order_id, ev.venue_order_id);
-        } else if (!pending.venue_order_id.empty()) {
+        } else if (pending.venue_order_id[0] != '\0') {
             rest_helpers::safe_strcpy(pending.order->fill.order_id, pending.venue_order_id);
         }
         rest_helpers::safe_strcpy(pending.order->fill.symbol, pending.symbol);

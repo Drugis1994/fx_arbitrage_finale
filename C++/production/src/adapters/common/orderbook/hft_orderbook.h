@@ -24,8 +24,10 @@
 #include "trading/planning/flat_orderbook.h"  // SIMD-optimized FlatOrderbook for T3
 #include "utils/timer.h"                       // mono_ns_fast() for timestamps
 #include "core/config/params.h"
+#include "adapters/common/utilities/simd_utils.h"  // SIMD cumulative sum
 #include <atomic>
 #include <cstdint>
+#include <cassert>
 #include <cstring>
 
 namespace hft {
@@ -140,15 +142,24 @@ struct alignas(CACHE_LINE) FullBook {
     double best_ask_size() const { return ask_count > 0 ? ask_qtys[0] : 0.0; }
 
     // Insert/update bid (maintains descending sort)
+    // Uses binary search: O(log n) search + O(n) memmove
     void set_bid(double price, double qty) {
         if (qty <= 0.0) {
             erase_bid(price);
             return;
         }
 
-        // Binary search for position (descending order)
-        uint32_t pos = 0;
-        while (pos < bid_count && bid_prices[pos] > price) ++pos;
+        // Binary search for position (descending order: first element where bid_prices[i] <= price)
+        uint32_t lo = 0, hi = bid_count;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            if (bid_prices[mid] > price) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        uint32_t pos = lo;
 
         if (pos < bid_count && bid_prices[pos] == price) {
             // Update existing level
@@ -166,15 +177,24 @@ struct alignas(CACHE_LINE) FullBook {
     }
 
     // Insert/update ask (maintains ascending sort)
+    // Uses binary search: O(log n) search + O(n) memmove
     void set_ask(double price, double qty) {
         if (qty <= 0.0) {
             erase_ask(price);
             return;
         }
 
-        // Binary search for position (ascending order)
-        uint32_t pos = 0;
-        while (pos < ask_count && ask_prices[pos] < price) ++pos;
+        // Binary search for position (ascending order: first element where ask_prices[i] >= price)
+        uint32_t lo = 0, hi = ask_count;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            if (ask_prices[mid] < price) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        uint32_t pos = lo;
 
         if (pos < ask_count && ask_prices[pos] == price) {
             // Update existing level
@@ -191,37 +211,119 @@ struct alignas(CACHE_LINE) FullBook {
         }
     }
 
-    // Erase bid level
+    // Erase bid level (uses binary search)
     void erase_bid(double price) {
-        for (uint32_t i = 0; i < bid_count; ++i) {
-            if (bid_prices[i] == price) {
-                if (i + 1 < bid_count) {
-                    std::memmove(&bid_prices[i], &bid_prices[i + 1], (bid_count - i - 1) * sizeof(double));
-                    std::memmove(&bid_qtys[i], &bid_qtys[i + 1], (bid_count - i - 1) * sizeof(double));
-                }
-                --bid_count;
-                return;
+        // Binary search for position (descending order)
+        uint32_t lo = 0, hi = bid_count;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            if (bid_prices[mid] > price) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
+        }
+        if (lo < bid_count && bid_prices[lo] == price) {
+            if (lo + 1 < bid_count) {
+                std::memmove(&bid_prices[lo], &bid_prices[lo + 1], (bid_count - lo - 1) * sizeof(double));
+                std::memmove(&bid_qtys[lo], &bid_qtys[lo + 1], (bid_count - lo - 1) * sizeof(double));
+            }
+            --bid_count;
         }
     }
 
-    // Erase ask level
+    // Erase ask level (uses binary search)
     void erase_ask(double price) {
-        for (uint32_t i = 0; i < ask_count; ++i) {
-            if (ask_prices[i] == price) {
-                if (i + 1 < ask_count) {
-                    std::memmove(&ask_prices[i], &ask_prices[i + 1], (ask_count - i - 1) * sizeof(double));
-                    std::memmove(&ask_qtys[i], &ask_qtys[i + 1], (ask_count - i - 1) * sizeof(double));
-                }
-                --ask_count;
-                return;
+        // Binary search for position (ascending order)
+        uint32_t lo = 0, hi = ask_count;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            if (ask_prices[mid] < price) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
+        if (lo < ask_count && ask_prices[lo] == price) {
+            if (lo + 1 < ask_count) {
+                std::memmove(&ask_prices[lo], &ask_prices[lo + 1], (ask_count - lo - 1) * sizeof(double));
+                std::memmove(&ask_qtys[lo], &ask_qtys[lo + 1], (ask_count - lo - 1) * sizeof(double));
+            }
+            --ask_count;
+        }
+    }
+
+    // Load a sorted snapshot directly into SoA arrays (no memmove).
+    // Caller must ensure input order (bids desc, asks asc).
+    template<typename LevelsRange, typename LevelParser>
+    uint32_t load_sorted_bids(LevelsRange&& bids, LevelParser&& parse_level) {
+        return load_sorted_side(std::forward<LevelsRange>(bids),
+                                std::forward<LevelParser>(parse_level),
+                                bid_prices, bid_qtys, true);
+    }
+
+    template<typename LevelsRange, typename LevelParser>
+    uint32_t load_sorted_asks(LevelsRange&& asks, LevelParser&& parse_level) {
+        return load_sorted_side(std::forward<LevelsRange>(asks),
+                                std::forward<LevelParser>(parse_level),
+                                ask_prices, ask_qtys, false);
+    }
+
+    template<typename BidsRange, typename AsksRange, typename LevelParser>
+    void load_sorted_snapshot(BidsRange&& bids, AsksRange&& asks, LevelParser&& parse_level) {
+        bid_count = load_sorted_bids(std::forward<BidsRange>(bids), parse_level);
+        ask_count = load_sorted_asks(std::forward<AsksRange>(asks), parse_level);
     }
 
     // Compatibility: check if empty
     bool bids_empty() const { return bid_count == 0; }
     bool asks_empty() const { return ask_count == 0; }
+
+private:
+    template<typename LevelsRange, typename LevelParser>
+    static uint32_t load_sorted_side(LevelsRange&& levels,
+                                     LevelParser&& parse_level,
+                                     double* prices,
+                                     double* qtys,
+                                     bool descending) {
+        uint32_t count = 0;
+        double last_price = 0.0;
+        bool have_last = false;
+
+        for (auto&& lvl : levels) {
+            auto [px, qty] = parse_level(lvl);
+            if (qty <= 0.0) {
+                continue;
+            }
+
+#ifndef NDEBUG
+            if (have_last) {
+                if (descending) {
+                    assert(px <= last_price);
+                } else {
+                    assert(px >= last_price);
+                }
+            }
+#endif
+
+            if (count >= FULL_BOOK_MAX_LEVELS) {
+                break;
+            }
+
+            if (have_last && px == last_price) {
+                qtys[count - 1] = qty;
+                continue;
+            }
+
+            prices[count] = px;
+            qtys[count] = qty;
+            last_price = px;
+            have_last = true;
+            ++count;
+        }
+
+        return count;
+    }
 };
 
 // =============================================================================
@@ -433,7 +535,7 @@ private:
     // T3 OPTIMIZATION: Pre-compute SIMD-optimized FlatOrderbook (SoA-to-SoA)
     // =========================================================================
     // Called in end_write() to prepare depth data for T3 pair arb verification.
-    // Now uses SoA-to-SoA copy + SIMD cumulative computation.
+    // Uses SoA-to-SoA copy + FMA-optimized cumulative computation.
     void update_flat_orderbook(const FullBook& book, uint64_t ts) {
         seqlock_write_begin(&flat_lock_);
 
@@ -444,17 +546,16 @@ private:
         std::memcpy(flat_asks_.prices, book.ask_prices, ask_n * sizeof(double));
         std::memcpy(flat_asks_.quantities, book.ask_qtys, ask_n * sizeof(double));
 
-        // Compute cumulative values (could be SIMD vectorized)
-        double cum_q = 0.0, cum_c = 0.0;
-        for (uint32_t i = 0; i < ask_n; ++i) {
-            cum_q += flat_asks_.quantities[i];
-            cum_c += flat_asks_.quantities[i] * flat_asks_.prices[i];
-            flat_asks_.cum_qty[i] = cum_q;
-            flat_asks_.cum_cost[i] = cum_c;
-        }
+        // FMA-optimized cumulative depth computation
+        double total_qty_ask = 0.0, total_cost_ask = 0.0;
+        simd::compute_cumulative_depth(
+            flat_asks_.prices, flat_asks_.quantities,
+            flat_asks_.cum_qty, flat_asks_.cum_cost,
+            ask_n, total_qty_ask, total_cost_ask
+        );
         flat_asks_.n_levels = ask_n;
-        flat_asks_.total_qty = cum_q;
-        flat_asks_.total_cost = cum_c;
+        flat_asks_.total_qty = total_qty_ask;
+        flat_asks_.total_cost = total_cost_ask;
         flat_asks_.best_price = (ask_n > 0) ? flat_asks_.prices[0] : 0.0;
         flat_asks_.ts_ns = ts;
 
@@ -465,18 +566,16 @@ private:
         std::memcpy(flat_bids_.prices, book.bid_prices, bid_n * sizeof(double));
         std::memcpy(flat_bids_.quantities, book.bid_qtys, bid_n * sizeof(double));
 
-        // Compute cumulative values
-        cum_q = 0.0;
-        cum_c = 0.0;
-        for (uint32_t i = 0; i < bid_n; ++i) {
-            cum_q += flat_bids_.quantities[i];
-            cum_c += flat_bids_.quantities[i] * flat_bids_.prices[i];
-            flat_bids_.cum_qty[i] = cum_q;
-            flat_bids_.cum_cost[i] = cum_c;
-        }
+        // FMA-optimized cumulative depth computation
+        double total_qty_bid = 0.0, total_cost_bid = 0.0;
+        simd::compute_cumulative_depth(
+            flat_bids_.prices, flat_bids_.quantities,
+            flat_bids_.cum_qty, flat_bids_.cum_cost,
+            bid_n, total_qty_bid, total_cost_bid
+        );
         flat_bids_.n_levels = bid_n;
-        flat_bids_.total_qty = cum_q;
-        flat_bids_.total_cost = cum_c;
+        flat_bids_.total_qty = total_qty_bid;
+        flat_bids_.total_cost = total_cost_bid;
         flat_bids_.best_price = (bid_n > 0) ? flat_bids_.prices[0] : 0.0;
         flat_bids_.ts_ns = ts;
 

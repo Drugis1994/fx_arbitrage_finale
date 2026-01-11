@@ -2,6 +2,9 @@
 // Split from kraken_adapter.cpp for modularity
 
 #include "kraken_adapter.h"
+#include "kraken_constants.h"
+#include "kraken_nonce.h"
+#include "kraken_ws_protocol.h"
 #include "http/http_client.h"
 #include "parsing/fast_format.h"
 #include "parsing/json_helpers.h"
@@ -10,10 +13,130 @@
 #include "utils/logger.h"
 #include "utils/timer.h"
 #include "core/config/params.h"
+#include "venue/venue_symbol_normalizer.h"
+
+#include <cstdlib>
 
 using json = nlohmann::json;
 
 namespace adapter {
+
+namespace {
+constexpr size_t kMaxKrakenErrorBody = 4096;
+
+void log_kraken_http_body(const char* event, long status, const std::string& body) {
+    const size_t n = body.size();
+    if (n == 0) {
+        log_warn("kraken", event, "status=%ld body=<empty>", status);
+        return;
+    }
+    const size_t clipped = n > kMaxKrakenErrorBody ? kMaxKrakenErrorBody : n;
+    log_warn("kraken", event, "status=%ld body=%.*s%s",
+              status,
+              static_cast<int>(clipped),
+              body.data(),
+              (n > clipped) ? " <truncated>" : "");
+}
+
+bool parse_double_str(const std::string& s, double& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    out = std::strtod(s.c_str(), &end);
+    return end && end != s.c_str();
+}
+
+int fetch_balances_rest(const std::string& api_key,
+                        const std::string& api_secret,
+                        const std::string& rest_url,
+                        int venue_id,
+                        venue_balance_t* out,
+                        size_t max,
+                        size_t* n) {
+    if (!out || !n || max == 0) return -1;
+    *n = 0;
+
+    std::string uri = "/0/private/Balance";
+    uint64_t nonce = kraken_next_nonce();
+    std::string nonce_str = std::to_string(nonce);
+    std::string postdata = "nonce=" + nonce_str;
+
+    std::string sig = auth::kraken_sign(api_secret, uri, nonce_str, postdata);
+    if (sig.empty()) {
+        log_warn("kraken", "balances_rest_failed", "reason=signing_error");
+        return -1;
+    }
+
+    std::string url = rest_url + uri;
+    std::vector<std::string> headers = {
+        "API-Key: " + api_key,
+        "API-Sign: " + sig,
+        "Content-Type: application/x-www-form-urlencoded"
+    };
+
+    HttpResponse resp;
+    if (!http_helpers::check_http_result(http_post(url.c_str(), headers, postdata, resp),
+                                         resp, params::http::STATUS_OK, [] {})) {
+        log_kraken_http_body("balances_rest_http_failed", resp.status, resp.body);
+        return -1;
+    }
+
+    auto parsed = json_helpers::try_parse(resp.body);
+    if (!parsed) {
+        log_kraken_http_body("balances_rest_parse_failed", resp.status, resp.body);
+        return -1;
+    }
+
+    auto& j = *parsed;
+    if (j.contains("error") && !j["error"].empty()) {
+        std::string err = j["error"][0].get<std::string>();
+        log_warn("kraken", "balances_rest_error", "%s", err.c_str());
+        return -1;
+    }
+    if (!j.contains("result") || !j["result"].is_object()) {
+        log_warn("kraken", "balances_rest_error", "reason=missing_result");
+        return -1;
+    }
+
+    size_t count = 0;
+    const auto& result = j["result"];
+    for (auto it = result.begin(); it != result.end() && count < max; ++it) {
+        const std::string asset = it.key();
+        double total = 0.0;
+        if (it.value().is_string()) {
+            if (!parse_double_str(it.value().get<std::string>(), total)) continue;
+        } else if (it.value().is_number()) {
+            total = it.value().get<double>();
+        } else {
+            continue;
+        }
+
+        venue_balance_t& bal = out[count++];
+        bal = venue_balance_t{};
+        bal.venue_id = venue_id;
+        std::string canon = ccy_normalize(asset);
+        if (canon.empty()) canon.assign(asset);
+        rest_helpers::safe_strcpy(bal.currency, canon);
+        bal.total = total;
+        bal.free = total;
+        bal.locked = 0.0;
+        bal.ts_local = tsc_cycles();
+    }
+
+    *n = count;
+    return 0;
+}
+
+void log_reconcile_skip(const char* event,
+                        kraken::ws::ReconcileError err,
+                        const std::string& detail) {
+    const char* reason = kraken::ws::reconcile_error_name(err);
+    if (!detail.empty()) {
+        log_warn("kraken", event, "reason=%s detail=%s", reason, detail.c_str());
+    } else {
+        log_warn("kraken", event, "reason=%s", reason);
+    }
+}
+} // namespace
 
 // =============================================================================
 // Balance Operations
@@ -21,73 +144,56 @@ namespace adapter {
 
 int KrakenAdapter::get_balances_impl(venue_balance_t* out, size_t max, size_t* n) {
     std::lock_guard<std::mutex> rest_lock(rest_mutex_);  // REST Safety Contract
-    if (!out || !n || state_.api_key.empty() || state_.api_secret.empty())
-        return rest_helpers::clear_count_and_fail(n);
-    if (!rest_allow())
-        return rest_helpers::clear_count_and_fail(n);
-
-    uint64_t nonce = timer::wall_ms() * params::timing::US_PER_MS;
-    auto nonce_sv = fast_fmt::u64(nonce);
-    std::string nonce_str(nonce_sv);
-
-    char postdata[params::buffers::TEMP_FORMAT_BUFFER];
-    snprintf(postdata, sizeof(postdata), "nonce=%s", nonce_str.c_str());
-
-    std::string uri = "/0/private/Balance";
-    std::string sig = sign_request(uri, nonce_str, postdata);
-    if (sig.empty())
-        return rest_helpers::clear_count_and_fail(n);
-
-    std::string url = state_.rest_url + uri;
-    auto& hb = fast_fmt::get_header_builder();
-    hb.reset();
-    hb.add("API-Key", state_.api_key.c_str());
-    hb.add("API-Sign", sig.c_str());
-    hb.add_literal("Content-Type: application/x-www-form-urlencoded");
-    auto headers = hb.to_vector();
-
-    HttpResponse resp;
-    if (!http_helpers::check_http_result(http_post(url.c_str(), headers, postdata, resp), resp)) {
+    if (!out || !n) {
+        log_warn("kraken", "balances_skipped", "reason=missing_output");
         return rest_helpers::clear_count_and_fail(n);
     }
-
-    auto j = json_helpers::try_parse_logged(resp.body, "kraken", "balances");
-    if (!j)
-        return rest_helpers::clear_count_and_fail(n);
-
-    if (j->contains("error") && !(*j)["error"].empty()) {
-        log_event("kraken", "balances_error", "%s", (*j)["error"][0].get<std::string>().c_str());
+    if (!ws_out_) {
+        log_warn("kraken", "balances_skipped", "reason=ws_out_unavailable");
         return rest_helpers::clear_count_and_fail(n);
     }
-    if (!j->contains("result")) {
+    std::string detail;
+    auto err = ws_out_->reconcile_error(&detail);
+    if (err != kraken::ws::ReconcileError::None) {
+        log_reconcile_skip("balances_skipped", err, detail);
         return rest_helpers::clear_count_and_fail(n);
     }
-
-    size_t count = 0;
-    for (auto& [asset, val] : (*j)["result"].items()) {
-        if (count >= max) break;
-        double total = 0.0;
-        if (val.is_string()) {
-            total = std::stod(val.get<std::string>());
-        } else if (val.is_number()) {
-            total = val.get<double>();
+    if (!ws_out_->is_connected()) {
+        log_reconcile_skip("balances_skipped", kraken::ws::ReconcileError::WsConnectFailed,
+                           "ws_not_connected");
+        return rest_helpers::clear_count_and_fail(n);
+    }
+    if (!ws_out_->wait_for_balances_snapshot(ws_reconcile_timeout_ms_)) {
+        detail.clear();
+        err = ws_out_->reconcile_error(&detail);
+        if (err == kraken::ws::ReconcileError::None) {
+            err = kraken::ws::ReconcileError::TimeoutWaitingSnapshot;
         }
-        if (!(total > 0.0))
-            continue;
-
-        std::string canon = ccy_normalize(asset);
-        if (canon.empty())
-            canon = asset;
-
-        out[count].venue_id = state_.venue_id;
-        rest_helpers::safe_strcpy(out[count].currency, canon);
-        out[count].free = total;
-        out[count].locked = 0.0;
-        out[count].total = total;
-        out[count].ts_local = tsc_cycles();
-        count++;
+        if ((err == kraken::ws::ReconcileError::TimeoutWaitingSnapshot ||
+             err == kraken::ws::ReconcileError::SnapshotNotSupported) &&
+            ws_reconcile_fallback_rest_) {
+            if (state_.api_key.empty() || state_.api_secret.empty()) {
+                log_warn("kraken", "balances_fallback_rest_skipped", "reason=missing_api_keys");
+            } else if (!rest_allow()) {
+                log_warn("kraken", "balances_fallback_rest_skipped", "reason=rate_limit");
+            } else {
+                sleep_backoff();
+                sleep_adaptive();
+                size_t rest_count = 0;
+                if (fetch_balances_rest(state_.api_key, state_.api_secret, state_.rest_url,
+                                        state_.venue_id, out, max, &rest_count) == 0) {
+                    *n = rest_count;
+                    on_rest_success();
+                    log_warn("kraken", "balances_fallback_rest_ok", "count=%zu", rest_count);
+                    return 0;
+                }
+                log_warn("kraken", "balances_fallback_rest_failed", "reason=rest_error");
+            }
+        }
+        log_reconcile_skip("balances_skipped", err, detail);
+        return rest_helpers::clear_count_and_fail(n);
     }
-
+    size_t count = ws_out_->copy_balances(out, max);
     *n = count;
     return 0;
 }
@@ -117,11 +223,14 @@ int KrakenAdapter::place_market_impl(const char* symbol, const char* side,
         return -1;
     }
 
+    sleep_backoff();
+    sleep_adaptive();
+
     std::string kr_pair = symbol_to_venue(symbol);
     const char* type_str = (strcmp(side, "buy") == 0) ? "buy" : "sell";
 
     // Build POST data for Kraken AddOrder (market)
-    uint64_t nonce = timer::wall_ms() * params::timing::US_PER_MS;
+    uint64_t nonce = kraken_next_nonce();
     auto nonce_sv = fast_fmt::u64(nonce);
     std::string nonce_str(nonce_sv);
 
@@ -147,7 +256,8 @@ int KrakenAdapter::place_market_impl(const char* symbol, const char* side,
     auto headers = hb.to_vector();
 
     HttpResponse resp;
-    if (!http_helpers::check_http_result(http_post(url.c_str(), headers, postdata, resp), resp)) {
+    if (!http_helpers::check_http_result(http_post(url.c_str(), headers, postdata, resp), resp,
+                                         params::http::STATUS_OK, [this]{ backoff_on_429(); })) {
         log_event("kraken", "market_failed", "status=%ld", resp.status);
         return -1;
     }
@@ -158,8 +268,12 @@ int KrakenAdapter::place_market_impl(const char* symbol, const char* side,
     if (j->contains("error") && !(*j)["error"].empty()) {
         std::string err = (*j)["error"][0].get<std::string>();
         log_event("kraken", "market_error", "%s", err.c_str());
+        if (err.find("Rate limit exceeded") != std::string::npos) {
+            backoff_on_429();
+        }
         return -1;
     }
+    on_rest_success();
     if (j->contains("result")) {
         auto& result = (*j)["result"];
         if (result.contains("txid") && !result["txid"].empty()) {
@@ -194,11 +308,14 @@ int KrakenAdapter::place_limit_impl(const char* symbol, const char* side,
         return -1;
     }
 
+    sleep_backoff();
+    sleep_adaptive();
+
     std::string kr_pair = symbol_to_venue(symbol);
     const char* type_str = (strcmp(side, "buy") == 0) ? "buy" : "sell";
 
     // Build POST data for Kraken AddOrder (limit GTC)
-    uint64_t nonce = timer::wall_ms() * params::timing::US_PER_MS;
+    uint64_t nonce = kraken_next_nonce();
     auto nonce_sv = fast_fmt::u64(nonce);
     std::string nonce_str(nonce_sv);
 
@@ -225,7 +342,8 @@ int KrakenAdapter::place_limit_impl(const char* symbol, const char* side,
     auto headers = hb.to_vector();
 
     HttpResponse resp;
-    if (!http_helpers::check_http_result(http_post(url.c_str(), headers, postdata, resp), resp)) {
+    if (!http_helpers::check_http_result(http_post(url.c_str(), headers, postdata, resp), resp,
+                                         params::http::STATUS_OK, [this]{ backoff_on_429(); })) {
         log_event("kraken", "limit_failed", "status=%ld", resp.status);
         return -1;
     }
@@ -236,8 +354,12 @@ int KrakenAdapter::place_limit_impl(const char* symbol, const char* side,
     if (j->contains("error") && !(*j)["error"].empty()) {
         std::string err = (*j)["error"][0].get<std::string>();
         log_event("kraken", "limit_error", "%s", err.c_str());
+        if (err.find("Rate limit exceeded") != std::string::npos) {
+            backoff_on_429();
+        }
         return -1;
     }
+    on_rest_success();
     if (j->contains("result")) {
         auto& result = (*j)["result"];
         if (result.contains("txid") && !result["txid"].empty()) {
@@ -277,11 +399,14 @@ int KrakenAdapter::place_ioc_impl(const char* symbol, const char* side,
         return -1;
     }
 
+    sleep_backoff();
+    sleep_adaptive();
+
     std::string kr_pair = symbol_to_venue(symbol);
     const char* type_str = (strcmp(side, "buy") == 0) ? "buy" : "sell";
 
     // Build POST data for Kraken AddOrder
-    uint64_t nonce = timer::wall_ms() * params::timing::US_PER_MS;
+    uint64_t nonce = kraken_next_nonce();
     auto nonce_sv = fast_fmt::u64(nonce);
     std::string nonce_str(nonce_sv);
 
@@ -308,7 +433,8 @@ int KrakenAdapter::place_ioc_impl(const char* symbol, const char* side,
     auto headers = hb.to_vector();
 
     HttpResponse resp;
-    if (!http_helpers::check_http_result(http_post(url.c_str(), headers, postdata, resp), resp)) {
+    if (!http_helpers::check_http_result(http_post(url.c_str(), headers, postdata, resp), resp,
+                                         params::http::STATUS_OK, [this]{ backoff_on_429(); })) {
         log_event("kraken", "ioc_failed", "status=%ld", resp.status);
         return -1;
     }
@@ -319,8 +445,12 @@ int KrakenAdapter::place_ioc_impl(const char* symbol, const char* side,
     if (j->contains("error") && !(*j)["error"].empty()) {
         std::string err = (*j)["error"][0].get<std::string>();
         log_event("kraken", "ioc_error", "%s", err.c_str());
+        if (err.find("Rate limit exceeded") != std::string::npos) {
+            backoff_on_429();
+        }
         return -1;
     }
+    on_rest_success();
     if (j->contains("result")) {
         auto& result = (*j)["result"];
         if (result.contains("txid") && !result["txid"].empty()) {
@@ -364,7 +494,10 @@ int KrakenAdapter::cancel_order_impl(const char* order_id) {
     if (state_.api_key.empty() || state_.api_secret.empty()) return -1;
     if (!rest_allow()) return -1;
 
-    uint64_t nonce = timer::wall_ms() * params::timing::US_PER_MS;
+    sleep_backoff();
+    sleep_adaptive();
+
+    uint64_t nonce = kraken_next_nonce();
     auto nonce_sv = fast_fmt::u64(nonce);
     std::string nonce_str(nonce_sv);
 
@@ -385,16 +518,22 @@ int KrakenAdapter::cancel_order_impl(const char* order_id) {
     auto headers = hb.to_vector();
 
     HttpResponse resp;
-    if (!http_helpers::check_http_result(http_post(url.c_str(), headers, postdata, resp), resp)) {
+    if (!http_helpers::check_http_result(http_post(url.c_str(), headers, postdata, resp), resp,
+                                         params::http::STATUS_OK, [this]{ backoff_on_429(); })) {
         return -1;
     }
 
     auto j = json_helpers::try_parse_logged(resp.body, "kraken", "cancel");
     if (!j) return -1;
     if (j->contains("error") && !(*j)["error"].empty()) {
-        log_event("kraken", "cancel_error", "%s", (*j)["error"][0].get<std::string>().c_str());
+        std::string err = (*j)["error"][0].get<std::string>();
+        log_event("kraken", "cancel_error", "%s", err.c_str());
+        if (err.find("Rate limit exceeded") != std::string::npos) {
+            backoff_on_429();
+        }
         return -1;
     }
+    on_rest_success();
     if (j->contains("result") && (*j)["result"].contains("count")) {
         int count = (*j)["result"]["count"].get<int>();
         return (count > 0) ? 0 : -1;
@@ -408,101 +547,50 @@ int KrakenAdapter::cancel_order_impl(const char* order_id) {
 
 int KrakenAdapter::get_open_orders_impl(venue_order_t* out, size_t max, size_t* n) {
     std::lock_guard<std::mutex> rest_lock(rest_mutex_);  // REST Safety Contract
-    if (!out || !n || state_.api_key.empty() || state_.api_secret.empty())
+    if (!out || !n) {
+        log_warn("kraken", "open_orders_skipped", "reason=missing_output");
         return rest_helpers::clear_count_and_fail(n);
-    if (!rest_allow())
+    }
+    if (!ws_out_) {
+        log_warn("kraken", "open_orders_skipped", "reason=ws_out_unavailable");
         return rest_helpers::clear_count_and_fail(n);
-
-    uint64_t nonce = timer::wall_ms() * params::timing::US_PER_MS;
-    auto nonce_sv = fast_fmt::u64(nonce);
-    std::string nonce_str(nonce_sv);
-
-    char postdata[params::buffers::TEMP_FORMAT_BUFFER];
-    snprintf(postdata, sizeof(postdata), "nonce=%s", nonce_str.c_str());
-
-    std::string uri = "/0/private/OpenOrders";
-    std::string sig = sign_request(uri, nonce_str, postdata);
-    if (sig.empty())
+    }
+    std::string detail;
+    auto err = ws_out_->reconcile_error(&detail);
+    if (err != kraken::ws::ReconcileError::None) {
+        log_reconcile_skip("open_orders_skipped", err, detail);
         return rest_helpers::clear_count_and_fail(n);
-
-    std::string url = state_.rest_url + uri;
-    auto& hb = fast_fmt::get_header_builder();
-    hb.reset();
-    hb.add("API-Key", state_.api_key.c_str());
-    hb.add("API-Sign", sig.c_str());
-    hb.add_literal("Content-Type: application/x-www-form-urlencoded");
-    auto headers = hb.to_vector();
-
-    HttpResponse resp;
-    if (!http_helpers::check_http_result(http_post(url.c_str(), headers, postdata, resp), resp)) {
-        log_event("kraken", "open_orders_failed", "status=%ld", resp.status);
+    }
+    if (!ws_out_->is_connected()) {
+        log_reconcile_skip("open_orders_skipped", kraken::ws::ReconcileError::WsConnectFailed,
+                           "ws_not_connected");
+        return rest_helpers::clear_count_and_fail(n);
+    }
+    if (!ws_out_->wait_for_executions_snapshot(ws_reconcile_timeout_ms_)) {
+        detail.clear();
+        err = ws_out_->reconcile_error(&detail);
+        if (err == kraken::ws::ReconcileError::None) {
+            err = kraken::ws::ReconcileError::TimeoutWaitingSnapshot;
+        }
+        log_reconcile_skip("open_orders_skipped", err, detail);
         return rest_helpers::clear_count_and_fail(n);
     }
 
-    auto j = json_helpers::try_parse_logged(resp.body, "kraken", "open_orders");
-    if (!j)
-        return rest_helpers::clear_count_and_fail(n);
-
-    if (j->contains("error") && !(*j)["error"].empty()) {
-        log_event("kraken", "open_orders_error", "%s", (*j)["error"][0].get<std::string>().c_str());
-        return rest_helpers::clear_count_and_fail(n);
-    }
-    if (!j->contains("result") || !(*j)["result"].contains("open")) {
-        // No open orders is a valid response
-        *n = 0;
-        return 0;
-    }
-
-    // Parse open orders: result.open is object keyed by txid
-    size_t count = 0;
-    auto& open_orders = (*j)["result"]["open"];
-    for (auto& [txid, order] : open_orders.items()) {
-        if (count >= max) break;
-
-        out[count].venue_id = state_.venue_id;
-        rest_helpers::safe_strcpy(out[count].order_id, txid);
-
-        // Parse order details
-        if (order.contains("descr")) {
-            auto& descr = order["descr"];
-            if (descr.contains("pair")) {
-                rest_helpers::safe_strcpy(out[count].symbol, descr["pair"].get<std::string>());
-            }
-            if (descr.contains("type")) {
-                rest_helpers::safe_strcpy(out[count].side, descr["type"].get<std::string>());
-            }
-            if (descr.contains("ordertype")) {
-                rest_helpers::safe_strcpy(out[count].type, descr["ordertype"].get<std::string>());
-            }
-            if (descr.contains("price")) {
-                std::string price_str = descr["price"].get<std::string>();
-                out[count].price = price_str.empty() ? 0.0 : std::stod(price_str);
-            }
-        }
-
-        // Volume and fill info
-        if (order.contains("vol")) {
-            std::string vol_str = order["vol"].get<std::string>();
-            out[count].size = vol_str.empty() ? 0.0 : std::stod(vol_str);
-        }
-        if (order.contains("vol_exec")) {
-            std::string exec_str = order["vol_exec"].get<std::string>();
-            out[count].filled = exec_str.empty() ? 0.0 : std::stod(exec_str);
-        }
-
-        // Status
-        if (order.contains("status")) {
-            rest_helpers::safe_strcpy(out[count].status, order["status"].get<std::string>());
-        } else {
-            rest_helpers::safe_strcpy(out[count].status, "open");
-        }
-
-        out[count].ts_local = tsc_cycles();
-        count++;
-    }
-
+    size_t count = ws_out_->copy_open_orders(out, max);
     *n = count;
-    log_event("kraken", "open_orders", "count=%zu", count);
+    if (count > 0 && (ws_reconcile_cancel_all_ || ws_reconcile_cancel_after_sec_ > 0)) {
+        if (!ws_reconcile_cancel_sent_.exchange(true, std::memory_order_relaxed)) {
+            if (ws_reconcile_cancel_all_) {
+                ws_out_->cancel_all_orders();
+                log_event("kraken", "ws_reconcile_cancel_all", "sent count=%zu", count);
+            } else if (ws_reconcile_cancel_after_sec_ > 0) {
+                ws_out_->cancel_all_orders_after_once(ws_reconcile_cancel_after_sec_);
+                log_event("kraken", "ws_reconcile_cancel_after",
+                          "sent timeout=%ds count=%zu",
+                          ws_reconcile_cancel_after_sec_, count);
+            }
+        }
+    }
     return 0;
 }
 

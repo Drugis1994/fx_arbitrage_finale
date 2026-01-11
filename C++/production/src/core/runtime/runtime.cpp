@@ -584,6 +584,7 @@ void runtime_engine_stats(const runtime_ctx *ctx, engine_stats_t *out) {
             out->result_ring_highwater = tmp.result_ring_highwater;
         out->venue_rejections += tmp.venue_rejections;
         out->stale_ticks_seen += tmp.stale_ticks_seen;
+        out->routes_checked += tmp.routes_checked;
     }
 }
 

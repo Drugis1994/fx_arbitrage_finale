@@ -206,6 +206,30 @@ inline std::string_view od_get_string(simdjson::ondemand::value& v) {
     return {};
 }
 
+// Get string from on-demand value (rvalue)
+[[gnu::always_inline]]
+inline std::string_view od_get_string(simdjson::ondemand::value&& v) {
+    auto s = v.get_string();
+    if (!s.error()) {
+        return s.value_unsafe();
+    }
+    return {};
+}
+
+// Get string from on-demand result
+[[gnu::always_inline]]
+inline std::string_view od_get_string(simdjson::simdjson_result<simdjson::ondemand::value> v) {
+    if (v.error()) {
+        return {};
+    }
+    auto val = v.value_unsafe();
+    auto s = val.get_string();
+    if (!s.error()) {
+        return s.value_unsafe();
+    }
+    return {};
+}
+
 // =============================================================================
 // Array Level Parsing Helpers
 // =============================================================================

@@ -28,6 +28,9 @@
   "ws_ping_interval_sec": 30,
   "stale_timeout_ms": 5000,
   "ingest_max_q": 65536,
+  "monitoring": {
+    "metrics_port": 9092
+  },
   "venues": [
     {
       "id": 1,

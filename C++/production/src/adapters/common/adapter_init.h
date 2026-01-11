@@ -41,8 +41,10 @@ void init_adapter_state(AdapterClass *adapter, const venue_config_t *cfg) {
     s.api_passphrase = cfg->api_passphrase ? cfg->api_passphrase : "";
     s.ed25519_private_key = cfg->ed25519_private_key ? cfg->ed25519_private_key : "";
     s.use_fix = cfg->use_fix != 0;
+    s.ws_compression = cfg->ws_compression != 0;
     s.ws_ping_sec = cfg->ws_ping_interval_sec > 0 ? cfg->ws_ping_interval_sec : params::network::DEFAULT_PING_SEC;
     s.depth_levels = cfg->depth_levels > 0 ? cfg->depth_levels : params::buffers::DEPTH_LEVELS;
+    s.order_expire_ms = cfg->order_expire_ms;
     s.rest_rate = cfg->rate_limit_per_sec > 0 ? cfg->rate_limit_per_sec : Traits::default_rate_limit;
     s.rest_burst = cfg->rate_limit_burst > 0 ? cfg->rate_limit_burst : Traits::default_rate_burst;
     s.conn_stats.msg_count_start.store(mono_ns_fast());

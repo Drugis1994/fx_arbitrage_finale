@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "core/config/params.h"
+
 namespace adapter {
 
 // =============================================================================
@@ -28,7 +30,7 @@ namespace detail {
 }
 
 /**
- * Generate a 16-char hex client order ID directly into buffer.
+ * Generate a hex client order ID directly into buffer.
  * Uses atomic counter - guaranteed unique, ~5ns.
  *
  * @param out Buffer of at least 17 bytes (16 chars + null)
@@ -36,12 +38,14 @@ namespace detail {
  */
 inline char* generate_client_order_id(char* out) {
     uint64_t id = detail::g_order_id_counter.fetch_add(1, std::memory_order_relaxed);
-    // Encode 64-bit counter as 16 hex chars
-    for (int i = 15; i >= 0; --i) {
-        out[i] = detail::kHexTable[id & 0xF];
+    constexpr size_t kLen = params::buffers::CLIENT_ORDER_ID_LEN;
+    // Encode 64-bit counter as hex, left-padded to kLen
+    for (size_t i = 0; i < kLen; ++i) {
+        size_t idx = kLen - 1 - i;
+        out[idx] = detail::kHexTable[id & 0xF];
         id >>= 4;
     }
-    out[16] = '\0';
+    out[kLen] = '\0';
     return out;
 }
 
@@ -52,7 +56,7 @@ inline char* generate_client_order_id(char* out) {
  * @param out Destination buffer (typically venue_fill_t.order_id, 64 bytes)
  * @param out_size Size of destination buffer
  * @param symbol Venue symbol (e.g., "BTCUSDT", "BTC-USDT")
- * @param client_id Client order ID (16 chars from generate_client_order_id)
+ * @param client_id Client order ID (params::buffers::CLIENT_ORDER_ID_LEN chars)
  * @return Length written (excluding null), or -1 on error (optional - primary effect is writing to buffer)
  */
 inline int format_cancel_id(char* out, size_t out_size,

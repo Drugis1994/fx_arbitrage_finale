@@ -2,6 +2,7 @@
 // Split from kraken_adapter.cpp for modularity
 
 #include "kraken_adapter.h"
+#include "kraken_nonce.h"
 #include "http/http_client.h"
 #include "parsing/fast_format.h"
 #include "parsing/json_helpers.h"
@@ -61,7 +62,10 @@ void KrakenAdapter::load_trading_fees() {
     }
     if (!rest_allow()) return;
 
-    uint64_t nonce = timer::wall_ms() * params::timing::US_PER_MS;
+    sleep_backoff();
+    sleep_adaptive();
+
+    uint64_t nonce = kraken_next_nonce();
     auto nonce_sv = fast_fmt::u64(nonce);
     std::string nonce_str(nonce_sv);
 
@@ -85,7 +89,8 @@ void KrakenAdapter::load_trading_fees() {
     auto headers = hb.to_vector();
 
     HttpResponse resp;
-    if (!http_helpers::check_http_result(http_post(url.c_str(), headers, postdata, resp), resp)) {
+    if (!http_helpers::check_http_result(http_post(url.c_str(), headers, postdata, resp), resp,
+                                         params::http::STATUS_OK, [this]{ backoff_on_429(); })) {
         log_event("kraken", "fees_failed", "status=%ld", resp.status);
         return;
     }
@@ -94,9 +99,14 @@ void KrakenAdapter::load_trading_fees() {
     if (!j) return;
 
     if (j->contains("error") && !(*j)["error"].empty()) {
-        log_event("kraken", "fees_error", "%s", (*j)["error"][0].get<std::string>().c_str());
+        std::string err = (*j)["error"][0].get<std::string>();
+        log_event("kraken", "fees_error", "%s", err.c_str());
+        if (err.find("Rate limit exceeded") != std::string::npos) {
+            backoff_on_429();
+        }
         return;
     }
+    on_rest_success();
     if (j->contains("result")) {
         auto& result = (*j)["result"];
         if (result.contains("fees")) {
@@ -132,12 +142,14 @@ void KrakenAdapter::load_trading_fees() {
 
 void KrakenAdapter::load_exchange_info(const std::vector<std::string>& symbols) {
     if (!rest_allow()) return;
+    sleep_backoff();
+    sleep_adaptive();
 
     // Build pair query string
     std::string pairs;
     for (const auto& sym : symbols) {
         if (!pairs.empty()) pairs += ",";
-        pairs += symbol_to_venue(sym);
+        pairs += sym_to_venue(sym, VENUE_KRAKEN);
     }
 
     std::string url = state_.rest_url + "/0/public/AssetPairs";
@@ -146,61 +158,89 @@ void KrakenAdapter::load_exchange_info(const std::vector<std::string>& symbols) 
     }
 
     HttpResponse resp;
-    if (!http_helpers::check_http_result(http_get(url.c_str(), {}, resp), resp)) {
+    if (!http_helpers::check_http_result(http_get(url.c_str(), {}, resp), resp,
+                                         params::http::STATUS_OK, [this]{ backoff_on_429(); })) {
         log_event("kraken", "exchange_info_failed", "status=%ld", resp.status);
         return;
     }
 
     auto j = json_helpers::try_parse_logged(resp.body, "kraken", "AssetPairs");
     if (!j || !j->contains("result")) return;
+    on_rest_success();
 
-    std::lock_guard<std::mutex> lock(state_.meta_mtx);
-    for (auto& [pair, info] : (*j)["result"].items()) {
-        // Skip alt name entries
-        if (info.contains("wsname") && info["wsname"].is_null()) continue;
+    size_t meta_count = 0;
+    {
+        std::lock_guard<std::mutex> lock(state_.meta_mtx);
+        for (auto& [pair, info] : (*j)["result"].items()) {
+            // Skip alt name entries
+            if (info.contains("wsname") && info["wsname"].is_null()) continue;
 
-        CommonState::InstrumentMeta m;
+            CommonState::InstrumentMeta m;
 
-        // Kraken uses "ordermin" for minimum order size
-        if (info.contains("ordermin")) {
-            m.min_qty = std::stod(info["ordermin"].get<std::string>());
+            // Kraken uses "ordermin" for minimum order size
+            if (info.contains("ordermin")) {
+                m.min_qty = std::stod(info["ordermin"].get<std::string>());
+            }
+
+            // Kraken uses pair_decimals for price precision, lot_decimals for qty precision
+            int price_dec = params::venues::kraken::DEFAULT_PRICE_DECIMALS;
+            int qty_dec = params::venues::kraken::DEFAULT_QTY_DECIMALS;
+            if (info.contains("pair_decimals")) {
+                price_dec = info["pair_decimals"].get<int>();
+            }
+            if (info.contains("lot_decimals")) {
+                qty_dec = info["lot_decimals"].get<int>();
+            }
+
+            // Calculate tick size from decimals
+            m.price_tick = 1.0;
+            for (int i = 0; i < price_dec; ++i) m.price_tick /= 10.0;
+
+            m.lot_step = 1.0;
+            for (int i = 0; i < qty_dec; ++i) m.lot_step /= 10.0;
+
+            // Kraken doesn't have explicit max_qty or min_notional in this endpoint
+            m.max_qty = params::risk::DEPTH_UNLIMITED_QTY;  // Large default
+            m.min_notional = 0.0;
+
+            std::string wsname;
+            if (info.contains("wsname") && info["wsname"].is_string()) {
+                wsname = info["wsname"].get<std::string>();
+            }
+            std::string altname;
+            if (info.contains("altname") && info["altname"].is_string()) {
+                altname = info["altname"].get<std::string>();
+            }
+
+            state_.meta[pair] = m;
+            if (!altname.empty()) {
+                state_.meta[altname] = m;
+            }
+            if (!wsname.empty()) {
+                state_.meta[wsname] = m;
+            }
+
+            // Push to risk controller
+            std::string canonical;
+            if (!wsname.empty()) {
+                canonical = symbol_from_venue(wsname);
+            }
+            if (canonical.empty() && !altname.empty()) {
+                canonical = sym_to_canonical(altname);
+            }
+            if (!canonical.empty()) {
+                symbol_limits_t lim = {
+                    .min_qty = m.min_qty, .max_qty = m.max_qty,
+                    .step_size = m.lot_step, .min_notional = m.min_notional,
+                    .price_precision = price_dec, .qty_precision = qty_dec
+                };
+                symbol_limits_register(state_.venue_id, canonical.c_str(), &lim);
+            }
         }
-
-        // Kraken uses pair_decimals for price precision, lot_decimals for qty precision
-        int price_dec = params::venues::kraken::DEFAULT_PRICE_DECIMALS;
-        int qty_dec = params::venues::kraken::DEFAULT_QTY_DECIMALS;
-        if (info.contains("pair_decimals")) {
-            price_dec = info["pair_decimals"].get<int>();
-        }
-        if (info.contains("lot_decimals")) {
-            qty_dec = info["lot_decimals"].get<int>();
-        }
-
-        // Calculate tick size from decimals
-        m.price_tick = 1.0;
-        for (int i = 0; i < price_dec; ++i) m.price_tick /= 10.0;
-
-        m.lot_step = 1.0;
-        for (int i = 0; i < qty_dec; ++i) m.lot_step /= 10.0;
-
-        // Kraken doesn't have explicit max_qty or min_notional in this endpoint
-        m.max_qty = params::risk::DEPTH_UNLIMITED_QTY;  // Large default
-        m.min_notional = 0.0;
-
-        state_.meta[pair] = m;
-
-        // Push to risk controller
-        std::string canonical = symbol_from_venue(pair);
-        if (!canonical.empty()) {
-            symbol_limits_t lim = {
-                .min_qty = m.min_qty, .max_qty = m.max_qty,
-                .step_size = m.lot_step, .min_notional = m.min_notional,
-                .price_precision = price_dec, .qty_precision = qty_dec
-            };
-            symbol_limits_register(state_.venue_id, canonical.c_str(), &lim);
-        }
+        meta_count = state_.meta.size();
     }
-    log_event("kraken", "metadata_loaded", "n=%zu", state_.meta.size());
+    state_.meta_sealed.store(true, std::memory_order_release);
+    log_event("kraken", "metadata_loaded", "n=%zu", meta_count);
 }
 
 // =============================================================================
@@ -213,8 +253,12 @@ int64_t KrakenAdapter::fetch_server_time_ms() {
     std::string url = state_.rest_url + "/0/public/Time";
     HttpResponse resp;
 
+    sleep_backoff();
+    sleep_adaptive();
+
     uint64_t t0 = timer::wall_ms();
-    if (!http_helpers::check_http_result(http_get(url.c_str(), {}, resp), resp)) {
+    if (!http_helpers::check_http_result(http_get(url.c_str(), {}, resp), resp,
+                                         params::http::STATUS_OK, [this]{ backoff_on_429(); })) {
         log_event("kraken", "time_sync_failed", "status=%ld", resp.status);
         return 0;
     }
@@ -224,6 +268,7 @@ int64_t KrakenAdapter::fetch_server_time_ms() {
     if (j && j->contains("result") && (*j)["result"].contains("unixtime")) {
         int64_t server_sec = (*j)["result"]["unixtime"].get<int64_t>();
         // Return server time adjusted for half RTT
+        on_rest_success();
         return server_sec * params::timing::MS_PER_SEC + (int64_t)(t1 - t0) / 2;
     }
     return 0;

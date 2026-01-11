@@ -15,3 +15,6 @@ C++/CMakeCache.txt
 C++/data/replay*/
 C++/data/ticks.csv
 C++/experiments/
+
+# Logs
+*.log

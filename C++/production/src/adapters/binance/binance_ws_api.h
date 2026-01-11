@@ -19,12 +19,15 @@
  *   });
  */
 
-#include <string>
-#include <functional>
+#include <array>
 #include <atomic>
-#include <mutex>
-#include <unordered_map>
+#include <functional>
+#include <limits>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 #include <boost/asio/io_context.hpp>
 #include "../adapters/common/auth/ed25519_sign.h"
@@ -95,7 +98,25 @@ private:
     void on_message(std::string_view msg);
     void on_error(std::string_view err);
     std::string sign_request(const std::string& params, uint64_t timestamp);
-    std::string generate_request_id();
+
+    // Request tracking for response matching
+    struct PendingRequest {
+        OrderCallback callback;
+        uint64_t send_time_us{0};
+    };
+
+    struct RequestId {
+        uint64_t seq{0};
+        char buf[params::buffers::WS_CLIENT_ORDER_ID_SIZE]{};
+        size_t len{0};
+        const char* c_str() const { return buf; }
+        std::string_view view() const { return std::string_view(buf, len); }
+    };
+
+    RequestId next_request_id();
+    bool add_pending(uint64_t seq, PendingRequest&& req);
+    bool take_pending(uint64_t seq, PendingRequest& out);
+    void drop_pending(uint64_t seq);
     void send_request(const std::string& method,
                      const std::string& params_json,
                      bool needs_signature,
@@ -112,13 +133,17 @@ private:
     std::atomic<bool> connected_{false};
     int venue_id_{-1};
 
-    // Request tracking for response matching
-    struct PendingRequest {
-        OrderCallback callback;
-        uint64_t send_time_us;
+    static constexpr size_t kPendingRingSize = 4096;
+    static constexpr uint64_t kPendingRingMask = kPendingRingSize - 1;
+    static constexpr uint64_t kPendingSlotBusy = std::numeric_limits<uint64_t>::max();
+    static_assert((kPendingRingSize & (kPendingRingSize - 1)) == 0, "Pending ring must be pow2");
+
+    struct PendingSlot {
+        std::atomic<uint64_t> seq{0};
+        PendingRequest req{};
     };
-    std::unordered_map<std::string, PendingRequest> pending_requests_;
-    std::mutex pending_mtx_;
+
+    std::array<PendingSlot, kPendingRingSize> pending_ring_{};
 
     // Request ID counter
     std::atomic<uint64_t> request_id_{1};

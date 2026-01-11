@@ -271,10 +271,13 @@ typedef struct venue_config_t {
     const char *api_passphrase;    // Coinbase only
     const char *ed25519_private_key;  // Binance Ed25519 signing (faster than HMAC)
     int use_fix;                      // Use FIX API for order execution (Binance only)
+    int single_ws;                   // Use a single WS connection for market+user (Coinbase)
+    int ws_compression;              // permessage-deflate (0/1)
     int ws_ping_interval_sec;
     int reconnect_delay_ms;
     int max_reconnect_attempts;    // 0 = infinite
     int depth_levels;              // order book depth
+    int order_expire_ms;           // request expiry time (ms) where supported
     int rate_limit_per_sec;
     int rate_limit_burst;
 
@@ -286,6 +289,7 @@ typedef struct venue_config_t {
 
 // Create venue streams (returns NULL on failure)
 venue_stream_t *binance_stream_create(const venue_config_t *cfg);
+venue_stream_t *binance_sbe_stream_create(const venue_config_t *cfg);
 venue_stream_t *kraken_stream_create(const venue_config_t *cfg);
 venue_stream_t *coinbase_stream_create(const venue_config_t *cfg);
 venue_stream_t *bybit_stream_create(const venue_config_t *cfg);

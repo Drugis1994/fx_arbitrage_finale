@@ -19,12 +19,14 @@
 
 static inline uint64_t read_tsc(void) {
     uint32_t lo, hi;
-    // RDTSCP: Read TSC and processor ID (serializing)
+    // RDTSCP: Read TSC and processor ID (serializing) with fences to prevent reordering
     __asm__ __volatile__ (
-        "rdtscp"
+        "lfence\n\t"
+        "rdtscp\n\t"
+        "lfence\n\t"
         : "=a"(lo), "=d"(hi)
         :
-        : "rcx"  // RDTSCP also writes to ECX (processor ID)
+        : "rcx", "memory"  // RDTSCP also writes to ECX (processor ID)
     );
     return ((uint64_t)hi << 32) | lo;
 }
@@ -34,7 +36,7 @@ static inline uint64_t read_tsc(void) {
 
 static inline uint64_t read_tsc(void) {
     uint64_t val;
-    __asm__ __volatile__ ("mrs %0, cntvct_el0" : "=r"(val));
+    __asm__ __volatile__ ("isb\n\tmrs %0, cntvct_el0" : "=r"(val) :: "memory");
     return val;
 }
 
@@ -79,11 +81,11 @@ static uint64_t wallclock_ns(void) {
 
 // Calibrate TSC frequency against wall clock
 static int calibrate_tsc_frequency(void) {
-    // Calibrate over 100ms for accuracy
+    // Calibrate over >=200ms for accuracy
     const uint64_t calibration_ns = params::timing::TSC_CALIBRATION_NS;
 
-    uint64_t tsc_start = read_tsc();
     uint64_t wall_start = wallclock_ns();
+    uint64_t tsc_start = read_tsc();
 
     // Busy-wait for calibration period
     uint64_t wall_now;
@@ -117,15 +119,23 @@ static int calibrate_tsc_frequency(void) {
 // Measure tsc_now() overhead
 static void measure_overhead(void) {
     const int iterations = params::tuning::TSC_OVERHEAD_ITERATIONS;
-    uint64_t start = read_tsc();
+    const int trials = 8;
+    uint64_t best = UINT64_MAX;
 
-    for (int i = 0; i < iterations; i++) {
-        __asm__ __volatile__ ("" ::: "memory");  // Prevent optimization
-        (void)read_tsc();
+    for (int t = 0; t < trials; ++t) {
+        uint64_t start = read_tsc();
+        for (int i = 0; i < iterations; i++) {
+            __asm__ __volatile__ ("" ::: "memory");  // Prevent optimization
+            (void)read_tsc();
+        }
+        uint64_t end = read_tsc();
+        uint64_t avg = (end - start) / iterations;
+        if (avg < best) {
+            best = avg;
+        }
     }
 
-    uint64_t end = read_tsc();
-    g_tsc.overhead_cycles = (end - start) / iterations;
+    g_tsc.overhead_cycles = (best == UINT64_MAX) ? 0 : best;
 }
 
 // ============================================================================
@@ -152,9 +162,13 @@ int tsc_init(void) {
     printf("TSC initialized:\n");
     printf("  Frequency: %.2f GHz\n",
            g_tsc.frequency_hz / static_cast<double>(params::timing::NS_PER_SEC));
-    printf("  Overhead: %llu cycles (~%.1f ns)\n",
-           g_tsc.overhead_cycles,
-           g_tsc.overhead_cycles * g_tsc.ns_per_cycle);
+    if (g_tsc.overhead_cycles == 0) {
+        printf("  Overhead: INVALID (0 cycles)\n");
+    } else {
+        printf("  Overhead: %llu cycles (~%.1f ns)\n",
+               g_tsc.overhead_cycles,
+               g_tsc.overhead_cycles * g_tsc.ns_per_cycle);
+    }
 
     return 0;
 }

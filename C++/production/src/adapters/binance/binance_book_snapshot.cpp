@@ -9,6 +9,8 @@
 #include "utils/logger.h"
 #include "utils/timer.h"
 
+#include <utility>
+
 using namespace simdjson;
 
 namespace adapter {
@@ -140,20 +142,13 @@ void BinanceAdapter::fetch_book_snapshot(const std::string& bn_sym) {
                 }
             }
 #else
-            // flat_map: direct price insertion
-            for (const auto& lvl : bids) {
-                if (lvl.qty > 0.0) {
-                    back.set_bid(lvl.price, lvl.qty);
-                    n_bids++;
-                }
-            }
-
-            for (const auto& lvl : asks) {
-                if (lvl.qty > 0.0) {
-                    back.set_ask(lvl.price, lvl.qty);
-                    n_asks++;
-                }
-            }
+            // SoA fast path: Binance snapshot levels are sorted (bids desc, asks asc).
+            auto parse_level = [](const PxLevel& lvl) {
+                return std::pair<double, double>{lvl.price, lvl.qty};
+            };
+            back.load_sorted_snapshot(bids, asks, parse_level);
+            n_bids = static_cast<size_t>(back.bid_count);
+            n_asks = static_cast<size_t>(back.ask_count);
 #endif
 
             snap_ready = n_bids > 0 && n_asks > 0;

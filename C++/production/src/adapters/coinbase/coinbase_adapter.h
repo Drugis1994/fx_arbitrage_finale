@@ -7,11 +7,14 @@
 #include "venue/venue_symbol_normalizer.h"
 #include <openssl/evp.h>
 #include <boost/asio/steady_timer.hpp>
+#include <array>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <limits>
 #include <mutex>
+#include <string_view>
 #include <thread>
-#include <unordered_map>
 
 namespace adapter {
 
@@ -28,6 +31,7 @@ public:
     void init_extra_state(const venue_config_t* cfg);
     void configure_ws_client(WsClientAsync& client);
     int connect_impl(const char** symbols, size_t n_symbols, int channels);
+    void on_ws_connected();
     void on_disconnect();
 
     // REST trading
@@ -58,6 +62,7 @@ private:
 
     // CDP JWT creation
     std::string create_jwt(const std::string& method, const std::string& path);
+    std::string create_ws_jwt();
 
     // Message handlers
     void start_user_ws(const std::vector<std::string>& symbols);
@@ -67,6 +72,14 @@ private:
     void stop_rest_order_worker();
     void rest_order_worker();
     void update_pending_async_order(const OrderEvent& ev, double leaves_qty);
+    void reset_md_sequence_state();
+    bool check_md_sequence(int32_t instrument_id, int64_t seq,
+                           std::string_view product_id,
+                           std::string_view channel,
+                           bool is_snapshot);
+    void request_level2_resync(std::string_view product_id);
+    bool md_gap_active(int32_t instrument_id) const noexcept;
+    void clear_md_gap(int32_t instrument_id) noexcept;
 
     std::string ws_user_url_;
     std::shared_ptr<WsClientAsync> user_ws_client_;
@@ -96,10 +109,10 @@ private:
         async_order_t* order{nullptr};
         on_async_order_cb callback{nullptr};
         void* user{nullptr};
-        std::string client_order_id;
-        std::string venue_order_id;
-        std::string symbol;
-        std::string side;
+        char client_order_id[params::buffers::WS_CLIENT_ORDER_ID_SIZE]{};
+        char venue_order_id[params::buffers::WS_ORDER_ID_SIZE]{};
+        char symbol[params::buffers::WS_SYMBOL_SIZE]{};
+        char side[params::buffers::WS_SIDE_SIZE]{};
         double ref_price{0.0};
         double qty{0.0};
         uint64_t deadline_ns{0};
@@ -124,13 +137,51 @@ private:
     std::thread rest_order_thread_;
     std::atomic<bool> rest_order_running_{false};
 
-    // Sequence tracking for gap detection
-    std::mutex seq_mtx_;
-    std::unordered_map<std::string, int64_t> seq_last_;
-    bool check_sequence(std::string_view channel, int64_t seq);
+    // Per-product sequence tracking (hot path, no locks)
+    std::vector<int64_t> md_seq_last_;
+    std::vector<uint8_t> md_seq_gap_;
+
+    struct RequestId {
+        uint64_t seq{0};
+        char buf[params::buffers::WS_CLIENT_ORDER_ID_SIZE]{};
+        size_t len{0};
+        const char* c_str() const { return buf; }
+        std::string_view view() const { return std::string_view(buf, len); }
+    };
+
+    static constexpr size_t kPendingRingSize = 4096;
+    static constexpr uint64_t kPendingRingMask = kPendingRingSize - 1;
+    static_assert((kPendingRingSize & (kPendingRingSize - 1)) == 0, "Pending ring must be pow2");
+
+    struct PendingSlot {
+        uint64_t seq{0};
+        PendingAsyncOrder order{};
+    };
+
+    static constexpr size_t kVenueIndexSize = 8192;
+    static constexpr uint64_t kVenueIndexMask = kVenueIndexSize - 1;
+    static constexpr uint64_t kVenueIndexTombstone = std::numeric_limits<uint64_t>::max();
+    static_assert((kVenueIndexSize & (kVenueIndexSize - 1)) == 0, "Venue index must be pow2");
+
+    struct VenueIndexEntry {
+        uint64_t seq{0};
+        uint64_t hash{0};
+        uint16_t key_len{0};
+        char key[params::buffers::WS_ORDER_ID_SIZE]{};
+    };
+
+    RequestId next_request_id();
+    bool add_pending(uint64_t seq, PendingAsyncOrder&& order);
+    PendingSlot* find_pending_slot(uint64_t seq);
+    bool remove_pending(uint64_t seq, PendingAsyncOrder& out);
+    bool venue_index_insert(std::string_view key, uint64_t seq);
+    bool venue_index_find(std::string_view key, uint64_t& seq_out) const;
+    void venue_index_erase(std::string_view key);
 
     std::mutex pending_orders_mtx_;
-    std::unordered_map<std::string, PendingAsyncOrder> pending_orders_;
+    std::array<PendingSlot, kPendingRingSize> pending_ring_{};
+    std::array<VenueIndexEntry, kVenueIndexSize> venue_index_{};
+    std::atomic<uint64_t> pending_request_id_{1};
     uint64_t pending_order_timeout_ns_{params::timing::ORDER_TIMEOUT_NS};
 };
 

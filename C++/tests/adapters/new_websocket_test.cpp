@@ -1,7 +1,7 @@
 // new_websocket_test.cpp - Test new websocket files in adapters/ folder
-// Tests BinanceWsInput, CoinbaseWsIn, OkxWsIn for connections and instrument loading
+// Tests CoinbaseWsIn, OkxWsIn for connections and instrument loading
 //
-// Usage: ./new_websocket_test [binance|coinbase|okx|all] [duration_sec]
+// Usage: ./new_websocket_test [coinbase|okx|all] [duration_sec]
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/executor_work_guard.hpp>
@@ -16,9 +16,6 @@
 #include <signal.h>
 #include <vector>
 #include <string>
-
-// New websocket files
-#include "../adapters/binance/binance_ws_input.h"
 
 // For Coinbase/OKX we need adapters (WsIn classes are static handlers)
 #include "../adapters/coinbase/coinbase_adapter.h"
@@ -43,142 +40,7 @@ static void signal_handler(int sig) {
 }
 
 // ============================================================================
-// Test 1: BinanceWsInput (standalone new websocket class)
-// ============================================================================
-static int test_binance_ws_input(int duration_sec) {
-    fprintf(stderr, "\n========================================\n");
-    fprintf(stderr, "Testing: BinanceWsInput (new WS class)\n");
-    fprintf(stderr, "========================================\n");
-
-    boost::asio::io_context ioc;
-    auto work = boost::asio::make_work_guard(ioc);
-
-    BinanceWsInput ws_input(ioc);
-
-    // Configure
-    BinanceWsInputConfig cfg;
-    cfg.venue_id = 1;
-    cfg.ws_url = "wss://stream.binance.com:9443";
-    cfg.ping_interval_sec = 30;
-    cfg.depth_levels = 10;
-    ws_input.set_config(cfg);
-
-    // Set callbacks
-    ws_input.on_quote([](const venue_quote_t& q) {
-        g_quote_count.fetch_add(1, std::memory_order_relaxed);
-        g_last_msg_ns.store(ticks_now_ns(), std::memory_order_relaxed);
-
-        static int printed = 0;
-        if (printed < 3) {
-            fprintf(stderr, "  [Binance] Quote: %s bid=%.2f ask=%.2f\n",
-                    q.symbol, q.bid, q.ask);
-            printed++;
-        }
-    });
-
-    ws_input.on_trade([](const venue_trade_t& t) {
-        g_trade_count.fetch_add(1, std::memory_order_relaxed);
-        g_last_msg_ns.store(ticks_now_ns(), std::memory_order_relaxed);
-
-        static int printed = 0;
-        if (printed < 3) {
-            fprintf(stderr, "  [Binance] Trade: %s price=%.2f size=%.6f\n",
-                    t.symbol, t.price, t.size);
-            printed++;
-        }
-    });
-
-    ws_input.on_depth([](const venue_depth_t& d) {
-        (void)d;
-        g_depth_count.fetch_add(1, std::memory_order_relaxed);
-        g_last_msg_ns.store(ticks_now_ns(), std::memory_order_relaxed);
-    });
-
-    ws_input.on_status([](int venue_id, venue_conn_status_t status) {
-        const char* s = "?";
-        switch (status) {
-            case VENUE_DISCONNECTED: s = "DISCONNECTED"; break;
-            case VENUE_CONNECTING: s = "CONNECTING"; break;
-            case VENUE_CONNECTED: s = "CONNECTED"; break;
-            case VENUE_RECONNECTING: s = "RECONNECTING"; break;
-            case VENUE_ERROR: s = "ERROR"; break;
-        }
-        fprintf(stderr, "  [Binance] Status: venue=%d %s\n", venue_id, s);
-    });
-
-    ws_input.on_error([](int venue_id, const char* msg) {
-        fprintf(stderr, "  [Binance] Error: venue=%d %s\n", venue_id, msg);
-    });
-
-    // Test symbols
-    std::vector<std::string> symbols = {"BTCUSDT", "ETHUSDT", "SOLUSDT"};
-
-    fprintf(stderr, "Symbols: ");
-    for (const auto& s : symbols) fprintf(stderr, "%s ", s.c_str());
-    fprintf(stderr, "\n");
-
-    // Start IO thread
-    std::thread io_thread([&ioc]() {
-        fprintf(stderr, "  IO thread started\n");
-        ioc.run();
-        fprintf(stderr, "  IO thread stopped\n");
-    });
-
-    // Connect with quotes and trades
-    fprintf(stderr, "Connecting...\n");
-    int channels = CHANNEL_QUOTES | CHANNEL_TRADES;
-    if (!ws_input.connect(symbols, channels)) {
-        fprintf(stderr, "  Failed to connect!\n");
-        work.reset();
-        ioc.stop();
-        io_thread.join();
-        return 1;
-    }
-
-    // Wait for data
-    auto start = std::chrono::steady_clock::now();
-    while (!g_shutdown.load(std::memory_order_relaxed)) {
-        auto elapsed = std::chrono::steady_clock::now() - start;
-        int secs = std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
-        if (secs >= duration_sec) break;
-
-        // Print progress every 5 seconds
-        if (secs > 0 && secs % 5 == 0) {
-            static int last_print = 0;
-            if (secs != last_print) {
-                fprintf(stderr, "  [%ds] quotes=%llu trades=%llu depth=%llu msg/s=%.1f\n",
-                        secs,
-                        (unsigned long long)g_quote_count.load(),
-                        (unsigned long long)g_trade_count.load(),
-                        (unsigned long long)g_depth_count.load(),
-                        ws_input.messages_per_sec());
-                last_print = secs;
-            }
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-
-    // Cleanup
-    fprintf(stderr, "Disconnecting...\n");
-    ws_input.disconnect();
-    work.reset();
-    ioc.stop();
-    io_thread.join();
-
-    // Results
-    uint64_t total = g_quote_count.load() + g_trade_count.load() + g_depth_count.load();
-    fprintf(stderr, "\n--- BinanceWsInput Results ---\n");
-    fprintf(stderr, "  Quotes: %llu\n", (unsigned long long)g_quote_count.load());
-    fprintf(stderr, "  Trades: %llu\n", (unsigned long long)g_trade_count.load());
-    fprintf(stderr, "  Depth:  %llu\n", (unsigned long long)g_depth_count.load());
-    fprintf(stderr, "  Total:  %llu\n", (unsigned long long)total);
-    fprintf(stderr, "  Status: %s\n", total > 0 ? "PASS" : "FAIL");
-
-    return (total > 0) ? 0 : 1;
-}
-
-// ============================================================================
-// Test 2: Coinbase via adapter (CoinbaseWsIn is a static handler)
+// Test 1: Coinbase via adapter (CoinbaseWsIn is a static handler)
 // ============================================================================
 static int test_coinbase_ws(int duration_sec) {
     fprintf(stderr, "\n========================================\n");
@@ -304,7 +166,7 @@ static int test_coinbase_ws(int duration_sec) {
 }
 
 // ============================================================================
-// Test 3: OKX via adapter (OkxWsIn is a static handler)
+// Test 2: OKX via adapter (OkxWsIn is a static handler)
 // ============================================================================
 static int test_okx_ws(int duration_sec) {
     fprintf(stderr, "\n========================================\n");
@@ -464,10 +326,6 @@ int main(int argc, char* argv[]) {
     fprintf(stderr, "================================================\n");
 
     int result = 0;
-
-    if (strcmp(exchange, "binance") == 0 || strcmp(exchange, "all") == 0) {
-        result |= test_binance_ws_input(duration_sec);
-    }
 
     if (strcmp(exchange, "coinbase") == 0 || strcmp(exchange, "all") == 0) {
         // Reset for next test

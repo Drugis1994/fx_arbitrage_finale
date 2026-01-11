@@ -2,9 +2,12 @@
 #include "utils/timer.h"
 #include "utils/logger.h"
 #include "core/config/params.h"
+#include "core/utils/ws_message_context.h"
 #include <regex>
 #include <random>
 #include <thread>
+#include <cstdlib>
+#include <cstring>
 
 static int bounded_backoff_ms(int attempt, int min_ms, int max_ms) {
     int base = min_ms * (1 << std::min(attempt, params::network::BACKOFF_EXPONENT_MAX));
@@ -13,6 +16,14 @@ static int bounded_backoff_ms(int attempt, int min_ms, int max_ms) {
     std::uniform_real_distribution<double> dist(params::network::BACKOFF_JITTER_MIN,
                                                  params::network::BACKOFF_JITTER_MAX);
     return (int)(base * dist(rng));
+}
+
+static bool ws_verbose_enabled() {
+    static int enabled = []() {
+        const char* env = std::getenv("VERBOSE_WS");
+        return (env && *env && *env != '0') ? 1 : 0;
+    }();
+    return enabled != 0;
 }
 
 WsClientAsync::WsClientAsync(boost::asio::io_context& ioc,
@@ -49,6 +60,11 @@ WsClientAsync::WsClientAsync(boost::asio::io_context& ioc,
 
     // HFT: Pre-allocate read buffer to avoid hot-path reallocation
     buffer_.reserve(params::buffers::WS_READ_BUFFER);
+
+    uint64_t mask = (kSendPoolSlots == 64)
+        ? ~0ULL
+        : ((1ULL << kSendPoolSlots) - 1ULL);
+    send_pool_free_mask_.store(mask, std::memory_order_relaxed);
 }
 
 WsClientAsync::~WsClientAsync() {
@@ -88,7 +104,7 @@ void WsClientAsync::stop() {
         }
 
         // Clear write state on strand
-        self->write_queue_.clear();
+        self->clear_write_queue();
         self->write_in_flight_ = false;
     });
 }
@@ -428,10 +444,12 @@ void WsClientAsync::do_read() {
             sock_open = boost::beast::get_lowest_layer(*ws_plain_).socket().is_open();
         }
     }
-    fprintf(stderr,
-            "ws_async pre_read venue=%d ssl=%d ws_open=%d sock_open=%d running=%d\n",
-            venue_id_, (int)is_ssl, (int)ws_open, (int)sock_open,
-            (int)running_.load(std::memory_order_relaxed));
+    if (ws_verbose_enabled()) {
+        fprintf(stderr,
+                "ws_async pre_read venue=%d ssl=%d ws_open=%d sock_open=%d running=%d\n",
+                venue_id_, (int)is_ssl, (int)ws_open, (int)sock_open,
+                (int)running_.load(std::memory_order_relaxed));
+    }
 
     if (use_ssl_) {
         // No timeout on async read - let it wait indefinitely
@@ -475,9 +493,11 @@ void WsClientAsync::on_read(boost::beast::error_code ec, std::size_t bytes_trans
         }
     }
     const char* opcode = have_ws ? (got_text ? "text" : "binary") : "unknown";
-    fprintf(stderr,
-            "ws_async read_meta venue=%d opcode=%s fin=%d payload_size=%zu close_code=%d\n",
-            venue_id_, opcode, fin, bytes_transferred, close_code);
+    if (ws_verbose_enabled()) {
+        fprintf(stderr,
+                "ws_async read_meta venue=%d opcode=%s fin=%d payload_size=%zu close_code=%d\n",
+                venue_id_, opcode, fin, bytes_transferred, close_code);
+    }
 
     // DIAGNOSTIC: Log WebSocket errors (temporary for debugging)
     if (ec == boost::beast::websocket::error::closed) [[unlikely]] {
@@ -515,13 +535,21 @@ void WsClientAsync::on_read(boost::beast::error_code ec, std::size_t bytes_trans
     // WARNING: Only valid during this callback!
     if (on_msg_) {
         try {
+            const uint8_t ws_opcode = got_text ? 0x1 : 0x2;
+            // Earliest user-space receive timestamp for this message (TSC cycles).
+            ws_context::set_message_context(tsc_cycles(), ws_opcode);
             auto data = buffer_.data();
             std::string_view sv(static_cast<const char*>(data.data()), data.size());
             on_msg_(sv);
+            ws_context::clear_message_context();
         } catch (const std::exception& e) {
-            log_warn("ws_async", "on_msg_exception", "%s", e.what());
+            log_warn("ws_async", "on_msg_exception", "venue=%d host=%s err=%s",
+                     venue_id_, host_.c_str(), e.what());
+            ws_context::clear_message_context();
         } catch (...) {
-            log_warn("ws_async", "on_msg_exception", "unknown");
+            log_warn("ws_async", "on_msg_exception", "venue=%d host=%s err=unknown",
+                     venue_id_, host_.c_str());
+            ws_context::clear_message_context();
         }
     }
 
@@ -604,7 +632,7 @@ void WsClientAsync::schedule_reconnect() {
     ws_plain_.reset();
     buffer_.consume(buffer_.size());
     sub_delay_timer_.cancel();
-    write_queue_.clear();
+    clear_write_queue();
     write_in_flight_ = false;
 
     int sleep_ms = bounded_backoff_ms(retry_count_++, backoff_min_ms_, backoff_max_ms_);
@@ -668,6 +696,51 @@ void WsClientAsync::send_async(std::string msg, SendCb on_done) {
     });
 }
 
+bool WsClientAsync::send_view(std::string_view msg, SendCb on_done) {
+    if (!running_.load(std::memory_order_relaxed)) {
+        if (on_done) on_done(false);
+        return false;
+    }
+    if (msg.empty()) {
+        if (on_done) on_done(false);
+        return false;
+    }
+
+    if (msg.size() > kSendPoolBufSize) {
+        if (on_done) {
+            send_async(std::string(msg), std::move(on_done));
+            return true;
+        }
+        return send(std::string(msg));
+    }
+
+    int slot = acquire_pool_slot();
+    if (slot < 0) {
+        if (on_done) {
+            send_async(std::string(msg), std::move(on_done));
+            return true;
+        }
+        return send(std::string(msg));
+    }
+
+    std::memcpy(send_pool_[static_cast<size_t>(slot)].data, msg.data(), msg.size());
+    const uint16_t len = static_cast<uint16_t>(msg.size());
+
+    boost::asio::post(strand_, [self = shared_from_this(),
+                                slot = static_cast<uint16_t>(slot),
+                                len,
+                                on_done = std::move(on_done)]() mutable {
+        WriteCb cb;
+        if (on_done) {
+            cb = [on_done](boost::beast::error_code ec) {
+                on_done(!ec);
+            };
+        }
+        self->enqueue_write_pool(slot, len, std::move(cb));
+    });
+    return true;
+}
+
 void WsClientAsync::do_send(const std::string& msg, SendCb on_done) {
     WriteCb cb;
     if (on_done) {
@@ -683,7 +756,25 @@ void WsClientAsync::enqueue_write(const std::string& msg, WriteCb cb) {
         if (cb) cb(boost::asio::error::operation_aborted);
         return;
     }
-    write_queue_.push_back(WriteReq{msg, cb});
+    WriteReq req;
+    req.cb = std::move(cb);
+    req.msg = msg;
+    write_queue_.push_back(std::move(req));
+    start_next_write();
+}
+
+void WsClientAsync::enqueue_write_pool(uint16_t slot, uint16_t len, WriteCb cb) {
+    if (len == 0) {
+        release_pool_slot(slot);
+        if (cb) cb(boost::asio::error::operation_aborted);
+        return;
+    }
+    WriteReq req;
+    req.cb = std::move(cb);
+    req.pool_slot = slot;
+    req.pool_len = len;
+    req.from_pool = true;
+    write_queue_.push_back(std::move(req));
     start_next_write();
 }
 
@@ -693,6 +784,10 @@ void WsClientAsync::start_next_write() {
 
     write_in_flight_ = true;
     const auto& req = write_queue_.front();
+    in_flight_from_pool_ = req.from_pool;
+    if (req.from_pool) {
+        in_flight_pool_slot_ = req.pool_slot;
+    }
     auto cb = req.cb;
 
     auto handler = [self = shared_from_this(), cb](boost::beast::error_code ec, std::size_t) {
@@ -701,9 +796,19 @@ void WsClientAsync::start_next_write() {
     };
 
     if (use_ssl_ && ws_ssl_) {
-        ws_ssl_->async_write(boost::asio::buffer(req.msg), handler);
+        if (req.from_pool) {
+            ws_ssl_->async_write(
+                boost::asio::buffer(send_pool_[req.pool_slot].data, req.pool_len), handler);
+        } else {
+            ws_ssl_->async_write(boost::asio::buffer(req.msg), handler);
+        }
     } else if (ws_plain_) {
-        ws_plain_->async_write(boost::asio::buffer(req.msg), handler);
+        if (req.from_pool) {
+            ws_plain_->async_write(
+                boost::asio::buffer(send_pool_[req.pool_slot].data, req.pool_len), handler);
+        } else {
+            ws_plain_->async_write(boost::asio::buffer(req.msg), handler);
+        }
     } else {
         handler(boost::asio::error::operation_aborted, 0);
     }
@@ -711,15 +816,53 @@ void WsClientAsync::start_next_write() {
 
 void WsClientAsync::on_write_complete(boost::beast::error_code ec) {
     write_in_flight_ = false;
-    if (!write_queue_.empty())
+    if (in_flight_from_pool_) {
+        release_pool_slot(in_flight_pool_slot_);
+        in_flight_from_pool_ = false;
+    }
+    if (!write_queue_.empty()) {
         write_queue_.pop_front();
+    }
 
     if (ec) [[unlikely]] {
-        write_queue_.clear();
+        clear_write_queue();
         handle_error("write", ec);
         return;
     }
 
     if (!write_queue_.empty())
         start_next_write();
+}
+
+void WsClientAsync::clear_write_queue() {
+    bool skip_first = write_in_flight_;
+    for (auto& req : write_queue_) {
+        if (skip_first) {
+            skip_first = false;
+            continue;
+        }
+        if (req.from_pool) {
+            release_pool_slot(req.pool_slot);
+        }
+    }
+    write_queue_.clear();
+}
+
+int WsClientAsync::acquire_pool_slot() noexcept {
+    uint64_t mask = send_pool_free_mask_.load(std::memory_order_acquire);
+    while (mask != 0) {
+        int slot = __builtin_ctzll(mask);
+        uint64_t bit = 1ULL << static_cast<uint64_t>(slot);
+        uint64_t new_mask = mask & ~bit;
+        if (send_pool_free_mask_.compare_exchange_weak(mask, new_mask,
+                                                       std::memory_order_acquire,
+                                                       std::memory_order_relaxed)) {
+            return slot;
+        }
+    }
+    return -1;
+}
+
+void WsClientAsync::release_pool_slot(uint16_t slot) noexcept {
+    send_pool_free_mask_.fetch_or(1ULL << slot, std::memory_order_release);
 }

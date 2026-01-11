@@ -54,11 +54,11 @@ private:
     // Pre-keyed HMAC signer for base64 output (~130ns vs ~1.7μs)
     mutable auth::HmacSha256SignerB64 hmac_signer_;
 
-    std::string iso_timestamp(int64_t ms = -1);
-    std::string sign_request(const std::string& timestamp, const std::string& method,
-                             const std::string& path, const std::string& body = "");
-    std::vector<std::string> auth_headers(const std::string& method, const std::string& path,
-                                          const std::string& body = "");
+    std::string_view iso_timestamp(int64_t ms = -1);
+    std::string_view sign_request(std::string_view timestamp, std::string_view method,
+                                  std::string_view path, std::string_view body = {});
+    std::vector<std::string> auth_headers(std::string_view method, std::string_view path,
+                                          std::string_view body = {});
 
     // WebSocket Order API for low-latency order execution (CRTP-based)
     std::unique_ptr<ws::OkxWsOutput> ws_out_;
@@ -85,6 +85,14 @@ private:
 
     // REST order execution with prebuilt template (~200ns faster per order)
     int place_market_prebuilt(OkxPrebuiltOrder* order, double qty, venue_fill_t* out);
+
+    void handle_subscribe_error(std::string_view channel, std::string_view inst_id);
+    void record_app_pong();
+    int order_expire_ms() const;
+
+    std::atomic<uint64_t> last_app_pong_ns_{0};
+    std::atomic<uint64_t> last_app_ping_ns_{0};
+    std::atomic<bool> depth_l2_tbt_disabled_{false};
 };
 
 template<>

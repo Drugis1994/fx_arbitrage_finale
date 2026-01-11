@@ -81,23 +81,12 @@ using namespace simdjson;
 }
 
 /**
- * Round a quantity to the nearest step size.
- *
- * Example:
- *   round_to_step(0.12345, 0.001) -> 0.123
- */
-[[nodiscard]] inline double round_to_step(double value, double step) {
-    if (step <= 0.0) return value;
-    return std::round(value / step) * step;
-}
-
-/**
  * Floor a quantity to the nearest step size (always round down).
  *
  * Example:
  *   floor_to_step(0.12345, 0.001) -> 0.123
  */
-[[nodiscard]] inline double floor_to_step(double value, double step) {
+[[nodiscard]] inline double floor_to_step(double value, double step) noexcept {
     if (step <= 0.0) return value;
     return std::floor(value / step) * step;
 }

@@ -11,6 +11,7 @@
 #include "inventory_ledger.h"
 #include "health/health_check.h"
 #include "health/metrics.h"
+#include "core/utils/ws_message_context.h"
 #include "pair_arb/pair_eval.h"  // T3 Fast Path: pair_arb_cache_on_tick
 #include "trading/bot/tri_audit.h"
 #include <cstdio>
@@ -65,8 +66,29 @@ strategies::pair_arb::PairArbCache* get_pair_arb_cache() {
 // Utility
 // =============================================================================
 
-static inline uint64_t now_ns() {
-    return timer::mono_ns();
+static inline uint64_t metrics_now_ns() {
+    return stats::metrics_valid() ? timer::mono_ns_fast() : timer::mono_ns();
+}
+
+static inline uint64_t metrics_overhead_ns() {
+    static const uint64_t overhead_ns = tsc_to_ns_fast(tsc_overhead_cycles());
+    return overhead_ns;
+}
+
+static inline uint64_t subtract_overhead(uint64_t value_ns, uint64_t overhead_ns, int reads) {
+    if (overhead_ns == 0 || reads <= 0) {
+        return value_ns;
+    }
+    uint64_t total = overhead_ns * static_cast<uint64_t>(reads);
+    return value_ns > total ? (value_ns - total) : 0;
+}
+
+[[gnu::always_inline]] static inline uint64_t latency_ns_from_cycles(uint64_t delta_cycles, int reads) {
+    if (delta_cycles == 0 || reads <= 0) return 0;
+    const uint64_t overhead = tsc_overhead_cycles();
+    const uint64_t total_overhead = overhead * static_cast<uint64_t>(reads);
+    const uint64_t adj_cycles = delta_cycles > total_overhead ? (delta_cycles - total_overhead) : 0;
+    return tsc_to_ns_fast(adj_cycles);
 }
 
 // =============================================================================
@@ -98,6 +120,7 @@ namespace {
     };
 
     thread_local TLLatencyStats tl_latency{};
+    thread_local TLLatencyStats tl_e2e_latency{};
     thread_local TLVenueStats tl_venue{};
     thread_local uint64_t tl_tick_counter = 0;
 
@@ -132,6 +155,36 @@ namespace {
 
             // Reset
             tl_latency = TLLatencyStats{};
+        }
+    }
+
+    // Flush thread-local end-to-end latency to globals (called every 64 ticks)
+    [[gnu::noinline]]
+    void flush_e2e_latency_stats() {
+        using namespace stats;
+        if (tl_e2e_latency.count > 0) {
+            g_e2e_latency_sum_ns.fetch_add(tl_e2e_latency.sum_ns, std::memory_order_relaxed);
+            g_e2e_latency_count.fetch_add(tl_e2e_latency.count, std::memory_order_relaxed);
+
+            uint64_t old_min = g_e2e_latency_min_ns.load(std::memory_order_relaxed);
+            if (tl_e2e_latency.min_ns < old_min) {
+                g_e2e_latency_min_ns.compare_exchange_strong(old_min, tl_e2e_latency.min_ns,
+                    std::memory_order_relaxed, std::memory_order_relaxed);
+            }
+
+            uint64_t old_max = g_e2e_latency_max_ns.load(std::memory_order_relaxed);
+            if (tl_e2e_latency.max_ns > old_max) {
+                g_e2e_latency_max_ns.compare_exchange_strong(old_max, tl_e2e_latency.max_ns,
+                    std::memory_order_relaxed, std::memory_order_relaxed);
+            }
+
+            for (int b = 0; b < params::tuning::LATENCY_BUCKET_COUNT; ++b) {
+                if (tl_e2e_latency.buckets[b] > 0) {
+                    g_e2e_latency_buckets[b].fetch_add(tl_e2e_latency.buckets[b], std::memory_order_relaxed);
+                }
+            }
+
+            tl_e2e_latency = TLLatencyStats{};
         }
     }
 
@@ -172,6 +225,24 @@ namespace {
                      : (params::tuning::LATENCY_BUCKET_COUNT - 1);
         tl_latency.buckets[bucket]++;
     }
+
+    [[gnu::always_inline]]
+    inline void record_e2e_latency(uint64_t lat_ns) {
+        tl_e2e_latency.sum_ns += lat_ns;
+        tl_e2e_latency.count++;
+        if (lat_ns < tl_e2e_latency.min_ns) tl_e2e_latency.min_ns = lat_ns;
+        if (lat_ns > tl_e2e_latency.max_ns) tl_e2e_latency.max_ns = lat_ns;
+
+        int bucket = (lat_ns < params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[0]) ? 0 :
+                     (lat_ns < params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[1]) ? 1 :
+                     (lat_ns < params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[2]) ? 2 :
+                     (lat_ns < params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[3]) ? 3 :
+                     (lat_ns < params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[4]) ? 4 :
+                     (lat_ns < params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[5]) ? 5 :
+                     (lat_ns < params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[6]) ? 6
+                     : (params::tuning::LATENCY_BUCKET_COUNT - 1);
+        tl_e2e_latency.buckets[bucket]++;
+    }
 }
 
 void on_quote(const venue_quote_t* quote, void* user) {
@@ -180,16 +251,40 @@ void on_quote(const venue_quote_t* quote, void* user) {
 
     using namespace stats;
 
-    uint64_t now = now_ns();
+    const bool metrics_ok = metrics_valid();
+    const bool metrics_ready = metrics_ok && metrics_warmup_complete();
+    // Earliest user-space RX timestamp for this WS message (TSC cycles).
+    const uint64_t rx_tsc = metrics_ok ? ws_context::rx_tsc() : 0;
+    // Parsed array ready timestamp: set by adapter immediately after parsing,
+    // just before invoking cb_quote (TSC cycles).
+    const uint64_t parsed_tsc = quote->ts_local;
+    uint64_t now = metrics_now_ns();
     if (tri_audit_should_block_ingest(now)) {
         return;
+    }
+
+    if (metrics_ready && rx_tsc > 0 && parsed_tsc > 0) [[likely]] {
+        if (parsed_tsc < rx_tsc) {
+            metrics_set_invalid("rx_after_parsed");
+        } else {
+            // RX->PARSED_ARRAY: earliest WS receive -> parsed array ready.
+            record_rx_to_parsed_ns(latency_ns_from_cycles(parsed_tsc - rx_tsc, 2));
+        }
+    }
+
+    if (metrics_ready && quote->ts_local > 0) [[likely]] {
+        uint64_t recv_ns = tsc_to_ns_fast(quote->ts_local);
+        if (now >= recv_ns) {
+            uint64_t lat_ns = now - recv_ns;
+            lat_ns = subtract_overhead(lat_ns, metrics_overhead_ns(), 2);
+            record_e2e_latency(lat_ns);
+        }
     }
 
     // P1.2: Batch per-venue stats in thread-local storage
     ++tl_venue.quotes_received;
     if (quote->venue_id >= 0 && quote->venue_id < MAX_VENUE_STATS) {
         ++tl_venue.quotes_per_venue[quote->venue_id];
-        g_last_quote_time[quote->venue_id].store(now, std::memory_order_relaxed);
     }
 
     // Periodic flush every 64 ticks
@@ -209,6 +304,12 @@ void on_quote(const venue_quote_t* quote, void* user) {
     if (!quote->indices_valid) {
         g_quotes_invalid_indices.fetch_add(1, std::memory_order_relaxed);
         return;
+    }
+
+    if (metrics_ok && quote->bid > 0.0 && quote->ask > 0.0) {
+        if (quote->venue_id >= 0 && quote->venue_id < MAX_VENUE_STATS) {
+            g_last_quote_time[quote->venue_id].store(now, std::memory_order_relaxed);
+        }
     }
 
     runtime_audit_update_quote(g_ctx, quote);
@@ -247,14 +348,23 @@ void on_quote(const venue_quote_t* quote, void* user) {
         quote->venue_id, quote->bid, quote->ask,
         quote->ts_local, results, params::buffers::SYNC_RESULTS_MAX, &n_results);
 
+    uint64_t eval_done_tsc = 0;
+    if (metrics_ok) {
+        eval_done_tsc = tsc_cycles();
+    }
+
     // P1.1: Measure eval latency using batched thread-local tracking
     // Eliminates CAS contention: ~0.2ns amortized vs ~10ns per CAS loop
-    uint64_t lat_ns = now_ns() - t0;
-    record_latency(lat_ns);
+    uint64_t lat_ns = metrics_now_ns() - t0;
+    if (metrics_ready) {
+        lat_ns = subtract_overhead(lat_ns, metrics_overhead_ns(), 2);
+        record_latency(lat_ns);
+    }
 
     // Periodic flush of latency stats (every 64 ticks)
     if ((tl_tick_counter & TL_FLUSH_MASK) == 0) [[unlikely]] {
         flush_latency_stats();
+        flush_e2e_latency_stats();
     }
 
     g_sync_eval_count.fetch_add(1, std::memory_order_relaxed);
@@ -297,6 +407,39 @@ void on_quote(const venue_quote_t* quote, void* user) {
         if (dropped_total) g_opportunities_dropped.fetch_add(dropped_total, std::memory_order_relaxed);
 
         n_results = write_idx;
+        if (metrics_ok) {
+            eval_done_tsc = tsc_cycles();
+        }
+    }
+
+    if (metrics_ready && parsed_tsc > 0 && eval_done_tsc > 0) {
+        if (eval_done_tsc < parsed_tsc) {
+            metrics_set_invalid("eval_before_parsed");
+        } else {
+            // PARSED_ARRAY->EVAL_DONE: parse-complete -> evaluation complete (even if no signal).
+            record_parsed_to_eval_ns(latency_ns_from_cycles(eval_done_tsc - parsed_tsc, 2));
+        }
+    }
+
+    if (n_results > 0) {
+        if (metrics_ready) {
+            // SIGNAL_READY: after evaluation + filtering, before queueing results.
+            const uint64_t signal_ready_tsc = tsc_cycles();
+            if (parsed_tsc > 0) {
+                if (signal_ready_tsc < parsed_tsc) {
+                    metrics_set_invalid("signal_before_parsed");
+                } else {
+                    record_parsed_to_signal_ns(latency_ns_from_cycles(signal_ready_tsc - parsed_tsc, 2));
+                }
+            }
+            if (rx_tsc > 0) {
+                if (signal_ready_tsc < rx_tsc) {
+                    metrics_set_invalid("signal_before_rx");
+                } else {
+                    record_rx_to_signal_ns(latency_ns_from_cycles(signal_ready_tsc - rx_tsc, 2));
+                }
+            }
+        }
         if (n_results == 0) {
             return;
         }

@@ -280,6 +280,7 @@ void engine_get_stats(engine_t *e, engine_stats_t *out) {
     out->result_ring_highwater = e->result_rb_highwater;
     out->venue_rejections = e->venue_rejections;
     out->stale_ticks_seen = e->stale_ticks_seen;
+    out->routes_checked = e->routes_checked;
 }
 
 void engine_set_fee_bps_for_venue(engine_t *e, int venue_id, double fee_bps) {
@@ -343,6 +344,7 @@ int engine_eval_tick_sync(engine_t *e, int i_1b, int j_1b, int venue_id,
     const int n_routes = route_end - route_start;
     if (n_routes == 0) return 1;
 
+    e->routes_checked += static_cast<uint64_t>(n_routes);
     const int start0 = e->start0;
     const double start_qty = e->start_qty;
     const uint64_t eval_ts = ticks_now_ns();

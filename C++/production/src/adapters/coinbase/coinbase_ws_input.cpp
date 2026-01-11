@@ -11,7 +11,9 @@ using namespace simdjson;
 
 namespace adapter {
 
-void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& doc) {
+void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter,
+                                      dom::element& doc,
+                                      std::string_view raw_msg) {
     std::string_view type_sv;
     auto type_result = doc["type"];
     if (!type_result.error() && type_result.is_string()) [[likely]] {
@@ -37,10 +39,20 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
             return;
         }
         if (type_sv == "error") [[unlikely]] {
+            std::string_view channel_sv;
+            auto channel_result = doc["channel"];
+            if (!channel_result.error() && channel_result.is_string()) {
+                channel_sv = channel_result.get_string().value();
+            }
             std::string_view msg_sv;
             if (doc["message"].get_string().get(msg_sv)) msg_sv = std::string_view{};
-            log_event("coinbase", "sub_error", "msg=%.*s",
-                      (int)msg_sv.size(), msg_sv.data());
+            std::string_view reason_sv;
+            if (doc["reason"].get_string().get(reason_sv)) reason_sv = std::string_view{};
+            log_event("coinbase", "sub_error", "channel=%.*s msg=%.*s reason=%.*s payload=%.*s",
+                      (int)channel_sv.size(), channel_sv.data(),
+                      (int)msg_sv.size(), msg_sv.data(),
+                      (int)reason_sv.size(), reason_sv.data(),
+                      (int)raw_msg.size(), raw_msg.data());
             return;
         }
     }
@@ -70,13 +82,6 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
             }
         }
     }
-    if (seq_num >= 0 && !channel_sv.empty()) {
-        if (!adapter.check_sequence(channel_sv, seq_num)) {
-            // Drop out-of-sequence messages to avoid corrupting book state.
-            return;
-        }
-    }
-
     // === Ticker Channel ===
     if (channel_sv == "ticker") {
         auto events_result = doc["events"];
@@ -92,9 +97,12 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
 
                 std::string_view product_id = pid_result.get_string().value();
 
+                const auto* entry = adapter.state_.sym_cache.lookup(product_id);
+                int32_t instrument_id = entry ? entry->instrument_id : -1;
+                adapter.check_md_sequence(instrument_id, seq_num, product_id, channel_sv, false);
+
                 if (adapter.state_.cb_quote) [[likely]] {
                     venue_quote_t quote{};
-                    const auto* entry = adapter.state_.sym_cache.lookup(product_id);
                     adapter.init_quote(quote, product_id, entry);
                     quote.source = VENUE_QUOTE_SOURCE_WS;
 
@@ -125,9 +133,12 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
 
                 std::string_view product_id = pid_result.get_string().value();
 
+                const auto* entry = adapter.state_.sym_cache.lookup(product_id);
+                int32_t instrument_id = entry ? entry->instrument_id : -1;
+                adapter.check_md_sequence(instrument_id, seq_num, product_id, channel_sv, false);
+
                 if (adapter.state_.cb_trade) [[likely]] {
                     venue_trade_t t{};
-                    const auto* entry = adapter.state_.sym_cache.lookup(product_id);
                     adapter.init_trade(t, product_id, entry);
 
                     std::string_view sv;
@@ -157,44 +168,56 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
             }
             bool is_snapshot = (type_sv2 == "snapshot");
 
-            std::string_view event_pid;
+            std::string_view product_id_sv;
             auto event_pid_result = event["product_id"];
             if (!event_pid_result.error() && event_pid_result.is_string()) {
-                event_pid = event_pid_result.get_string().value();
+                product_id_sv = event_pid_result.get_string().value();
             }
 
             auto updates_result = event["updates"];
             if (updates_result.error() || !updates_result.is_array()) [[unlikely]] continue;
+            auto updates = updates_result.get_array().value();
 
-            for (dom::element update : updates_result.get_array().value()) {
-                std::string_view product_id_sv = event_pid;
-                if (product_id_sv.empty()) {
+            if (product_id_sv.empty()) [[unlikely]] {
+                for (dom::element update : updates) {
                     auto pid_result = update["product_id"];
-                    if (pid_result.error() || !pid_result.is_string()) [[unlikely]] continue;
-                    product_id_sv = pid_result.get_string().value();
-                }
-                const auto* entry = adapter.state_.sym_cache.lookup(product_id_sv);
-
-                venue_quote_t quote{};
-                bool emit_quote = false;
-
-                // HOT PATH: O(1) book access via instrument_id - NO LOCK, NO HASH
-                hft::HftOrderBook* book_ptr = nullptr;
-                if (entry) [[likely]] {
-                    book_ptr = adapter.state_.get_book_fast(entry->instrument_id);
-                }
-                if (!book_ptr) [[unlikely]] {
-                    std::lock_guard<std::mutex> lock(adapter.state_.books_mtx);
-                    book_ptr = &adapter.state_.get_or_create_book(product_id_sv);
-                }
-                auto& book = *book_ptr;
-
-                {
-                    auto& back = book.begin_write();
-                    if (is_snapshot) [[unlikely]] {
-                        back.clear();
+                    if (!pid_result.error() && pid_result.is_string()) {
+                        product_id_sv = pid_result.get_string().value();
+                        break;
                     }
+                }
+                if (product_id_sv.empty()) [[unlikely]] continue;
+            }
 
+            const auto* entry = adapter.state_.sym_cache.lookup(product_id_sv);
+            int32_t instrument_id = entry ? entry->instrument_id : -1;
+            adapter.check_md_sequence(instrument_id, seq_num, product_id_sv, channel_sv, is_snapshot);
+
+            if (adapter.md_gap_active(instrument_id) && !is_snapshot) [[unlikely]] {
+                continue;
+            }
+
+            venue_quote_t quote{};
+            bool emit_quote = false;
+
+            // HOT PATH: O(1) book access via instrument_id - NO LOCK, NO HASH
+            hft::HftOrderBook* book_ptr = nullptr;
+            if (entry) [[likely]] {
+                book_ptr = adapter.state_.get_book_fast(entry->instrument_id);
+            }
+            if (!book_ptr) [[unlikely]] {
+                std::lock_guard<std::mutex> lock(adapter.state_.books_mtx);
+                book_ptr = &adapter.state_.get_or_create_book(product_id_sv);
+            }
+            auto& book = *book_ptr;
+
+            {
+                auto& back = book.begin_write();
+                if (is_snapshot) [[unlikely]] {
+                    back.clear();
+                }
+
+                for (dom::element update : updates) {
                     std::string_view side_sv;
                     auto side_result = update["side"];
                     if (!side_result.error() && side_result.is_string()) [[likely]] {
@@ -211,29 +234,34 @@ void CoinbaseWsIn::handle_cdp_message(CoinbaseAdapter& adapter, dom::element& do
                     } else if (side_sv == "offer" || side_sv == "ask") {
                         back.set_ask(px, qty);  // SoA: handles qty=0 as erase
                     }
-
-                    if (is_snapshot) {
-                        back.ready = true;
-                    }
-                    book.end_write();
-
-                    const auto& updated = book.front();
-                    if (adapter.state_.cb_quote && updated.ready &&
-                        !updated.bids_empty() && !updated.asks_empty()) [[likely]] {
-                        adapter.init_quote(quote, product_id_sv, entry);
-                        quote.source = VENUE_QUOTE_SOURCE_SYNTHETIC;
-                        quote.bid = updated.best_bid();
-                        quote.bid_size = updated.best_bid_size();
-                        quote.ask = updated.best_ask();
-                        quote.ask_size = updated.best_ask_size();
-                        quote.ts_local = tsc_cycles();
-                        emit_quote = true;
-                    }
                 }
 
-                if (emit_quote) [[likely]] {
-                    adapter.state_.cb_quote(&quote, adapter.state_.cb_quote_user);
+                back.update_id++;
+                if (is_snapshot) {
+                    back.ready = true;
                 }
+                book.end_write();
+
+                const auto& updated = book.front();
+                if (adapter.state_.cb_quote && updated.ready &&
+                    !updated.bids_empty() && !updated.asks_empty()) [[likely]] {
+                    adapter.init_quote(quote, product_id_sv, entry);
+                    quote.source = VENUE_QUOTE_SOURCE_SYNTHETIC;
+                    quote.bid = updated.best_bid();
+                    quote.bid_size = updated.best_bid_size();
+                    quote.ask = updated.best_ask();
+                    quote.ask_size = updated.best_ask_size();
+                    quote.ts_local = tsc_cycles();
+                    emit_quote = true;
+                }
+            }
+
+            if (is_snapshot) {
+                adapter.clear_md_gap(instrument_id);
+            }
+
+            if (emit_quote) [[likely]] {
+                adapter.state_.cb_quote(&quote, adapter.state_.cb_quote_user);
             }
         }
     }
@@ -260,7 +288,7 @@ void CoinbaseWsIn::handle_message(CoinbaseAdapter& adapter, std::string_view msg
 
     if (!doc.is_object()) [[unlikely]] return;
 
-    CoinbaseWsIn::handle_cdp_message(adapter, doc);
+    CoinbaseWsIn::handle_cdp_message(adapter, doc, msg);
 }
 
 } // namespace adapter

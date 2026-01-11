@@ -13,7 +13,7 @@
 #include "utils/ticks.h"
 #include "infra/tsc_timer.h"
 #include "core/config/params.h"
-#include "../adapters/order_event_bus/order_event_types.h"
+#include "adapters/order_event_bus/order_event_types.h"
 
 namespace {
 constexpr size_t ORDER_JOURNAL_RING_CAP = params::buffers::LOG_RING_CAPACITY;

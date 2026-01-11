@@ -64,7 +64,7 @@ int OkxAdapter::get_balances_impl(venue_balance_t* out, size_t max, size_t* n) {
                 out[count].venue_id = state_.venue_id;
                 std::string_view ccy_sv;
                 if (!d["ccy"].get_string().get(ccy_sv)) {
-                    rest_helpers::safe_strcpy(out[count].currency, std::string(ccy_sv));
+                    rest_helpers::safe_strcpy(out[count].currency, ccy_sv);
                 }
                 out[count].free = free;
                 out[count].locked = frozen;
@@ -102,7 +102,7 @@ bool OkxAdapter::parse_ws_fill(const std::string& response, const std::string& o
 
     std::string_view sv;
     if (!data["ordId"].get_string().get(sv)) {
-        rest_helpers::safe_strcpy(out->order_id, std::string(sv));
+        rest_helpers::safe_strcpy(out->order_id, sv);
     }
     rest_helpers::safe_strcpy(out->symbol, okx_sym);
     rest_helpers::safe_strcpy(out->side, side);
@@ -232,7 +232,8 @@ bool OkxAdapter::fetch_order_fill_with_retry(const std::string& okx_sym, const s
 
 int OkxAdapter::place_market_prebuilt(OkxPrebuiltOrder* order, double qty, venue_fill_t* out) {
     // Assemble JSON body using prebuilt template (~20ns)
-    order->assemble(qty);
+    const uint64_t exp_time_ms = timer::wall_ms() + static_cast<uint64_t>(order_expire_ms());
+    order->assemble(qty, exp_time_ms);
     std::string_view body = order->body_for_signing();
     std::string body_str(body);  // Need string for auth_headers
 
@@ -265,8 +266,8 @@ int OkxAdapter::place_market_prebuilt(OkxPrebuiltOrder* order, double qty, venue
     if (data_arr.at(0)["ordId"].get_string().get(ord_id_sv)) return -1;
 
     out->venue_id = state_.venue_id;
-    rest_helpers::safe_strcpy(out->order_id, std::string(ord_id_sv));
-    rest_helpers::safe_strcpy(out->symbol, std::string(order->symbol));
+    rest_helpers::safe_strcpy(out->order_id, ord_id_sv);
+    rest_helpers::safe_strcpy(out->symbol, order->symbol);
     rest_helpers::safe_strcpy(out->side, order->side);
     out->size = qty;
     out->ts_local = tsc_cycles();
@@ -286,6 +287,7 @@ int OkxAdapter::place_market_rest(const std::string& okx_sym, const char* side, 
     jb.add_string_literal("side", side);
     jb.add_string_literal("ordType", "market");
     jb.add_string("sz", fast_fmt::qty(qty));
+    jb.add_string("expTime", fast_fmt::u64(timer::wall_ms() + static_cast<uint64_t>(order_expire_ms())));
     std::string body_str(jb.finish());
     std::string path = "/api/v5/trade/order";
     auto headers = auth_headers("POST", path, body_str);
@@ -314,7 +316,7 @@ int OkxAdapter::place_market_rest(const std::string& okx_sym, const char* side, 
     if (data_arr.at(0)["ordId"].get_string().get(ord_id_sv)) return -1;
 
     out->venue_id = state_.venue_id;
-    rest_helpers::safe_strcpy(out->order_id, std::string(ord_id_sv));
+    rest_helpers::safe_strcpy(out->order_id, ord_id_sv);
     rest_helpers::safe_strcpy(out->symbol, okx_sym);
     rest_helpers::safe_strcpy(out->side, side);
     out->size = qty;
@@ -429,6 +431,7 @@ int OkxAdapter::place_limit_impl(const char* symbol, const char* side, double si
     jb.add_string_literal("ordType", "limit");
     jb.add_string("sz", fast_fmt::qty(adj_qty));
     jb.add_string("px", fast_fmt::price(price));
+    jb.add_string("expTime", fast_fmt::u64(timer::wall_ms() + static_cast<uint64_t>(order_expire_ms())));
     std::string body_str(jb.finish());
 
     std::string path = "/api/v5/trade/order";
@@ -458,7 +461,7 @@ int OkxAdapter::place_limit_impl(const char* symbol, const char* side, double si
     if (data_arr.at(0)["ordId"].get_string().get(ord_id_sv)) return -1;
 
     out->venue_id = state_.venue_id;
-    rest_helpers::safe_strcpy(out->order_id, std::string(ord_id_sv));
+    rest_helpers::safe_strcpy(out->order_id, ord_id_sv);
     rest_helpers::safe_strcpy(out->symbol, okx_sym);
     rest_helpers::safe_strcpy(out->side, side);
     rest_helpers::safe_strcpy(out->type, "limit");
@@ -490,6 +493,7 @@ int OkxAdapter::place_ioc_impl(const char* symbol, const char* side, double size
     jb.add_string_literal("ordType", "ioc");
     jb.add_string("sz", fast_fmt::qty(adj_qty));
     jb.add_string("px", fast_fmt::price(price));
+    jb.add_string("expTime", fast_fmt::u64(timer::wall_ms() + static_cast<uint64_t>(order_expire_ms())));
     std::string body_str(jb.finish());
     std::string path = "/api/v5/trade/order";
     auto headers = auth_headers("POST", path, body_str);
@@ -527,7 +531,7 @@ int OkxAdapter::place_ioc_impl(const char* symbol, const char* side, double size
     if (data_arr.at(0)["ordId"].get_string().get(ord_id_sv)) return -1;
 
     out->venue_id = state_.venue_id;
-    rest_helpers::safe_strcpy(out->order_id, std::string(ord_id_sv));
+    rest_helpers::safe_strcpy(out->order_id, ord_id_sv);
     rest_helpers::safe_strcpy(out->symbol, okx_sym);
     rest_helpers::safe_strcpy(out->side, side);
     out->price = price;
@@ -560,6 +564,7 @@ int OkxAdapter::place_fok_impl(const char* symbol, const char* side, double size
     jb.add_string_literal("ordType", "fok");
     jb.add_string("sz", fast_fmt::qty(adj_qty));
     jb.add_string("px", fast_fmt::price(price));
+    jb.add_string("expTime", fast_fmt::u64(timer::wall_ms() + static_cast<uint64_t>(order_expire_ms())));
     std::string body_str(jb.finish());
     std::string path = "/api/v5/trade/order";
     auto headers = auth_headers("POST", path, body_str);
@@ -598,7 +603,7 @@ int OkxAdapter::place_fok_impl(const char* symbol, const char* side, double size
     if (data_arr.at(0)["ordId"].get_string().get(ord_id_sv)) return -1;
 
     out->venue_id = state_.venue_id;
-    rest_helpers::safe_strcpy(out->order_id, std::string(ord_id_sv));
+    rest_helpers::safe_strcpy(out->order_id, ord_id_sv);
     rest_helpers::safe_strcpy(out->symbol, okx_sym);
     rest_helpers::safe_strcpy(out->side, side);
     out->price = price;
@@ -671,9 +676,9 @@ int OkxAdapter::get_open_orders_impl(venue_order_t* out, size_t max, size_t* n) 
         out[count].venue_id = state_.venue_id;
 
         std::string_view sv;
-        if (!o["ordId"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].order_id, std::string(sv));
-        if (!o["instId"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].symbol, std::string(sv));
-        if (!o["side"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].side, std::string(sv));
+        if (!o["ordId"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].order_id, sv);
+        if (!o["instId"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].symbol, sv);
+        if (!o["side"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].side, sv);
         if (!o["px"].get_string().get(sv)) fast_parse::parse_double(sv, out[count].price);
         if (!o["sz"].get_string().get(sv)) fast_parse::parse_double(sv, out[count].size);
         if (!o["accFillSz"].get_string().get(sv)) fast_parse::parse_double(sv, out[count].filled);

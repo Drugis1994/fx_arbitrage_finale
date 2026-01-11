@@ -57,7 +57,7 @@ void BinanceAdapter::handle_user_stream(std::string_view event_type, dom::elemen
                 bal.venue_id = state_.venue_id;
                 std::string_view currency;
                 if (!b["a"].get_string().get(currency))
-                    rest_helpers::safe_strcpy(bal.currency, std::string(currency));
+                    rest_helpers::safe_strcpy(bal.currency, currency);
                 bal.free = fast_json::dom_get_double_str(b, "f");
                 bal.locked = fast_json::dom_get_double_str(b, "l");
                 bal.total = bal.free + bal.locked;

@@ -160,6 +160,19 @@ void OkxAdapter::init_ws_order_api() {
         cfg.api_key = state_.api_key;
         cfg.api_secret = state_.api_secret;
         cfg.passphrase = state_.api_passphrase;
+        cfg.order_expire_ms = order_expire_ms();
+        if (!state_.ws_url.empty()) {
+            std::string ws_url = state_.ws_url;
+            const std::string kPublic = "/public";
+            auto pos = ws_url.rfind(kPublic);
+            if (pos != std::string::npos) {
+                ws_url.replace(pos, kPublic.size(), "/private");
+            } else if (ws_url.find("/ws/v5") != std::string::npos) {
+                if (!ws_url.empty() && ws_url.back() == '/') ws_url.pop_back();
+                ws_url += "/private";
+            }
+            cfg.ws_url = ws_url;
+        }
         ws_out_ = std::make_unique<ws::OkxWsOutput>();
         ws_out_->set_okx_config(cfg);
         ws_out_->on_connect([this](int, bool connected) {

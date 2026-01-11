@@ -26,6 +26,7 @@ struct OkxOutputConfig : adapter::WsOutputConfig {
         ws_url = "wss://ws.okx.com:8443/ws/v5/private";
         ping_interval_sec = params::venues::okx::WS_PING_SEC;
     }
+    int order_expire_ms{params::venues::okx::ORDER_EXP_TIME_MS};
 };
 
 // =============================================================================

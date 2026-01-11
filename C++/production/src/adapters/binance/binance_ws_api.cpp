@@ -4,14 +4,17 @@
 #include "../adapters/common/parsing/fast_format.h"
 #include "../adapters/common/parsing/fast_parser.h"
 #include "config/params.h"
+#include "utils/logger.h"
 #include <nlohmann/json.hpp>
 #include <simdjson.h>
+#include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
-#include <algorithm>
-#include "utils/math_utils.h"
-#include <unordered_set>
 #include <cctype>
+#include <limits>
+#include <unordered_set>
+#include "utils/math_utils.h"
 
 using json = nlohmann::json;
 using namespace simdjson;
@@ -72,9 +75,9 @@ void BinanceWsApi::set_ed25519_key(const std::string& pem_private_key) {
     }
     ed25519_signer_ = std::make_unique<auth::Ed25519Signer>(pem_private_key);
     if (ed25519_signer_->is_valid()) {
-        fprintf(stderr, "BinanceWsApi: Ed25519 signing enabled (faster than HMAC-SHA256)\n");
+        log_event("binance_ws_api", "ed25519_enabled", "signing method upgraded from HMAC-SHA256");
     } else {
-        fprintf(stderr, "BinanceWsApi: Invalid Ed25519 key, falling back to HMAC-SHA256\n");
+        log_warn("binance_ws_api", "ed25519_invalid", "falling back to HMAC-SHA256");
         ed25519_signer_.reset();
     }
 }
@@ -99,7 +102,7 @@ void BinanceWsApi::connect() {
     ws_client_->start();
     connected_.store(true, std::memory_order_relaxed);
 
-    fprintf(stderr, "🔌 BinanceWsApi: connecting to %s\n", ws_url_.c_str());
+    log_event("binance_ws_api", "connecting", "url=%s", ws_url_.c_str());
 }
 
 void BinanceWsApi::disconnect() {
@@ -117,11 +120,48 @@ bool BinanceWsApi::is_connected() const {
            ws_client_ && ws_client_->is_running();
 }
 
-std::string BinanceWsApi::generate_request_id() {
-    uint64_t id = request_id_.fetch_add(1, std::memory_order_relaxed);
-    char buf[params::buffers::TEMP_FORMAT_BUFFER_SMALL];
-    int len = snprintf(buf, sizeof(buf), "req_%llu", (unsigned long long)id);
-    return std::string(buf, len);
+BinanceWsApi::RequestId BinanceWsApi::next_request_id() {
+    uint64_t seq = request_id_.fetch_add(1, std::memory_order_relaxed);
+    if (seq == 0 || seq == kPendingSlotBusy) {
+        seq = request_id_.fetch_add(1, std::memory_order_relaxed);
+    }
+    RequestId out{};
+    out.seq = seq;
+    auto res = std::to_chars(out.buf, out.buf + sizeof(out.buf) - 1, seq);
+    out.len = static_cast<size_t>(res.ptr - out.buf);
+    out.buf[out.len] = '\0';
+    return out;
+}
+
+bool BinanceWsApi::add_pending(uint64_t seq, PendingRequest&& req) {
+    PendingSlot& slot = pending_ring_[seq & kPendingRingMask];
+    uint64_t expected = 0;
+    if (!slot.seq.compare_exchange_strong(
+            expected, kPendingSlotBusy,
+            std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        return false;
+    }
+    slot.req = std::move(req);
+    slot.seq.store(seq, std::memory_order_release);
+    return true;
+}
+
+bool BinanceWsApi::take_pending(uint64_t seq, PendingRequest& out) {
+    PendingSlot& slot = pending_ring_[seq & kPendingRingMask];
+    uint64_t cur = slot.seq.load(std::memory_order_acquire);
+    if (cur != seq) return false;
+    out = std::move(slot.req);
+    slot.seq.store(0, std::memory_order_release);
+    return true;
+}
+
+void BinanceWsApi::drop_pending(uint64_t seq) {
+    PendingSlot& slot = pending_ring_[seq & kPendingRingMask];
+    uint64_t cur = slot.seq.load(std::memory_order_acquire);
+    if (cur != seq) return;
+    slot.seq.store(0, std::memory_order_release);
+    slot.req.callback = nullptr;
+    slot.req.send_time_us = 0;
 }
 
 std::string BinanceWsApi::sign_request(const std::string& params, uint64_t timestamp) {
@@ -144,12 +184,12 @@ void BinanceWsApi::send_request(const std::string& method,
         return;
     }
 
-    std::string req_id = generate_request_id();
+    RequestId req_id = next_request_id();
     uint64_t ts = now_ms();
 
     // Build request JSON
     json req;
-    req["id"] = req_id;
+    req["id"] = std::string(req_id.view());
     req["method"] = method;
 
     // Parse params and add signature if needed
@@ -188,18 +228,18 @@ void BinanceWsApi::send_request(const std::string& method,
     std::string req_str = req.dump();
 
     // Track request
-    {
-        std::lock_guard<std::mutex> lock(pending_mtx_);
-        pending_requests_[req_id] = PendingRequest{cb, now_us()};
+    if (!add_pending(req_id.seq, PendingRequest{cb, now_us()})) {
+        orders_failed_.fetch_add(1, std::memory_order_relaxed);
+        if (cb) cb(false, "Pending ring full");
+        return;
     }
 
     orders_sent_.fetch_add(1, std::memory_order_relaxed);
 
     // Send via WebSocket
-    ws_client_->send_async(req_str, [this, req_id, cb](bool success) {
+    ws_client_->send_async(req_str, [this, seq = req_id.seq, cb](bool success) {
         if (!success) {
-            std::lock_guard<std::mutex> lock(pending_mtx_);
-            pending_requests_.erase(req_id);
+            drop_pending(seq);
             orders_failed_.fetch_add(1, std::memory_order_relaxed);
             if (cb) cb(false, "Send failed");
         }
@@ -214,28 +254,27 @@ void BinanceWsApi::on_message(std::string_view msg) {
 
     ondemand::document doc;
     if (parser.iterate(buf, msg.size(), msg.size() + SIMDJSON_PADDING).get(doc) != SUCCESS) {
-        fprintf(stderr, "BinanceWsApi: simdjson parse error\n");
+        log_warn("binance_ws_api", "parse_error", "simdjson failed");
         return;
     }
 
     // Extract request ID
-    std::string_view req_id_sv;
-    if (doc["id"].get_string().get(req_id_sv) != SUCCESS) {
-        return;  // No id field, not a response we're tracking
+    uint64_t seq = 0;
+    auto id_field = doc["id"];
+    if (id_field.get_uint64().get(seq) != SUCCESS) {
+        std::string_view req_id_sv;
+        if (id_field.get_string().get(req_id_sv) != SUCCESS) {
+            return;  // No id field, not a response we're tracking
+        }
+        if (!fast_parse::parse_uint64(req_id_sv, seq)) {
+            return;
+        }
     }
-    std::string req_id(req_id_sv);
 
-    // Find pending request
-    OrderCallback cb;
-    uint64_t send_time = 0;
-    {
-        std::lock_guard<std::mutex> lock(pending_mtx_);
-        auto it = pending_requests_.find(req_id);
-        if (it == pending_requests_.end()) return;
-        cb = it->second.callback;
-        send_time = it->second.send_time_us;
-        pending_requests_.erase(it);
-    }
+    PendingRequest pending;
+    if (!take_pending(seq, pending)) return;
+    OrderCallback cb = std::move(pending.callback);
+    uint64_t send_time = pending.send_time_us;
 
     // Calculate latency
     uint64_t latency_us = now_us() - send_time;
@@ -255,7 +294,7 @@ void BinanceWsApi::on_message(std::string_view msg) {
 }
 
 void BinanceWsApi::on_error(std::string_view err) {
-    fprintf(stderr, "BinanceWsApi: %.*s\n", (int)err.size(), err.data());
+    log_warn("binance_ws_api", "ws_error", "%.*s", (int)err.size(), err.data());
 }
 
 double BinanceWsApi::avg_latency_us() const {
@@ -301,8 +340,8 @@ void BinanceWsApi::place_market_order(const std::string& symbol,
                         : params::buffers::DEFAULT_QTY_PRECISION;
     params["quantity"] = double_to_string(formatted_qty, precision);
 
-    fprintf(stderr, "BinanceWsApi: MARKET %s %s qty=%.8f (formatted=%.8f, precision=%d)\n",
-            side.c_str(), symbol.c_str(), quantity, formatted_qty, precision);
+    log_event("binance_ws_api", "market_order", "side=%s symbol=%s qty=%.8f formatted=%.8f precision=%d",
+              side.c_str(), symbol.c_str(), quantity, formatted_qty, precision);
 
     send_request("order.place", params.dump(), true, cb);
 }
@@ -324,26 +363,26 @@ static int count_decimals(double step) {
 bool BinanceWsApi::load_exchange_info(const std::vector<std::string>& symbols) {
     std::string url = rest_url_ + "/api/v3/exchangeInfo";
 
-    fprintf(stderr, "BinanceWsApi: starting HTTP request for exchangeInfo...\n");
+    log_event("binance_ws_api", "exchange_info_start", "fetching");
     auto start = std::chrono::steady_clock::now();
 
     HttpResponse resp;
     if (http_get(url.c_str(), {}, resp) != 0 || resp.status != params::http::STATUS_OK) {
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start).count();
-        fprintf(stderr, "BinanceWsApi: failed to load exchangeInfo (status=%ld) after %lldms\n",
-                resp.status, (long long)elapsed);
+        log_warn("binance_ws_api", "exchange_info_failed", "status=%ld elapsed_ms=%lld",
+                 resp.status, (long long)elapsed);
         return false;
     }
 
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - start).count();
-    fprintf(stderr, "BinanceWsApi: HTTP request completed in %lldms\n", (long long)elapsed);
+    log_event("binance_ws_api", "exchange_info_fetched", "elapsed_ms=%lld", (long long)elapsed);
 
     try {
         auto j = json::parse(resp.body);
         if (!j.contains("symbols")) {
-            fprintf(stderr, "BinanceWsApi: exchangeInfo missing 'symbols'\n");
+            log_warn("binance_ws_api", "exchange_info_invalid", "missing 'symbols' field");
             return false;
         }
 
@@ -399,11 +438,11 @@ bool BinanceWsApi::load_exchange_info(const std::vector<std::string>& symbols) {
             loaded++;
         }
 
-        fprintf(stderr, "BinanceWsApi: loaded metadata for %zu symbols\n", loaded);
+        log_event("binance_ws_api", "exchange_info_loaded", "symbols=%zu", loaded);
         return true;
 
     } catch (const std::exception& e) {
-        fprintf(stderr, "BinanceWsApi: exchangeInfo parse error: %s\n", e.what());
+        log_warn("binance_ws_api", "exchange_info_parse_error", "%s", e.what());
         return false;
     }
 }

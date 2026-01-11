@@ -21,6 +21,16 @@ namespace apps {
     // Triangle logging
     constexpr int    TRI_PRINT_LEG_DETAILS   = 0;     // Log triangle leg pricing/fees when true
     constexpr int    TRI_SEQ_PRINT_DECISIONS  = 0;     // Log triangle seq decisions when true
+    constexpr int    TRI_DEBUG_MISSING_LEGS   = 1;     // Log missing-leg summary per triangle route
+    constexpr size_t TRI_DEBUG_SAMPLE_LIMIT  = 5;     // Max missing-leg samples per venue per stats interval
+    constexpr size_t WS_SYM_MISS_SAMPLE_LIMIT = 8;    // Max WS sym_cache miss samples per venue per run
+    constexpr uint64_t NO_QUOTE_LOG_DELAY_NS = 15ULL * params::timing::NS_PER_SEC; // Log no-quote-yet after 15s
+    constexpr size_t NO_QUOTE_SAMPLE_LIMIT   = 20;    // Max missing symbols listed per venue
+    constexpr size_t NO_QUOTE_DETAIL_LIMIT   = 20;    // Max missing symbols with diagnostics per venue
+    constexpr size_t SUB_PAYLOAD_SAMPLE_LIMIT = 10;   // Max product_ids logged from WS subscribe payload
+    constexpr int    PRUNE_MISSING_PAIRS      = 1;    // Prune non-existent products and rebuild routes
+    constexpr size_t PRUNE_SAMPLE_LIMIT       = 10;   // Max pruned symbols listed per venue
+    constexpr uint64_t SEQ_GAP_LOG_INTERVAL_NS = 10ULL * params::timing::NS_PER_SEC; // Rate-limit seq_gap logs
     constexpr int    TRI_AUDIT_STALE_HASH_THRESHOLD = 10; // Consecutive identical quote hashes before stale flag
     constexpr uint64_t TRI_AUDIT_FREEZE_NS   = 10ULL * params::timing::NS_PER_SEC; // 10s ingest freeze
     constexpr double TRI_AUDIT_FEE_BPS_0     = 0.0;

@@ -18,6 +18,7 @@
 #include "./okx_ws_input.h"
 #include <nlohmann/json.hpp>
 #include <chrono>
+#include <cstring>
 
 using namespace simdjson;
 using json = nlohmann::json;
@@ -31,45 +32,81 @@ using auth::hmac_sha256_base64;
 using auth::hmac_sha256_b64_fast;
 
 void OkxAdapter::configure_ws_client(WsClientAsync& client) {
-    client.set_app_ping_payload("ping");
+    client.set_app_ping_builder([this, &client]() -> std::string {
+        const uint64_t now = mono_ns_fast();
+        last_app_ping_ns_.store(now, std::memory_order_relaxed);
+
+        uint64_t last_pong = last_app_pong_ns_.load(std::memory_order_relaxed);
+        if (last_pong == 0) {
+            last_app_pong_ns_.store(now, std::memory_order_relaxed);
+        } else {
+            const uint64_t age_ms = (now - last_pong) / params::timing::NS_PER_MS;
+            if (age_ms > static_cast<uint64_t>(params::venues::okx::APP_PONG_TIMEOUT_MS)) {
+                log_warn("okx", "pong_timeout", "last_pong_ms=%llu", (unsigned long long)age_ms);
+                request_book_resync("okx_pong_timeout");
+                last_app_pong_ns_.store(now, std::memory_order_relaxed);
+            }
+        }
+
+        return "ping";
+    });
     // OKX limit: 3 requests/sec per IP for WS ops
     client.set_sub_delay_ms(params::network::OKX_SUB_DELAY_MS);
     client.set_max_message_bytes(ws::DEFAULT_MAX_MESSAGE_BYTES);
 }
 
-std::string OkxAdapter::iso_timestamp(int64_t ms) {
+std::string_view OkxAdapter::iso_timestamp(int64_t ms) {
+    thread_local int64_t last_sec = -1;
+    thread_local char prefix[params::buffers::TIMESTAMP_BUFFER_SIZE];
+    thread_local size_t prefix_len = 0;
+    thread_local char buf[params::buffers::TEMP_FORMAT_BUFFER_SMALL];
+
     int64_t ts_ms = ms;
     if (ts_ms <= 0) {
         ts_ms = static_cast<int64_t>(server_time_ms());
     }
-    time_t sec = static_cast<time_t>(ts_ms / params::timing::MS_PER_SEC);
-    int milli = static_cast<int>(ts_ms % params::timing::MS_PER_SEC);
-    struct tm tm;
-    gmtime_r(&sec, &tm);
-    char buf[params::buffers::TEMP_FORMAT_BUFFER_SMALL];
-    strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S", &tm);
-    snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), ".%03dZ", milli);
-    return buf;
+    const int64_t sec = ts_ms / params::timing::MS_PER_SEC;
+    const int milli = static_cast<int>(ts_ms % params::timing::MS_PER_SEC);
+
+    if (sec != last_sec) {
+        struct tm tm;
+        const time_t tsec = static_cast<time_t>(sec);
+        gmtime_r(&tsec, &tm);
+        prefix_len = strftime(prefix, sizeof(prefix), "%Y-%m-%dT%H:%M:%S", &tm);
+        last_sec = sec;
+    }
+
+    if (prefix_len >= sizeof(buf)) {
+        return {};
+    }
+    memcpy(buf, prefix, prefix_len);
+    int len = snprintf(buf + prefix_len, sizeof(buf) - prefix_len, ".%03dZ", milli);
+    if (len <= 0) {
+        return {};
+    }
+    return {buf, prefix_len + static_cast<size_t>(len)};
 }
 
-std::string OkxAdapter::sign_request(const std::string& timestamp, const std::string& method,
-                                      const std::string& path, const std::string& body) {
-    std::string prehash = timestamp + method + path + body;
+std::string_view OkxAdapter::sign_request(std::string_view timestamp, std::string_view method,
+                                          std::string_view path, std::string_view body) {
+    thread_local char prehash_buf[params::buffers::TEMP_FORMAT_BUFFER_XLARGE];
+    auto prehash = fast_fmt::build_prehash_okx(prehash_buf, sizeof(prehash_buf),
+                                               timestamp, method, path, body);
     // Fast HMAC base64: ~130ns (thread-local context reuse)
-    return std::string(hmac_sha256_b64_fast(state_.api_secret, prehash));
+    return hmac_sha256_b64_fast(state_.api_secret, prehash);
 }
 
-std::vector<std::string> OkxAdapter::auth_headers(const std::string& method,
-                                                   const std::string& path, const std::string& body) {
-    std::string ts = iso_timestamp();
-    std::string sign = sign_request(ts, method, path, body);
+std::vector<std::string> OkxAdapter::auth_headers(std::string_view method,
+                                                  std::string_view path, std::string_view body) {
+    std::string_view ts = iso_timestamp();
+    std::string_view sign = sign_request(ts, method, path, body);
 
     // Use thread-local header builder to minimize allocations
     auto& hb = fast_fmt::get_header_builder();
     hb.reset();
     hb.add("OK-ACCESS-KEY", state_.api_key.c_str());
-    hb.add("OK-ACCESS-SIGN", sign.c_str());
-    hb.add("OK-ACCESS-TIMESTAMP", ts.c_str());
+    hb.add("OK-ACCESS-SIGN", sign);
+    hb.add("OK-ACCESS-TIMESTAMP", ts);
     hb.add("OK-ACCESS-PASSPHRASE", state_.api_passphrase.c_str());
     hb.add_literal("Content-Type: application/json");
     return hb.to_vector();
@@ -77,13 +114,30 @@ std::vector<std::string> OkxAdapter::auth_headers(const std::string& method,
 
 std::string OkxAdapter::build_subscribe_payload(const std::vector<std::string>& symbols, int channels) {
     std::vector<json> args;
+    const int depth_levels = state_.depth_levels > 0 ? state_.depth_levels
+                                                     : params::venues::okx::DEPTH_LEVELS;
+    const bool allow_l2_tbt = !depth_l2_tbt_disabled_.load(std::memory_order_relaxed);
+    const char* depth_channel = nullptr;
 
     for (const auto& sym : symbols) {
         std::string okx_sym = symbol_to_venue(sym);
         // bbo-tbt provides 10ms tick-by-tick BBO updates (vs 100ms for tickers)
         if (channels & CHANNEL_QUOTES) args.push_back({{"channel", "bbo-tbt"}, {"instId", okx_sym}});
         if (channels & CHANNEL_TRADES) args.push_back({{"channel", "trades"}, {"instId", okx_sym}});
-        if (channels & CHANNEL_DEPTH) args.push_back({{"channel", "books"}, {"instId", okx_sym}});  // 400 levels instead of 5
+        if (channels & CHANNEL_DEPTH) {
+            if (!depth_channel) {
+                if (depth_levels <= params::venues::okx::DEPTH_LEVELS) {
+                    depth_channel = "books5";
+                } else if (allow_l2_tbt) {
+                    depth_channel = (depth_levels <= params::venues::okx::DEPTH_LEVELS_TBT_50)
+                                        ? "books50-l2-tbt"
+                                        : "books-l2-tbt";
+                } else {
+                    depth_channel = "books";
+                }
+            }
+            args.push_back({{"channel", depth_channel}, {"instId", okx_sym}});
+        }
     }
     if (args.empty()) return "";
 
@@ -100,6 +154,33 @@ std::string OkxAdapter::build_subscribe_payload(const std::vector<std::string>& 
         result += msg.dump();
     }
     return result;
+}
+
+void OkxAdapter::record_app_pong() {
+    last_app_pong_ns_.store(mono_ns_fast(), std::memory_order_relaxed);
+}
+
+void OkxAdapter::handle_subscribe_error(std::string_view channel, std::string_view inst_id) {
+    if (channel == "books-l2-tbt" || channel == "books50-l2-tbt") {
+        if (!depth_l2_tbt_disabled_.exchange(true, std::memory_order_relaxed)) {
+            log_warn("okx", "depth_fallback", "channel=%.*s inst=%.*s",
+                     (int)channel.size(), channel.data(),
+                     (int)inst_id.size(), inst_id.data());
+            if (inst_id.empty()) {
+                request_book_resync("okx_depth_fallback");
+            } else {
+                std::string inst(inst_id);
+                request_book_resync("okx_depth_fallback", inst.c_str());
+            }
+        }
+    }
+}
+
+int OkxAdapter::order_expire_ms() const {
+    if (state_.order_expire_ms > 0) {
+        return state_.order_expire_ms;
+    }
+    return params::venues::okx::ORDER_EXP_TIME_MS;
 }
 
 void OkxAdapter::load_exchange_info(const std::vector<std::string>& symbols) {

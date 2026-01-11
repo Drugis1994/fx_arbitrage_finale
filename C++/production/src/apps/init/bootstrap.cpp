@@ -15,10 +15,19 @@
 #include "instrument_registry.h"
 #include "arb_coordinator.h"
 #include "trading_bot.h"
+#if defined(COINBASE_USOCKET_ONLY)
+#include "coinbase_adapter.h"
+#include "coinbase_metrics.h"
+#elif defined(BINANCE_SBE_USOCKET_ONLY)
+#include "binance_sbe_adapter.h"
+#elif defined(OKX_USOCKET_ONLY)
+#include "okx_adapter.h"
+#else
 #include "binance_adapter.h"
 #include "kraken_adapter.h"
 #include "coinbase_adapter.h"
 #include "okx_adapter.h"
+#endif
 #include "pair_arb/pair_eval.h"
 #include "../loop/statistics.h"
 #include "../events/hft_eval.h"
@@ -116,7 +125,7 @@ bool init_balance_infrastructure(const AppConfig& cfg) {
 // Health & Metrics
 // =============================================================================
 
-void init_health_metrics(size_t n_venues) {
+void init_health_metrics(size_t n_venues, const MonitoringConfig& monitoring) {
     metrics_init();  // Initialize global metric singletons
 
     // Configure health checker for our venue count
@@ -126,16 +135,31 @@ void init_health_metrics(size_t n_venues) {
     health_cfg.quote_stale_threshold_ns = params::timing::QUOTE_STALE_NS;
     g_health_checker = new health::HealthChecker(&health_cfg);
 
+    if (!monitoring.enabled) {
+        fprintf(stderr, "⚠️  Metrics exporter: disabled by config\n");
+        return;
+    }
+
     // Configure metrics exporter for Prometheus scraping
     metrics_exporter_config_t exporter_cfg = metrics_exporter_config_default();
-    exporter_cfg.port = params::apps::METRICS_PORT;
-    exporter_cfg.metrics_prefix = "arb";
+    if (!monitoring.bind_address.empty()) {
+        exporter_cfg.bind_address = monitoring.bind_address.c_str();
+    }
+    if (monitoring.metrics_port > 0) {
+        exporter_cfg.port = monitoring.metrics_port;
+    }
+    if (monitoring.max_connections > 0) {
+        exporter_cfg.max_connections = monitoring.max_connections;
+    }
+    if (!monitoring.metrics_prefix.empty()) {
+        exporter_cfg.metrics_prefix = monitoring.metrics_prefix.c_str();
+    }
     g_metrics_exporter = new health::MetricsExporter(&exporter_cfg);
 
     if (*g_health_checker && *g_metrics_exporter) {
         // Register health checks with exporter
         g_health_checker->register_all(g_metrics_exporter->handle());
-        fprintf(stderr, "✓ Health & Metrics: initialized (port %d)\n", params::apps::METRICS_PORT);
+        fprintf(stderr, "✓ Health & Metrics: initialized (port %d)\n", exporter_cfg.port);
     } else {
         fprintf(stderr, "⚠️  Health & Metrics: initialization failed\n");
     }
@@ -180,12 +204,69 @@ void register_standard_metrics() {
         }, nullptr);
     g_metrics_exporter->register_gauge("latency_max_ns", "Maximum tick-to-decision latency",
         [](void*) -> double { return static_cast<double>(g_latency_max_ns.load(std::memory_order_relaxed)); }, nullptr);
+
+    g_metrics_exporter->register_gauge("e2e_latency_avg_ns", "Average receive-to-eval latency in nanoseconds",
+        [](void*) -> double {
+            uint64_t count = g_e2e_latency_count.load(std::memory_order_relaxed);
+            if (count == 0) return 0.0;
+            uint64_t sum = g_e2e_latency_sum_ns.load(std::memory_order_relaxed);
+            return static_cast<double>(sum) / static_cast<double>(count);
+        }, nullptr);
+    g_metrics_exporter->register_gauge("e2e_latency_min_ns", "Minimum receive-to-eval latency",
+        [](void*) -> double {
+            uint64_t v = g_e2e_latency_min_ns.load(std::memory_order_relaxed);
+            return v == UINT64_MAX ? 0.0 : static_cast<double>(v);
+        }, nullptr);
+    g_metrics_exporter->register_gauge("e2e_latency_max_ns", "Maximum receive-to-eval latency",
+        [](void*) -> double { return static_cast<double>(g_e2e_latency_max_ns.load(std::memory_order_relaxed)); }, nullptr);
+
+#if defined(COINBASE_USOCKET_ONLY)
+    auto load_atomic_u64 = [](void* ctx) -> uint64_t {
+        auto* val = static_cast<std::atomic<uint64_t>*>(ctx);
+        return val ? val->load(std::memory_order_relaxed) : 0;
+    };
+
+    g_metrics_exporter->register_counter("coinbase_fees_http_ok", "Coinbase fees HTTP success",
+        load_atomic_u64, &adapter::coinbase_metrics::fees_http_ok);
+    g_metrics_exporter->register_counter("coinbase_fees_http_fail", "Coinbase fees HTTP failure",
+        load_atomic_u64, &adapter::coinbase_metrics::fees_http_fail);
+    g_metrics_exporter->register_counter("coinbase_fees_parse_ok", "Coinbase fees parse success",
+        load_atomic_u64, &adapter::coinbase_metrics::fees_parse_ok);
+    g_metrics_exporter->register_counter("coinbase_fees_parse_fail", "Coinbase fees parse failure",
+        load_atomic_u64, &adapter::coinbase_metrics::fees_parse_fail);
+    g_metrics_exporter->register_counter("coinbase_unknown_product_id", "Coinbase WS product_id not in sym_cache",
+        load_atomic_u64, &adapter::coinbase_metrics::unknown_product_id);
+
+    for (int i = 0; i < adapter::coinbase_metrics::kSubCount; ++i) {
+        const char* ch = adapter::coinbase_metrics::sub_channel_name(i);
+        std::string req_name = std::string("coinbase_sub_requested_") + ch;
+        std::string ack_name = std::string("coinbase_sub_acked_") + ch;
+        std::string err_name = std::string("coinbase_sub_errors_") + ch;
+        std::string gap_name = std::string("coinbase_seq_gap_") + ch;
+        std::string ooo_name = std::string("coinbase_seq_out_of_order_") + ch;
+
+        g_metrics_exporter->register_counter(req_name.c_str(), "Coinbase subscribe requested",
+            load_atomic_u64, &adapter::coinbase_metrics::sub_requested[i]);
+        g_metrics_exporter->register_counter(ack_name.c_str(), "Coinbase subscribe acknowledged",
+            load_atomic_u64, &adapter::coinbase_metrics::sub_acked[i]);
+        g_metrics_exporter->register_counter(err_name.c_str(), "Coinbase subscribe errors",
+            load_atomic_u64, &adapter::coinbase_metrics::sub_errors[i]);
+        g_metrics_exporter->register_counter(gap_name.c_str(), "Coinbase sequence gaps",
+            load_atomic_u64, &adapter::coinbase_metrics::seq_gap[i]);
+        g_metrics_exporter->register_counter(ooo_name.c_str(), "Coinbase sequence out of order",
+            load_atomic_u64, &adapter::coinbase_metrics::seq_out_of_order[i]);
+    }
+#endif
 }
 
-bool start_metrics_server() {
+bool start_metrics_server(const MonitoringConfig& monitoring) {
+    if (!monitoring.enabled) {
+        return false;
+    }
     if (!g_metrics_exporter || !*g_metrics_exporter) return false;
     if (g_metrics_exporter->start()) {
-        fprintf(stderr, "📊 Metrics exporter: started on port %d (/metrics, /health)\n", params::apps::METRICS_PORT);
+        fprintf(stderr, "📊 Metrics exporter: started on port %d (/metrics, /health)\n",
+                monitoring.metrics_port);
         return true;
     }
     fprintf(stderr, "⚠️  Metrics exporter: failed to start\n");
@@ -213,10 +294,13 @@ std::vector<VenueCtx> create_venues(
         vcfg.api_passphrase = v.api_passphrase.empty() ? nullptr : v.api_passphrase.c_str();
         vcfg.ed25519_private_key = v.ed25519_private_key.empty() ? nullptr : v.ed25519_private_key.c_str();
         vcfg.use_fix = v.use_fix ? 1 : 0;
+        vcfg.single_ws = v.single_ws ? 1 : 0;
+        vcfg.ws_compression = v.ws_compression ? 1 : 0;
         vcfg.ws_ping_interval_sec = v.ws_ping_interval_sec;
         vcfg.reconnect_delay_ms = params::apps::RECONNECT_DELAY_MS;
         vcfg.max_reconnect_attempts = params::apps::RECONNECT_MAX_ATTEMPTS;
         vcfg.depth_levels = params::buffers::DEPTH_LEVELS;
+        vcfg.order_expire_ms = v.order_expire_ms;
         vcfg.rate_limit_per_sec = v.rest_rate_per_sec;
         vcfg.rate_limit_burst = v.rest_burst;
 
@@ -340,7 +424,7 @@ double configure_arb_coordinator(
                                     v.start_ccy.c_str(), NULL)) {
             printf("✅ Added trading bot for venue %s (id=%d)\n", v.name.c_str(), v.id);
 
-            // Determine fee: config override > API fetch > manual fallback
+            // Determine fee: config override > API fetch (fallback only in readonly)
             double fee = 0.0;
             const char* fee_source = "none";
 
@@ -351,13 +435,16 @@ double configure_arb_coordinator(
                 fee = v.stream->get_taker_fee_bps(v.stream);
                 fee_source = "API";
             }
-            // No manual fallback - fees MUST come from config or API
-
             if (fee > 0.0) {
                 runtime_set_fee_bps_for_venue(ctx, v.id, fee);
                 fprintf(stderr, "   %s (id=%d): %.2f bps (%s)\n", v.name.c_str(), v.id, fee, fee_source);
                 venues_with_fees++;
                 if (fee > max_taker_fee_bps) max_taker_fee_bps = fee;
+            } else if (readonly) {
+                fee_source = "fallback_readonly";
+                runtime_set_fee_bps_for_venue(ctx, v.id, 0.0);
+                fprintf(stderr, "   %s (id=%d): 0.00 bps (%s)\n", v.name.c_str(), v.id, fee_source);
+                venues_with_fees++;
             } else {
                 fprintf(stderr, "   %s (id=%d): NOT SET ⚠️\n", v.name.c_str(), v.id);
             }
@@ -384,7 +471,7 @@ bool validate_trading_mode(const AppConfig& cfg) {
     if (readonly) {
         fprintf(stderr, "\n");
         fprintf(stderr, "╔═══════════════════════════════════════════════════════════════╗\n");
-        fprintf(stderr, "║              READONLY MODE ACTIVE                             ║\n");
+        fprintf(stderr, "║           READONLY/DRY-RUN MODE ACTIVE                        ║\n");
         fprintf(stderr, "║  Mainnet feeds only; order execution is disabled.            ║\n");
         fprintf(stderr, "║  No live trading will be attempted.                          ║\n");
         fprintf(stderr, "╚═══════════════════════════════════════════════════════════════╝\n");

@@ -19,7 +19,7 @@
 #include "http/http_client.h"
 #include "order_event_bus.h"
 #include "../order_event_bus/order_event_bus_core.h"
-#include "websocket/ws_client_async.h"
+#include <websocket/ws_client_async.h>
 #include "parsing/fast_parser.h"
 #include "symbol_cache.h"
 #include "orderbook/flat_orderbook.h"
@@ -100,6 +100,8 @@ protected:
 
     // Optional hook for per-venue WebSocket tuning (no-op by default)
     void configure_ws_client(WsClientAsync&) {}
+    // Optional hook when a WebSocket connection is established (no-op by default)
+    void on_ws_connected() {}
     void on_disconnect() {}
 
     void start_rest_async_worker() {
@@ -318,6 +320,8 @@ protected:
 
         // Record connection time for 24-hour rotation tracking
         state_.connect_time_ns.store(mono_ns_fast(), std::memory_order_relaxed);
+
+        derived().on_ws_connected();
 
         if (was_ever) {
             emit_order_event(OrderEventType::RECONNECT);
@@ -824,6 +828,7 @@ public:
 
             // Pre-allocate all books upfront for O(1) hot path access
             state_.preallocate_books(n_symbols);
+            state_.init_md_diag(n_symbols);
 
             for (size_t i = 0; i < n_symbols; ++i) {
                 std::string canonical = sym_to_canonical(symbols[i]);

@@ -17,9 +17,10 @@ class KrakenAdapter;
 class KrakenWsIn {
 public:
     static void handle_message(KrakenAdapter& adapter, std::string_view msg);
+    static void request_book_resync(KrakenAdapter& adapter, const char* reason, const char* symbol);
 
 private:
-    static void handle_event(KrakenAdapter& adapter, simdjson::dom::element& doc);
+    static bool handle_event(KrakenAdapter& adapter, simdjson::dom::element& doc);
 };
 
 } // namespace adapter

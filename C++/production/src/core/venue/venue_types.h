@@ -63,7 +63,7 @@ typedef struct alignas(params::tuning::CACHE_LINE) venue_quote_t {
     double bid_size;        // 8 bytes
     double ask_size;        // 8 bytes
     uint64_t ts_exchange;   // 8 bytes - exchange timestamp (ns)
-    uint64_t ts_local;      // 8 bytes - local receipt timestamp (ns)
+    uint64_t ts_local;      // 8 bytes - local receipt timestamp (TSC cycles; convert via tsc_to_ns_fast)
     int32_t instrument_id;  // 4 bytes - Fast integer ID for engine lookup (-1 = not set)
     int16_t i0;             // 2 bytes - Base currency index (0-based, row in matrix)
     int16_t j0;             // 2 bytes - Quote currency index (0-based, column in matrix)
@@ -90,7 +90,7 @@ typedef struct alignas(params::tuning::CACHE_LINE) venue_trade_t {
     double price;           // 8 bytes - most accessed
     double size;            // 8 bytes
     uint64_t ts_exchange;   // 8 bytes
-    uint64_t ts_local;      // 8 bytes
+    uint64_t ts_local;      // 8 bytes - local receipt timestamp (TSC cycles; convert via tsc_to_ns_fast)
     int32_t instrument_id;  // 4 bytes - Fast integer ID for engine lookup (-1 = not set)
     int venue_id;           // 4 bytes
     int is_buy;             // 4 bytes - 1 = buyer aggressor, 0 = seller, -1 = unknown
@@ -124,7 +124,7 @@ typedef struct venue_depth_t {
     venue_depth_level_t *asks;
     size_t n_asks;
     uint64_t ts_exchange;
-    uint64_t ts_local;
+    uint64_t ts_local;      // local receipt timestamp (TSC cycles; convert via tsc_to_ns_fast)
 } venue_depth_t;
 
 // Account balance
@@ -134,7 +134,7 @@ typedef struct venue_balance_t {
     double free;            // available for trading
     double locked;          // in open orders
     double total;           // free + locked
-    uint64_t ts_local;
+    uint64_t ts_local;      // local receipt timestamp (TSC cycles; convert via tsc_to_ns_fast)
 } venue_balance_t;
 
 // Order status
@@ -152,7 +152,7 @@ typedef struct venue_order_t {
     double avg_price;
     uint64_t ts_created;
     uint64_t ts_updated;
-    uint64_t ts_local;
+    uint64_t ts_local;      // local receipt timestamp (TSC cycles; convert via tsc_to_ns_fast)
 } venue_order_t;
 
 // Fill/execution
@@ -167,7 +167,7 @@ typedef struct venue_fill_t {
     double commission;
     char commission_asset[params::buffers::CURRENCY_STR_SIZE];
     uint64_t ts_exchange;
-    uint64_t ts_local;
+    uint64_t ts_local;      // local receipt timestamp (TSC cycles; convert via tsc_to_ns_fast)
 } venue_fill_t;
 
 // Connection status

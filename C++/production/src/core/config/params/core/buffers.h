@@ -233,6 +233,7 @@ namespace buffers {
     constexpr size_t WS_TEMP_BUFFER_SMALL      = 128;   // Small WS temp buffer
     constexpr size_t WS_INPUT_BUFFER_SIZE      = 256;   // WS input buffer; LEGACY / UNUSED
     constexpr size_t WS_OUTPUT_BUFFER_SIZE     = 512;   // WS output buffer
+    constexpr size_t WS_SEND_POOL_SLOTS        = 64;    // WS send pool slots (<=64 for bitmask)
     constexpr size_t WS_OUTPUT_BUFFER_MEDIUM   = 256;   // Medium WS output
     constexpr size_t WS_OUTPUT_BUFFER_LARGE    = 384;   // Large WS output
 

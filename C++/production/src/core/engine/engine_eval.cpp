@@ -138,6 +138,7 @@ void eval_all_routes(engine_t *e) {
     if (e->routes.kind != ROUTES_KIND_TRI) return;
 
     const int R = e->routes.n_routes;
+    e->routes_checked += static_cast<uint64_t>(R);
     const int n = e->n_ccy;
     const int start0 = e->start0;
     const double start_qty = e->start_qty;
@@ -419,6 +420,7 @@ void eval_affected_routes(engine_t *e, const std::vector<int>& affected_pairs) {
     const double start_qty = e->start_qty;
     const uint64_t ts = ticks_now_ns();
     const int n_routes = static_cast<int>(route_ids.size());
+    e->routes_checked += static_cast<uint64_t>(n_routes);
     int k_idx = 0;
 
     const int prefetch_mode = (n < params::tuning::PREFETCH_L1_THRESHOLD) ? 0 :

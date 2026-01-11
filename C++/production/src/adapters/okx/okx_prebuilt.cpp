@@ -26,14 +26,11 @@ void OkxPrebuiltOrder::init(const char* okx_symbol, const char* side_str,
         "\"ordType\":\"market\",\"sz\":\"",
         okx_symbol, okx_side);
 
-    // Build suffix: "}
-    suffix[0] = '"';
-    suffix[1] = '}';
-    suffix[2] = '\0';
-    suffix_len = 2;
+    // Build suffix: ","expTime":"
+    suffix_len = snprintf(suffix, sizeof(suffix), "\",\"expTime\":\"");
 }
 
-int OkxPrebuiltOrder::assemble(double qty) {
+int OkxPrebuiltOrder::assemble(double qty, uint64_t exp_time_ms) {
     char* p = body_buf;
 
     // 1. Copy prefix
@@ -43,9 +40,16 @@ int OkxPrebuiltOrder::assemble(double qty) {
     // 2. Write quantity using fast formatting
     p += fast_fmt::qty_to_str(qty, qty_precision, p);
 
-    // 3. Copy suffix
+    // 3. Copy suffix (expTime key)
     memcpy(p, suffix, suffix_len);
     p += suffix_len;
+
+    // 4. Write expTime
+    p += fast_fmt::u64_to_str(exp_time_ms, p);
+
+    // 5. Close JSON
+    *p++ = '"';
+    *p++ = '}';
 
     *p = '\0';
     body_len = static_cast<int>(p - body_buf);

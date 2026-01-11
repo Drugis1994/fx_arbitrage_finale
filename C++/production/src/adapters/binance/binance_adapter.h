@@ -111,6 +111,10 @@ private:
 
     // Zero-allocation signing for prebuilt orders (returns view into thread-local buffer)
     std::string_view sign_query_view(std::string_view query);
+    std::string sign_query_encoded(std::string_view encoded);
+    std::string_view sign_query_view_encoded(std::string_view encoded);
+    std::string build_signed_query(std::string_view raw_query);
+    std::string_view build_signed_query_view(std::string_view raw_query);
 
     // Symbol-indexed prebuilt order cache for production use
     // Initialized during load_exchange_info() for all trading symbols
@@ -153,6 +157,9 @@ private:
     static double sj_get_double(simdjson::ondemand::value& v);
     static uint64_t sj_get_uint64(simdjson::ondemand::value& v);
     static int64_t sj_get_int64(simdjson::ondemand::value& v);
+    static bool sj_try_get_double(simdjson::ondemand::value& v, double& out);
+    static bool sj_try_get_uint64(simdjson::ondemand::value& v, uint64_t& out);
+    static bool sj_try_get_int64(simdjson::ondemand::value& v, int64_t& out);
 
     std::shared_ptr<WsClientAsync> user_ws_client_;
     // Cache-line aligned to prevent false sharing between user WS state
@@ -163,6 +170,7 @@ private:
     std::thread user_ws_keepalive_thread_;
     alignas(params::tuning::CACHE_LINE * 2) std::atomic<bool> user_ws_keepalive_running_{false};
     int user_ws_keepalive_sec_{params::venues::binance::WS_KEEPALIVE_SEC};
+    std::string single_partial_depth_symbol_;
 };
 
 // Traits specialization

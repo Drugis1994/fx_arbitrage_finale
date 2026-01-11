@@ -87,6 +87,33 @@ void CoinbaseWsOut::start(CoinbaseAdapter& adapter, const std::vector<std::strin
     adapter.user_ws_client_->set_on_connect([&adapter]() {
         bool was_ever = adapter.user_ws_ever_connected_.exchange(true, std::memory_order_relaxed);
         adapter.user_ws_connected_.store(true, std::memory_order_relaxed);
+        std::string sub_payload = adapter.build_user_subscribe_payload(adapter.user_ws_symbols_);
+        if (!sub_payload.empty()) {
+            size_t start = 0;
+            size_t end = sub_payload.find('\n');
+            bool first = true;
+            while (end != std::string::npos) {
+                std::string msg = sub_payload.substr(start, end - start);
+                if (!msg.empty()) {
+                    if (first) {
+                        adapter.user_ws_client_->set_write_payload(msg);
+                        first = false;
+                    } else {
+                        adapter.user_ws_client_->add_write_payload(msg);
+                    }
+                }
+                start = end + 1;
+                end = sub_payload.find('\n', start);
+            }
+            std::string remaining = sub_payload.substr(start);
+            if (!remaining.empty()) {
+                if (first) {
+                    adapter.user_ws_client_->set_write_payload(remaining);
+                } else {
+                    adapter.user_ws_client_->add_write_payload(remaining);
+                }
+            }
+        }
         if (was_ever) {
             OrderEvent ev{};
             ev.venue_id = adapter.state_.venue_id;
@@ -167,10 +194,20 @@ void CoinbaseWsOut::handle_message(CoinbaseAdapter& adapter, std::string_view ms
             return;
         }
         if (type_sv == "error") {
+            std::string_view channel_sv;
+            auto channel_result = doc["channel"];
+            if (!channel_result.error() && channel_result.is_string()) {
+                channel_sv = channel_result.get_string().value();
+            }
             std::string_view msg_sv;
             if (doc["message"].get_string().get(msg_sv)) msg_sv = std::string_view{};
-            log_event("coinbase", "user_sub_error", "msg=%.*s",
-                      (int)msg_sv.size(), msg_sv.data());
+            std::string_view reason_sv;
+            if (doc["reason"].get_string().get(reason_sv)) reason_sv = std::string_view{};
+            log_event("coinbase", "user_sub_error", "channel=%.*s msg=%.*s reason=%.*s payload=%.*s",
+                      (int)channel_sv.size(), channel_sv.data(),
+                      (int)msg_sv.size(), msg_sv.data(),
+                      (int)reason_sv.size(), reason_sv.data(),
+                      (int)msg.size(), msg.data());
             return;
         }
     }

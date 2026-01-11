@@ -1,0 +1,9 @@
+FINDINGS (Coinbase adapter audit, Usocket Adapters)
+
+- Dead/unused: legacy `production/src/adapters/coinbase/coinbase_rest_orders.h` remains unused in the old adapters tree (left untouched); it is not present under `production/src/Usocket Adapters/`.
+- Duplicated helpers/constants: no remaining duplication in Usocket Adapters; endpoints/paths/channels are centralized in `production/src/Usocket Adapters/coinbase/coinbase_constants.h`, nonce generation in `production/src/Usocket Adapters/coinbase/coinbase_nonce.h`, HTTP opts in `production/src/Usocket Adapters/coinbase/coinbase_http_utils.h`.
+- nlohmann::json usage: `production/src/Usocket Adapters/coinbase/coinbase_adapter.cpp`, `production/src/Usocket Adapters/coinbase/coinbase_adapter_trading.cpp`, `production/src/Usocket Adapters/coinbase/coinbase_exchange_info.cpp` (DOM parse + string conversions on medium/low paths).
+- String allocations on hot/medium paths: `production/src/Usocket Adapters/coinbase/coinbase_ws_output.cpp` assigns `client_order_id`, `venue_order_id`, and `symbol` into `OrderEvent` per order; `production/src/Usocket Adapters/coinbase/coinbase_adapter.cpp` splits subscription payloads with `substr` allocations when resubscribing.
+- Numeric conversions in loops: none found in Usocket Adapters (fast_parse used for WS; REST parsing still uses nlohmann DOM).
+- Pending order tracking: indexed maps (`pending_orders_by_ptr_`, `pending_orders_by_venue_`) remove prior O(n) scans; no linear map walks remain in `poll_async_order_impl` or `update_pending_async_order`.
+- Boost.Asio/Beast touch points: public interfaces still accept `boost::asio::io_context` for compatibility, but networking is now handled by uSockets in `production/src/Usocket Adapters/common/websocket/ws_client_async.cpp` and `production/src/Usocket Adapters/common/http/http_client.cpp`.

@@ -262,7 +262,7 @@ static void apply_env_overrides(VenueConfig &v, const AppConfig &global_defaults
 static bool is_allowed_venue_type(const std::string& type)
 {
     static const char* allowed[] = {
-        "binance", "binance_native",
+        "binance", "binance_native", "binance_sbe", "binance_sbe_native",
         "okx", "okx_native",
         "kraken", "kraken_native",
         "coinbase", "coinbase_native",
@@ -394,6 +394,20 @@ static bool parse_config_file(const char *path, AppConfig &cfg)
     if (j.contains("staged_run_max_venues"))
         cfg.staged_run_max_venues = j["staged_run_max_venues"].get<int>();
 
+    if (j.contains("monitoring") && j["monitoring"].is_object()) {
+        const auto& m = j["monitoring"];
+        if (m.contains("bind_address"))
+            cfg.monitoring.bind_address = m["bind_address"].get<std::string>();
+        if (m.contains("metrics_port"))
+            cfg.monitoring.metrics_port = m["metrics_port"].get<uint16_t>();
+        if (m.contains("max_connections"))
+            cfg.monitoring.max_connections = static_cast<size_t>(m["max_connections"].get<int>());
+        if (m.contains("metrics_prefix"))
+            cfg.monitoring.metrics_prefix = m["metrics_prefix"].get<std::string>();
+        if (m.contains("enabled"))
+            cfg.monitoring.enabled = m["enabled"].get<bool>();
+    }
+
     // Parse pair arb detection config
     if (j.contains("pair_arb_detection") && j["pair_arb_detection"].is_object()) {
         const auto& pa = j["pair_arb_detection"];
@@ -464,6 +478,10 @@ static bool parse_config_file(const char *path, AppConfig &cfg)
                 vc.start_ccy = v["start_ccy"].get<std::string>();
             if (v.contains("use_fix"))
                 vc.use_fix = v["use_fix"].get<bool>();
+            if (v.contains("single_ws"))
+                vc.single_ws = v["single_ws"].get<bool>();
+            if (v.contains("ws_compression"))
+                vc.ws_compression = v["ws_compression"].get<bool>();
             std::vector<std::string> file_list;
             std::vector<std::string> config_list;
             bool instruments_file_present = false;
@@ -556,6 +574,8 @@ static bool parse_config_file(const char *path, AppConfig &cfg)
                 vc.log_time_drift = v["log_time_drift"].get<bool>();
             if (v.contains("use_depth"))
                 vc.use_depth = v["use_depth"].get<bool>();
+            if (v.contains("order_expire_ms"))
+                vc.order_expire_ms = v["order_expire_ms"].get<int>();
             if (v.contains("http_verify_tls"))
             {
                 vc.http_verify_tls = v["http_verify_tls"].get<bool>();
@@ -613,6 +633,8 @@ int load_config(AppConfig &out, const char *path_opt)
     }
     if (!dotenv::is_loaded())
         dotenv::load_near_config(path);
+    if (!dotenv::is_loaded())
+        dotenv::load();  // Fallback to CWD .env when config lives elsewhere (e.g. /tmp)
 
     bool loaded_from_file = parse_config_file(path, out);
     if (!loaded_from_file)
@@ -647,7 +669,11 @@ int load_config(AppConfig &out, const char *path_opt)
 
     if (dotenv::is_loaded())
     {
-        fprintf(stderr, "✓ Loaded .env\n");
+        const std::string& env_path = dotenv::loaded_path();
+        if (!env_path.empty())
+            fprintf(stderr, "✓ Loaded .env (%s)\n", env_path.c_str());
+        else
+            fprintf(stderr, "✓ Loaded .env\n");
         fprintf(stderr, "Venue credential status:\n");
         for (const auto &v : out.venues)
         {
@@ -666,6 +692,8 @@ int load_config(AppConfig &out, const char *path_opt)
                     pass_status);
         }
         fprintf(stderr, "\n");
+    } else {
+        fprintf(stderr, "⚠️  .env not loaded (no CONFIG_PATH-local or CWD .env)\n");
     }
 
     if (loaded_from_file)
@@ -726,7 +754,7 @@ int load_config(AppConfig &out, const char *path_opt)
         if (v.type.empty() || !is_allowed_venue_type(v.type))
         {
             std::cerr << "ERROR: Unsupported venue type '" << v.type << "' for venue '"
-                      << v.name << "'. Allowed: binance, okx, kraken, coinbase.\n";
+                      << v.name << "'. Allowed: binance, binance_sbe, okx, kraken, coinbase.\n";
             return 1;
         }
     }

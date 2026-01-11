@@ -15,6 +15,7 @@
 #include "trading/bot/tri_audit.h"
 #include "infra/tsc_timer.h"
 #include "health/metrics.h"
+#include "apps/loop/statistics.h"
 
 #include <unordered_map>
 
@@ -362,8 +363,14 @@ int trading_bot_init(TradingBot *bot, runtime_ctx *rt, const char *start_ccy,
     bot->cached_taker_fee_bps = taker_fee_bps;
 
     if (taker_fee_bps <= 0.0) {
-        log_error("trading", "no_fees", "venue did not provide trading fees - check API credentials");
-        return 0;
+        const bool readonly_mode = (bot->cfg.max_notional_start <= 0.0);
+        if (!readonly_mode) {
+            log_error("trading", "no_fees", "venue did not provide trading fees - check API credentials");
+            return 0;
+        }
+        log_warn("trading", "no_fees_readonly", "venue missing fees; using 0 bps for readonly eval");
+        taker_fee_bps = 0.0;
+        bot->cached_taker_fee_bps = 0.0;
     }
 
     log_info("trading", "fees_loaded", "taker=%.2f bps, maker=%.2f bps", taker_fee_bps, maker_fee_bps);
@@ -541,6 +548,14 @@ size_t trading_bot_step(TradingBot *bot) {
         return 0;
 
     uint64_t now_ns = ticks_now_ns();
+    if (!stats::metrics_valid()) [[unlikely]] {
+        static bool warned = false;
+        if (!warned) {
+            log_warn("trading", "metrics_invalid", "metrics invalid; trading disabled");
+            warned = true;
+        }
+        return 0;
+    }
 
     // Tick active execution first
     if (bot->active_tri) {

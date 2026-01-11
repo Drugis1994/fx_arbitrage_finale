@@ -3,6 +3,7 @@
 // Extracted from base_adapter.h for better organization
 
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <mutex>
@@ -18,9 +19,14 @@
 #include "config/params.h"
 #include "utils/timer.h"
 #include "adapter_utils.h"
-#include "websocket/ws_client_async.h"
+#include <websocket/ws_client_async.h>
 #include "symbol_cache.h"
 #include "orderbook/hft_orderbook.h"
+
+// Adapter market-data diagnostics availability (non-uSockets)
+#ifndef ADAPTER_MD_DIAG
+#define ADAPTER_MD_DIAG 1
+#endif
 
 // Forward declarations
 struct runtime_ctx;
@@ -46,6 +52,68 @@ struct BookStringHash {
 };
 
 // =============================================================================
+// Market-data diagnostics (per instrument)
+// =============================================================================
+enum MdSubAckMask : uint8_t {
+    MD_SUB_ACK_TICKER = 1u << 0,
+    MD_SUB_ACK_L2 = 1u << 1,
+    MD_SUB_ACK_TRADES = 1u << 2
+};
+
+enum class MdSupportState : uint8_t {
+    Unknown = 0,
+    Supported = 1,
+    Unsupported = 2
+};
+
+enum class MdInvalidReason : uint8_t {
+    None = 0,
+    MissingBid,
+    MissingAsk,
+    NotReady,
+    GapActive,
+    ParseFail,
+    NoBook,
+    NoSymbolMap,
+    Unsupported
+};
+
+struct MdDiag {
+    std::atomic<uint64_t> last_quote_ns{0};
+    std::atomic<uint64_t> last_l2_ns{0};
+    std::atomic<uint64_t> last_trade_ns{0};
+    std::atomic<uint64_t> last_invalid_ns{0};
+    std::atomic<uint8_t> last_invalid_reason{static_cast<uint8_t>(MdInvalidReason::None)};
+    std::atomic<uint8_t> sub_ack_mask{0};
+    std::atomic<uint8_t> md_support{static_cast<uint8_t>(MdSupportState::Unknown)};
+
+    MdDiag() = default;
+    MdDiag(const MdDiag& other) noexcept {
+        last_quote_ns.store(other.last_quote_ns.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        last_l2_ns.store(other.last_l2_ns.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        last_trade_ns.store(other.last_trade_ns.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        last_invalid_ns.store(other.last_invalid_ns.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        last_invalid_reason.store(other.last_invalid_reason.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        sub_ack_mask.store(other.sub_ack_mask.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        md_support.store(other.md_support.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    }
+    MdDiag& operator=(const MdDiag& other) noexcept {
+        if (this != &other) {
+            last_quote_ns.store(other.last_quote_ns.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            last_l2_ns.store(other.last_l2_ns.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            last_trade_ns.store(other.last_trade_ns.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            last_invalid_ns.store(other.last_invalid_ns.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            last_invalid_reason.store(other.last_invalid_reason.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            sub_ack_mask.store(other.sub_ack_mask.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            md_support.store(other.md_support.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        }
+        return *this;
+    }
+    MdDiag(MdDiag&& other) noexcept : MdDiag(other) {}
+    MdDiag& operator=(MdDiag&& other) noexcept { return (*this = other); }
+};
+
+// =============================================================================
 // CommonState - Shared state for all adapters
 // =============================================================================
 struct CommonState {
@@ -59,10 +127,13 @@ struct CommonState {
     std::string api_passphrase;  // Coinbase/KuCoin
     std::string ed25519_private_key;  // Binance Ed25519 signing
     bool use_fix{false};              // Use FIX API for order execution (Binance only)
+    bool ws_compression{false};       // permessage-deflate (default off for HFT)
     int ws_ping_sec{params::network::DEFAULT_PING_SEC};
     int depth_levels{params::buffers::DEPTH_LEVELS};
+    int order_expire_ms{0};
     double taker_fee_bps{0.0};
     double maker_fee_bps{0.0};
+    std::atomic<bool> fees_confirmed{false};
 
     // Connection - HFT-grade async WebSocket
     // Cache-line aligned to prevent false sharing
@@ -117,6 +188,7 @@ struct CommonState {
     // COLD PATH: symbol -> book lookup for backward compatibility
     std::unordered_map<std::string, hft::HftOrderBook*, BookStringHash, std::equal_to<>> books;
     std::mutex books_mtx;  // Only for map access (add/find), not for book reads
+    std::vector<MdDiag> md_diag;
 
     // Pre-allocate books for all subscribed symbols (call during subscription)
     // This eliminates mutex lock and hash lookup on hot path
@@ -128,6 +200,11 @@ struct CommonState {
             books_storage.push_back(std::make_unique<hft::HftOrderBook>());
             books_vec[i] = books_storage.back().get();
         }
+    }
+
+    void init_md_diag(size_t n_symbols) {
+        md_diag.clear();
+        md_diag.resize(n_symbols);
     }
 
     // Link book to symbol in map (call after preallocate_books, during subscription)
@@ -329,7 +406,7 @@ struct CommonState {
         double min_notional{0.0};
         double price_tick{0.0};
     };
-    std::unordered_map<std::string, InstrumentMeta> meta;
+    std::unordered_map<std::string, InstrumentMeta, BookStringHash, std::equal_to<>> meta;
     std::mutex meta_mtx;
     std::atomic<bool> meta_sealed{false};  // Lock-free after metadata load complete
 

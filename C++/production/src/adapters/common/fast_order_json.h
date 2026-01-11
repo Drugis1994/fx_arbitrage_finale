@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <string_view>
 #include "core/config/params.h"
+#include "adapters/kraken/kraken_constants.h"
 
 namespace fast_json {
 
@@ -261,17 +262,26 @@ inline int build_bybit_limit_order(char* buf, const char* req_id, uint64_t times
 // =============================================================================
 // OKX Market Order JSON Builder
 // =============================================================================
-// Format: {"id":"<id>","op":"order","args":[{"instId":"<sym>","tdMode":"cash",
-//          "side":"<side>","ordType":"market","sz":"<qty>","clOrdId":"<id>"}]}
+// Format: {"id":"<id>","op":"order","expTime":"<ms>","args":[{...}]}
+// expTime: Request effective deadline in Unix ms (TOP LEVEL per OKX docs)
+// See: https://www.okx.com/docs-v5/en/#order-book-trading-trade-ws-place-order
 
 [[gnu::hot]]
 inline int build_okx_market_order(char* buf, const char* req_id,
-                                   const char* symbol, const char* side, double qty) {
+                                   const char* symbol, const char* side, double qty,
+                                   uint64_t exp_time_ms = 0) {
     char* p = buf;
 
     p = append_lit(p, R"({"id":")");
     p = append_cstr(p, req_id);
-    p = append_lit(p, R"(","op":"order","args":[{"instId":")");
+    p = append_lit(p, R"(","op":"order")");
+    // expTime at TOP LEVEL (per OKX docs) - request expires if not processed by this time
+    if (exp_time_ms > 0) {
+        p = append_lit(p, R"(,"expTime":")");
+        p = append_u64(p, exp_time_ms);
+        p = append_lit(p, R"(")");
+    }
+    p = append_lit(p, R"(,"args":[{"instId":")");
     p = append_cstr(p, symbol);
     p = append_lit(p, R"(","tdMode":"cash","side":")");
     p = append_cstr(p, side);
@@ -288,16 +298,25 @@ inline int build_okx_market_order(char* buf, const char* req_id,
 // =============================================================================
 // OKX Limit Order JSON Builder
 // =============================================================================
+// expTime: Request effective deadline in Unix ms (TOP LEVEL per OKX docs)
 
 [[gnu::hot]]
 inline int build_okx_limit_order(char* buf, const char* req_id,
                                   const char* symbol, const char* side, double qty,
-                                  double price, const char* ord_type) {
+                                  double price, const char* ord_type,
+                                  uint64_t exp_time_ms = 0) {
     char* p = buf;
 
     p = append_lit(p, R"({"id":")");
     p = append_cstr(p, req_id);
-    p = append_lit(p, R"(","op":"order","args":[{"instId":")");
+    p = append_lit(p, R"(","op":"order")");
+    // expTime at TOP LEVEL (per OKX docs) - request expires if not processed by this time
+    if (exp_time_ms > 0) {
+        p = append_lit(p, R"(,"expTime":")");
+        p = append_u64(p, exp_time_ms);
+        p = append_lit(p, R"(")");
+    }
+    p = append_lit(p, R"(,"args":[{"instId":")");
     p = append_cstr(p, symbol);
     p = append_lit(p, R"(","tdMode":"cash","side":")");
     p = append_cstr(p, side);
@@ -478,6 +497,370 @@ inline int build_okx_cancel_order(char* buf, const char* req_id,
     p = append_lit(p, R"(","ordId":")");
     p = append_cstr(p, order_id);
     p = append_lit(p, R"("}]})");
+
+    *p = '\0';
+    return static_cast<int>(p - buf);
+}
+
+// =============================================================================
+// Coinbase Advanced Trade API JSON Builders (REST)
+// =============================================================================
+// Coinbase uses REST for orders with nested order_configuration
+// Format: {"client_order_id":"<id>","product_id":"<sym>","side":"<side>",
+//          "order_configuration":{<type-specific>}}
+// Eliminates snprintf overhead (~100-200ns) by using direct memory writes
+
+// Market IOC order
+[[gnu::hot]]
+inline int build_coinbase_market_ioc(char* buf, const char* client_order_id,
+                                      const char* product_id, const char* side,
+                                      double base_size) {
+    char* p = buf;
+
+    p = append_lit(p, R"({"client_order_id":")");
+    p = append_cstr(p, client_order_id);
+    p = append_lit(p, R"(","product_id":")");
+    p = append_cstr(p, product_id);
+    p = append_lit(p, R"(","side":")");
+    p = append_cstr(p, side);
+    p = append_lit(p, R"(","order_configuration":{"market_market_ioc":{"base_size":")");
+    p = append_dbl(p, base_size);
+    p = append_lit(p, R"("}}})");
+
+    *p = '\0';
+    return static_cast<int>(p - buf);
+}
+
+// Limit IOC order
+[[gnu::hot]]
+inline int build_coinbase_limit_ioc(char* buf, const char* client_order_id,
+                                     const char* product_id, const char* side,
+                                     double base_size, double limit_price) {
+    char* p = buf;
+
+    p = append_lit(p, R"({"client_order_id":")");
+    p = append_cstr(p, client_order_id);
+    p = append_lit(p, R"(","product_id":")");
+    p = append_cstr(p, product_id);
+    p = append_lit(p, R"(","side":")");
+    p = append_cstr(p, side);
+    p = append_lit(p, R"(","order_configuration":{"limit_limit_ioc":{"base_size":")");
+    p = append_dbl(p, base_size);
+    p = append_lit(p, R"(","limit_price":")");
+    p = append_dbl(p, limit_price);
+    p = append_lit(p, R"("}}})");
+
+    *p = '\0';
+    return static_cast<int>(p - buf);
+}
+
+// Limit GTC order (Good Till Cancelled)
+[[gnu::hot]]
+inline int build_coinbase_limit_gtc(char* buf, const char* client_order_id,
+                                     const char* product_id, const char* side,
+                                     double base_size, double limit_price,
+                                     bool post_only = false) {
+    char* p = buf;
+
+    p = append_lit(p, R"({"client_order_id":")");
+    p = append_cstr(p, client_order_id);
+    p = append_lit(p, R"(","product_id":")");
+    p = append_cstr(p, product_id);
+    p = append_lit(p, R"(","side":")");
+    p = append_cstr(p, side);
+    p = append_lit(p, R"(","order_configuration":{"limit_limit_gtc":{"base_size":")");
+    p = append_dbl(p, base_size);
+    p = append_lit(p, R"(","limit_price":")");
+    p = append_dbl(p, limit_price);
+    p = append_lit(p, R"(","post_only":)");
+    p = append_cstr(p, post_only ? "true" : "false");
+    p = append_lit(p, R"(}}})");
+
+    *p = '\0';
+    return static_cast<int>(p - buf);
+}
+
+// Limit FOK order (Fill Or Kill)
+[[gnu::hot]]
+inline int build_coinbase_limit_fok(char* buf, const char* client_order_id,
+                                     const char* product_id, const char* side,
+                                     double base_size, double limit_price) {
+    char* p = buf;
+
+    p = append_lit(p, R"({"client_order_id":")");
+    p = append_cstr(p, client_order_id);
+    p = append_lit(p, R"(","product_id":")");
+    p = append_cstr(p, product_id);
+    p = append_lit(p, R"(","side":")");
+    p = append_cstr(p, side);
+    p = append_lit(p, R"(","order_configuration":{"limit_limit_fok":{"base_size":")");
+    p = append_dbl(p, base_size);
+    p = append_lit(p, R"(","limit_price":")");
+    p = append_dbl(p, limit_price);
+    p = append_lit(p, R"("}}})");
+
+    *p = '\0';
+    return static_cast<int>(p - buf);
+}
+
+// Cancel order
+[[gnu::hot]]
+inline int build_coinbase_cancel_order(char* buf, const char* order_id) {
+    char* p = buf;
+
+    p = append_lit(p, R"({"order_ids":[")");
+    p = append_cstr(p, order_id);
+    p = append_lit(p, R"("]})");
+
+    *p = '\0';
+    return static_cast<int>(p - buf);
+}
+
+// =============================================================================
+// Kraken WS v2 JSON Builders
+// =============================================================================
+
+// Format RFC3339 deadline timestamp: YYYY-MM-DDTHH:MM:SS.sssZ
+// Takes wall clock milliseconds and adds offset_ms to get deadline time
+[[gnu::always_inline]]
+inline char* format_deadline_rfc3339(char* buf, uint64_t deadline_ms) {
+    // Convert to seconds and remaining milliseconds
+    uint64_t secs = deadline_ms / 1000;
+    uint64_t ms = deadline_ms % 1000;
+
+    // Calculate date/time components (using Unix epoch: 1970-01-01)
+    // Days since epoch
+    uint64_t days = secs / 86400;
+    uint64_t time_of_day = secs % 86400;
+    uint64_t hours = time_of_day / 3600;
+    uint64_t minutes = (time_of_day % 3600) / 60;
+    uint64_t seconds = time_of_day % 60;
+
+    // Calculate year, month, day from days since epoch (Howard Hinnant's algorithm)
+    int64_t z = static_cast<int64_t>(days) + 719468;
+    int era = (z >= 0 ? static_cast<int>(z) : static_cast<int>(z - 146096)) / 146097;
+    unsigned doe = static_cast<unsigned>(z - era * 146097);
+    unsigned yoe = (doe - doe/1460 + doe/36524 - doe/146096) / 365;
+    int y = static_cast<int>(yoe) + era * 400;
+    unsigned doy = doe - (365*yoe + yoe/4 - yoe/100);
+    unsigned mp = (5*doy + 2) / 153;
+    unsigned d = doy - (153*mp + 2) / 5 + 1;
+    unsigned m = mp + (mp < 10 ? 3 : -9);
+    y += (m <= 2);
+
+    // Format: YYYY-MM-DDTHH:MM:SS.sssZ
+    char* p = buf;
+    // Year
+    *p++ = '0' + (y / 1000) % 10;
+    *p++ = '0' + (y / 100) % 10;
+    *p++ = '0' + (y / 10) % 10;
+    *p++ = '0' + y % 10;
+    *p++ = '-';
+    // Month
+    *p++ = '0' + m / 10;
+    *p++ = '0' + m % 10;
+    *p++ = '-';
+    // Day
+    *p++ = '0' + d / 10;
+    *p++ = '0' + d % 10;
+    *p++ = 'T';
+    // Hours
+    *p++ = '0' + hours / 10;
+    *p++ = '0' + hours % 10;
+    *p++ = ':';
+    // Minutes
+    *p++ = '0' + minutes / 10;
+    *p++ = '0' + minutes % 10;
+    *p++ = ':';
+    // Seconds
+    *p++ = '0' + seconds / 10;
+    *p++ = '0' + seconds % 10;
+    *p++ = '.';
+    // Milliseconds
+    *p++ = '0' + (ms / 100) % 10;
+    *p++ = '0' + (ms / 10) % 10;
+    *p++ = '0' + ms % 10;
+    *p++ = 'Z';
+
+    return p;
+}
+
+// Build Kraken IOC order with optional deadline parameter
+// deadline_ms: 0 = no deadline (default), >0 = absolute wall clock time in ms
+// From Kraken docs: deadline range is 500ms to 60s from current time
+[[gnu::hot]]
+inline int build_kraken_ioc_order(char* buf, uint64_t req_id,
+                                  std::string_view symbol,
+                                  std::string_view side,
+                                  double qty,
+                                  double price,
+                                  std::string_view token,
+                                  std::string_view client_order_id,
+                                  uint64_t deadline_ms = 0) {
+    char* p = buf;
+
+    p = append_lit(p, R"({")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldMethod);
+    p = append_lit(p, R"(":")");
+    p = append_cstr(p, adapter::kraken::kWsMethodAddOrder);
+    p = append_lit(p, R"(",")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldParams);
+    p = append_lit(p, R"(":{"order_type":")");
+    p = append_cstr(p, adapter::kraken::kOrderTypeLimit);
+    p = append_lit(p, R"(","side":")");
+    p = append_str(p, side.data(), side.size());
+    p = append_lit(p, R"(","order_qty":)");
+    p = append_dbl(p, qty);
+    p = append_lit(p, R"(,")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldSymbol);
+    p = append_lit(p, R"(":")");
+    p = append_str(p, symbol.data(), symbol.size());
+    p = append_lit(p, R"(,")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldToken);
+    p = append_lit(p, R"(":")");
+    p = append_str(p, token.data(), token.size());
+    p = append_lit(p, R"(","limit_price":)");
+    p = append_dbl(p, price);
+    p = append_lit(p, R"(,"time_in_force":")");
+    p = append_cstr(p, adapter::kraken::kTimeInForceIoc);
+    p = append_lit(p, R"(")");
+    if (!client_order_id.empty()) {
+        p = append_lit(p, R"(,"cl_ord_id":")");
+        p = append_str(p, client_order_id.data(), client_order_id.size());
+        p = append_lit(p, R"(")");
+    }
+    // Add deadline if specified (protects against latency on time-sensitive orders)
+    if (deadline_ms > 0) {
+        p = append_lit(p, R"(,"deadline":")");
+        p = format_deadline_rfc3339(p, deadline_ms);
+        p = append_lit(p, R"(")");
+    }
+    p = append_lit(p, R"(},")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldReqId);
+    p = append_lit(p, R"(":)");
+    p = append_u64(p, req_id);
+    p = append_lit(p, R"(})");
+
+    *p = '\0';
+    return static_cast<int>(p - buf);
+}
+
+[[gnu::hot]]
+inline int build_kraken_cancel_after(char* buf, uint64_t req_id,
+                                     int timeout_sec,
+                                     std::string_view token) {
+    char* p = buf;
+
+    p = append_lit(p, R"({")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldMethod);
+    p = append_lit(p, R"(":")");
+    p = append_cstr(p, adapter::kraken::kWsMethodCancelAllOrdersAfter);
+    p = append_lit(p, R"(",")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldParams);
+    p = append_lit(p, R"(":{"timeout":)");
+    p = append_u64(p, static_cast<uint64_t>(timeout_sec));
+    p = append_lit(p, R"(,")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldToken);
+    p = append_lit(p, R"(":")");
+    p = append_str(p, token.data(), token.size());
+    p = append_lit(p, R"(},")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldReqId);
+    p = append_lit(p, R"(":)");
+    p = append_u64(p, req_id);
+    p = append_lit(p, R"(})");
+
+    *p = '\0';
+    return static_cast<int>(p - buf);
+}
+
+[[gnu::hot]]
+inline int build_kraken_cancel_all(char* buf, uint64_t req_id,
+                                   std::string_view token) {
+    char* p = buf;
+
+    p = append_lit(p, R"({")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldMethod);
+    p = append_lit(p, R"(":")");
+    p = append_cstr(p, adapter::kraken::kWsMethodCancelAll);
+    p = append_lit(p, R"(",")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldParams);
+    p = append_lit(p, "\":{\"");
+    p = append_cstr(p, adapter::kraken::kJsonFieldToken);
+    p = append_lit(p, "\":\"");
+    p = append_str(p, token.data(), token.size());
+    p = append_lit(p, "\"},\"");
+    p = append_cstr(p, adapter::kraken::kJsonFieldReqId);
+    p = append_lit(p, "\":");
+    p = append_u64(p, req_id);
+    p = append_lit(p, R"(})");
+
+    *p = '\0';
+    return static_cast<int>(p - buf);
+}
+
+[[gnu::hot]]
+inline int build_kraken_subscribe_executions(char* buf, uint64_t req_id,
+                                             std::string_view token,
+                                             bool snap_trades,
+                                             bool snap_orders,
+                                             bool order_status) {
+    char* p = buf;
+
+    p = append_lit(p, R"({")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldMethod);
+    p = append_lit(p, R"(":")");
+    p = append_cstr(p, adapter::kraken::kWsMethodSubscribe);
+    p = append_lit(p, R"(",")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldParams);
+    p = append_lit(p, R"(":{"channel":")");
+    p = append_cstr(p, adapter::kraken::kWsChannelExecutions);
+    p = append_lit(p, R"(",")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldToken);
+    p = append_lit(p, R"(":")");
+    p = append_str(p, token.data(), token.size());
+    p = append_lit(p, R"(","snap_trades":)");
+    p = append_cstr(p, snap_trades ? "true" : "false");
+    p = append_lit(p, R"(,"snap_orders":)");
+    p = append_cstr(p, snap_orders ? "true" : "false");
+    p = append_lit(p, R"(,"order_status":)");
+    p = append_cstr(p, order_status ? "true" : "false");
+    p = append_lit(p, R"(},")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldReqId);
+    p = append_lit(p, R"(":)");
+    p = append_u64(p, req_id);
+    p = append_lit(p, R"(})");
+
+    *p = '\0';
+    return static_cast<int>(p - buf);
+}
+
+[[gnu::hot]]
+inline int build_kraken_subscribe_balances(char* buf, uint64_t req_id,
+                                           std::string_view token,
+                                           bool snapshot) {
+    char* p = buf;
+
+    p = append_lit(p, R"({")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldMethod);
+    p = append_lit(p, R"(":")");
+    p = append_cstr(p, adapter::kraken::kWsMethodSubscribe);
+    p = append_lit(p, R"(",")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldParams);
+    p = append_lit(p, R"(":{"channel":")");
+    p = append_cstr(p, adapter::kraken::kWsChannelBalances);
+    p = append_lit(p, R"(",")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldToken);
+    p = append_lit(p, R"(":")");
+    p = append_str(p, token.data(), token.size());
+    p = append_lit(p, R"(",")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldSnapshot);
+    p = append_lit(p, R"(":)");
+    p = append_cstr(p, snapshot ? "true" : "false");
+    p = append_lit(p, R"(},")");
+    p = append_cstr(p, adapter::kraken::kJsonFieldReqId);
+    p = append_lit(p, R"(":)");
+    p = append_u64(p, req_id);
+    p = append_lit(p, R"(})");
 
     *p = '\0';
     return static_cast<int>(p - buf);

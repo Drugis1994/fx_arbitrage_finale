@@ -64,14 +64,23 @@
 #include "config/config.h"
 #include "venue/venue_symbol_normalizer.h"
 #include "venue/venue_stream.h"
+#if defined(COINBASE_USOCKET_ONLY)
+#include "coinbase_adapter.h"
+#elif defined(BINANCE_SBE_USOCKET_ONLY)
+#include "binance_sbe_adapter.h"
+#elif defined(OKX_USOCKET_ONLY)
+#include "okx_adapter.h"
+#else
 #include "binance_adapter.h"
 #include "kraken_adapter.h"
 #include "coinbase_adapter.h"
 #include "okx_adapter.h"
+#endif
 #include "cpu_affinity.h"
 #include "tsc_timer.h"
 #include "core/utils/timer.h"
 #include "adapters/common/http/http_client.h"
+#include "adapters/common/adapter_state.h"
 #include <curl/curl.h>
 #include "order_executor.h"
 #include "trade_log.h"
@@ -169,8 +178,702 @@ static uint64_t now_ns() {
     return timer::mono_ns();
 }
 
+static uint64_t metrics_now_ns() {
+    return stats::metrics_valid() ? timer::mono_ns_fast() : timer::mono_ns();
+}
+
+static bool metrics_percentile_selftest(char* reason, size_t len) {
+    {
+        const uint64_t samples[] = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
+        auto stats = compute_latency_stats_from_samples(samples, 10);
+        if (stats.count != 10 || stats.p50_ns != 50 || stats.p90_ns != 90 ||
+            stats.p99_ns != 100 || stats.p999_ns != 100) {
+            snprintf(reason, len, "percentiles mismatch (uniform 10..100)");
+            return false;
+        }
+    }
+    {
+        const uint64_t samples[] = {5, 5, 5, 5};
+        auto stats = compute_latency_stats_from_samples(samples, 4);
+        if (stats.count != 4 || stats.p50_ns != 5 || stats.p90_ns != 5 ||
+            stats.p99_ns != 5 || stats.p999_ns != 5) {
+            snprintf(reason, len, "percentiles mismatch (constant)");
+            return false;
+        }
+    }
+    {
+        const uint64_t sample = 42;
+        auto stats = compute_latency_stats_from_samples(&sample, 1);
+        if (stats.count != 1 || stats.p50_ns != 42 || stats.p90_ns != 42 ||
+            stats.p99_ns != 42 || stats.p999_ns != 42) {
+            snprintf(reason, len, "percentiles mismatch (single)");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool metrics_window_selftest(char* reason, size_t len) {
+    reset_latency_windows_for_test();
+    const uint64_t samples[] = {1, 2, 3, 4, 5};
+    for (uint64_t v : samples) {
+        record_rx_to_parsed_ns(v);
+    }
+    auto stats = latency_window_stats(LatencyMetricId::RxToParsed);
+    if (stats.count != 5 || stats.p50_ns != 3 || stats.p90_ns != 5 ||
+        stats.p99_ns != 5 || stats.p999_ns != 5) {
+        snprintf(reason, len, "latency window mismatch (ring)");
+        return false;
+    }
+    reset_latency_windows_for_test();
+    return true;
+}
+
+static bool metrics_selftest_run(char* reason, size_t len) {
+    if (!tsc_available()) {
+        snprintf(reason, len, "TSC unavailable");
+        return false;
+    }
+
+    const uint64_t freq_hz = tsc_frequency_hz();
+    if (freq_hz < 500'000'000ULL || freq_hz > 10'000'000'000ULL) {
+        snprintf(reason, len, "TSC frequency out of range: %llu Hz",
+                      (unsigned long long)freq_hz);
+        return false;
+    }
+
+    const uint64_t overhead_cycles = tsc_overhead_cycles();
+    if (overhead_cycles == 0 || overhead_cycles > 1000) {
+        snprintf(reason, len, "TSC overhead cycles invalid: %llu",
+                      (unsigned long long)overhead_cycles);
+        return false;
+    }
+    const double overhead_ns = overhead_cycles * tsc_ns_per_cycle();
+    if (!(overhead_ns > 0.0)) {
+        snprintf(reason, len, "TSC overhead ns invalid");
+        return false;
+    }
+
+    // Monotonicity check (~1s)
+    uint64_t last = tsc_cycles();
+    auto mono_start = std::chrono::steady_clock::now();
+    const auto mono_end = mono_start + std::chrono::seconds(1);
+    while (std::chrono::steady_clock::now() < mono_end) {
+        uint64_t cur = tsc_cycles();
+        if (cur < last) {
+            snprintf(reason, len, "TSC went backwards");
+            return false;
+        }
+        last = cur;
+    }
+
+    // Drift check vs monotonic clock (>=200ms)
+    auto drift_start = std::chrono::steady_clock::now();
+    uint64_t tsc_start = tsc_cycles();
+    const auto drift_end_target = drift_start + std::chrono::milliseconds(250);
+    while (std::chrono::steady_clock::now() < drift_end_target) {
+        __asm__ __volatile__ ("" ::: "memory");
+    }
+    uint64_t tsc_end = tsc_cycles();
+    auto drift_end = std::chrono::steady_clock::now();
+    uint64_t wall_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(drift_end - drift_start).count());
+    uint64_t tsc_ns = tsc_to_ns_fast(tsc_end - tsc_start);
+    double drift = wall_ns > 0 ? fabs((double)tsc_ns - (double)wall_ns) / (double)wall_ns : 1.0;
+    if (drift > 0.01) {
+        snprintf(reason, len, "TSC drift too high: %.4f", drift);
+        return false;
+    }
+
+    if (!metrics_percentile_selftest(reason, len)) {
+        return false;
+    }
+    if (!metrics_window_selftest(reason, len)) {
+        return false;
+    }
+
+    return true;
+}
+
+static std::string_view venue_key_for_symbols(std::string_view name) {
+    if (name.find("binance") != std::string_view::npos) return "binance";
+    if (name.find("kraken") != std::string_view::npos) return "kraken";
+    if (name.find("coinbase") != std::string_view::npos) return "coinbase";
+    if (name.find("okx") != std::string_view::npos) return "okx";
+    if (name.find("bybit") != std::string_view::npos) return "bybit";
+    if (name.find("kucoin") != std::string_view::npos) return "kucoin";
+    if (name.find("gateio") != std::string_view::npos) return "gateio";
+    return name;
+}
+
+static void prune_instruments_from_metadata(std::vector<VenueCtx> &venues) {
+    if (!params::apps::PRUNE_MISSING_PAIRS) {
+        return;
+    }
+
+    for (auto &v : venues) {
+        const std::string_view venue_key = venue_key_for_symbols(v.name);
+        if (venue_key == "coinbase") {
+            log_warn("prune", "skip_coinbase", "venue=%s instruments=%zu",
+                     v.name.c_str(), v.instruments.size());
+            continue;
+        }
+        if (!v.stream || !v.stream->get_adapter_state) {
+            continue;
+        }
+        auto *state = static_cast<adapter::CommonState*>(v.stream->get_adapter_state(v.stream));
+        if (!state) {
+            continue;
+        }
+
+        std::lock_guard<std::mutex> lock(state->meta_mtx);
+        if (state->meta.empty()) {
+            log_warn("prune", "meta_empty", "venue=%s", v.name.c_str());
+            continue;
+        }
+
+        const size_t before = v.instruments.size();
+        size_t missing = 0;
+        size_t sample_count = 0;
+        std::string sample;
+        sample.reserve(params::buffers::TEMP_FORMAT_BUFFER * 4);
+        std::vector<std::string> kept;
+        kept.reserve(before);
+
+        for (const auto &sym : v.instruments) {
+            std::string venue_sym = sym_to_venue(sym, venue_key);
+            if (state->meta.find(venue_sym) != state->meta.end()) {
+                kept.push_back(sym);
+                continue;
+            }
+            ++missing;
+            if (sample_count < params::apps::PRUNE_SAMPLE_LIMIT) {
+                if (!sample.empty()) sample += ", ";
+                sample += sym;
+                ++sample_count;
+            }
+        }
+
+        if (kept.empty()) {
+            log_warn("prune", "all_missing", "venue=%s before=%zu sample=[%s]",
+                     v.name.c_str(), before, sample.c_str());
+            continue;
+        }
+        if (kept.size() == before) {
+            log_event("prune", "no_changes", "venue=%s total=%zu",
+                      v.name.c_str(), before);
+            continue;
+        }
+
+        v.instruments.swap(kept);
+        log_warn("prune", "applied", "venue=%s kept=%zu dropped=%zu sample=[%s]",
+                 v.name.c_str(), v.instruments.size(), missing, sample.c_str());
+    }
+}
+
+static void log_triangle_missing_summary(const runtime_ctx *ctx) {
+    if (!params::apps::TRI_DEBUG_MISSING_LEGS || !ctx) {
+        return;
+    }
+
+    fprintf(stderr, "TRI leg presence (bid+ask required; inverse via book OK) [leg1=start->mid leg2=mid->end leg3=end->start]:\n");
+    for (const auto &vstats : g_route_stats_by_venue) {
+        const size_t total_routes = vstats.route_mid_end.size() / 2;
+        if (total_routes == 0) {
+            fprintf(stderr, "  %s (id=%d, start=%s): no routes\n",
+                    vstats.venue_name.c_str(), vstats.venue_id, vstats.start_ccy.c_str());
+            continue;
+        }
+
+        int start_idx = runtime_get_ccy_index(ctx, vstats.start_ccy.c_str());
+        if (start_idx < 0) {
+            fprintf(stderr, "  %s (id=%d, start=%s): start_ccy_missing\n",
+                    vstats.venue_name.c_str(), vstats.venue_id, vstats.start_ccy.c_str());
+            continue;
+        }
+
+        uint64_t ok = 0;
+        uint64_t missing_any = 0;
+        uint64_t missing_two_or_more = 0;
+        uint64_t missing_all = 0;
+        uint64_t missing_leg1 = 0;
+        uint64_t missing_leg2 = 0;
+        uint64_t missing_leg3 = 0;
+        struct MissingSample {
+            size_t route;
+            uint8_t mask;
+        };
+        std::array<MissingSample, params::apps::TRI_DEBUG_SAMPLE_LIMIT> samples{};
+        size_t sample_count = 0;
+
+        for (size_t r = 0; r < total_routes; ++r) {
+            int mid_i0 = vstats.route_mid_end[2 * r];
+            int end_i0 = vstats.route_mid_end[2 * r + 1];
+
+            bool leg1_ok = runtime_venue_best(ctx, vstats.venue_id, start_idx, mid_i0,
+                                              nullptr, nullptr, nullptr) != 0;
+            bool leg2_ok = runtime_venue_best(ctx, vstats.venue_id, mid_i0, end_i0,
+                                              nullptr, nullptr, nullptr) != 0;
+            bool leg3_ok = runtime_venue_best(ctx, vstats.venue_id, end_i0, start_idx,
+                                              nullptr, nullptr, nullptr) != 0;
+
+            uint8_t mask = 0;
+            if (!leg1_ok) mask |= 0x1;
+            if (!leg2_ok) mask |= 0x2;
+            if (!leg3_ok) mask |= 0x4;
+
+            int missing = 0;
+            if (!leg1_ok) { ++missing_leg1; ++missing; }
+            if (!leg2_ok) { ++missing_leg2; ++missing; }
+            if (!leg3_ok) { ++missing_leg3; ++missing; }
+
+            if (missing == 0) {
+                ++ok;
+            } else {
+                ++missing_any;
+                if (missing >= 2) ++missing_two_or_more;
+                if (missing == 3) ++missing_all;
+                if (sample_count < samples.size()) {
+                    samples[sample_count++] = MissingSample{r, mask};
+                }
+            }
+        }
+
+        fprintf(stderr,
+                "  %s (id=%d, start=%s): total=%zu ok=%llu missing_any=%llu missing_2plus=%llu missing_all=%llu | miss_leg1=%llu miss_leg2=%llu miss_leg3=%llu\n",
+                vstats.venue_name.c_str(), vstats.venue_id, vstats.start_ccy.c_str(),
+                total_routes,
+                (unsigned long long)ok,
+                (unsigned long long)missing_any,
+                (unsigned long long)missing_two_or_more,
+                (unsigned long long)missing_all,
+                (unsigned long long)missing_leg1,
+                (unsigned long long)missing_leg2,
+                (unsigned long long)missing_leg3);
+
+        for (size_t i = 0; i < sample_count; ++i) {
+            const size_t r = samples[i].route;
+            const uint8_t mask = samples[i].mask;
+            const char *route_name = (r < vstats.names.size()) ? vstats.names[r].c_str() : "route";
+            char miss_buf[32];
+            size_t w = 0;
+            if (mask & 0x1) w += snprintf(miss_buf + w, sizeof(miss_buf) - w, "leg1");
+            if (mask & 0x2) w += snprintf(miss_buf + w, sizeof(miss_buf) - w, "%sleg2", w ? "," : "");
+            if (mask & 0x4) snprintf(miss_buf + w, sizeof(miss_buf) - w, "%sleg3", w ? "," : "");
+            fprintf(stderr, "    sample r%zu %s missing=[%s]\n", r, route_name, miss_buf);
+        }
+    }
+}
+
+static void log_triangle_route_prices(const runtime_ctx *ctx) {
+    if (!ctx) {
+        return;
+    }
+
+    fprintf(stderr, "TRI route prices (bid=to per from, ask=from per to):\n");
+    for (const auto &vstats : g_route_stats_by_venue) {
+        const size_t total_routes = vstats.route_mid_end.size() / 2;
+        if (total_routes == 0) {
+            fprintf(stderr, "  %s (id=%d, start=%s): no routes\n",
+                    vstats.venue_name.c_str(), vstats.venue_id, vstats.start_ccy.c_str());
+            continue;
+        }
+
+        int start_idx = runtime_get_ccy_index(ctx, vstats.start_ccy.c_str());
+        if (start_idx < 0) {
+            fprintf(stderr, "  %s (id=%d, start=%s): start_ccy_missing\n",
+                    vstats.venue_name.c_str(), vstats.venue_id, vstats.start_ccy.c_str());
+            continue;
+        }
+
+        const size_t limit = std::min(total_routes, vstats.stats_len);
+        fprintf(stderr, "  %s (id=%d, start=%s):\n",
+                vstats.venue_name.c_str(), vstats.venue_id, vstats.start_ccy.c_str());
+
+        auto fmt_price = [](char *out, size_t out_sz, int ok, double val) {
+            if (!ok) {
+                snprintf(out, out_sz, "NA");
+            } else {
+                snprintf(out, out_sz, "%.10g", val);
+            }
+        };
+
+        for (size_t r = 0; r < limit; ++r) {
+            int mid_i0 = vstats.route_mid_end[2 * r];
+            int end_i0 = vstats.route_mid_end[2 * r + 1];
+
+            const char *start_ccy = vstats.start_ccy.c_str();
+            const char *mid_ccy = runtime_ccy_at(ctx, mid_i0);
+            const char *end_ccy = runtime_ccy_at(ctx, end_i0);
+            if (!mid_ccy) mid_ccy = "???";
+            if (!end_ccy) end_ccy = "???";
+
+            double b1 = 0.0, a1 = 0.0, b2 = 0.0, a2 = 0.0, b3 = 0.0, a3 = 0.0;
+            int ok1 = runtime_venue_best(ctx, vstats.venue_id, start_idx, mid_i0, &b1, &a1, nullptr);
+            int ok2 = runtime_venue_best(ctx, vstats.venue_id, mid_i0, end_i0, &b2, &a2, nullptr);
+            int ok3 = runtime_venue_best(ctx, vstats.venue_id, end_i0, start_idx, &b3, &a3, nullptr);
+
+            char b1s[32], a1s[32], b2s[32], a2s[32], b3s[32], a3s[32];
+            fmt_price(b1s, sizeof(b1s), ok1, b1);
+            fmt_price(a1s, sizeof(a1s), ok1, a1);
+            fmt_price(b2s, sizeof(b2s), ok2, b2);
+            fmt_price(a2s, sizeof(a2s), ok2, a2);
+            fmt_price(b3s, sizeof(b3s), ok3, b3);
+            fmt_price(a3s, sizeof(a3s), ok3, a3);
+
+            fprintf(stderr,
+                    "    r%zu %s->%s->%s->%s | l1 %s->%s bid=%s ask=%s | l2 %s->%s bid=%s ask=%s | l3 %s->%s bid=%s ask=%s\n",
+                    r,
+                    start_ccy, mid_ccy, end_ccy, start_ccy,
+                    start_ccy, mid_ccy, b1s, a1s,
+                    mid_ccy, end_ccy, b2s, a2s,
+                    end_ccy, start_ccy, b3s, a3s);
+        }
+
+        if (total_routes > limit) {
+            fprintf(stderr, "    ... %zu more routes not shown\n", total_routes - limit);
+        }
+    }
+}
+
+#if ADAPTER_MD_DIAG
+static const char* md_invalid_reason_str(adapter::MdInvalidReason reason) {
+    switch (reason) {
+    case adapter::MdInvalidReason::None: return "none";
+    case adapter::MdInvalidReason::MissingBid: return "missing_bid";
+    case adapter::MdInvalidReason::MissingAsk: return "missing_ask";
+    case adapter::MdInvalidReason::NotReady: return "not_ready";
+    case adapter::MdInvalidReason::GapActive: return "gap_active";
+    case adapter::MdInvalidReason::ParseFail: return "parse_fail";
+    case adapter::MdInvalidReason::NoBook: return "no_book";
+    case adapter::MdInvalidReason::NoSymbolMap: return "no_symbol_map";
+    case adapter::MdInvalidReason::Unsupported: return "unsupported";
+    default: return "unknown";
+    }
+}
+#else
+static const char* md_invalid_reason_str(int) {
+    return "unsupported";
+}
+#endif
+
+static void format_sub_ack_mask(uint8_t mask, char* out, size_t out_len) {
+    if (!out || out_len < 2) return;
+    size_t pos = 0;
+#if ADAPTER_MD_DIAG
+    if (mask & adapter::MD_SUB_ACK_TICKER && pos + 1 < out_len) out[pos++] = 'T';
+    if (mask & adapter::MD_SUB_ACK_L2 && pos + 1 < out_len) out[pos++] = 'L';
+    if (mask & adapter::MD_SUB_ACK_TRADES && pos + 1 < out_len) out[pos++] = 'R';
+#else
+    (void)mask;
+#endif
+    if (pos == 0 && pos + 1 < out_len) out[pos++] = '-';
+    out[pos] = '\0';
+}
+
+static void mark_usdc_md_unsupported(std::vector<VenueCtx> &venues, uint64_t now_ns) {
+    for (auto &v : venues) {
+        if (v.connect_ns == 0) continue;
+        if (v.md_support_checked) continue;
+        if (now_ns - v.connect_ns < params::apps::NO_QUOTE_LOG_DELAY_NS) continue;
+
+        const std::string_view venue_key = venue_key_for_symbols(v.name);
+        if (venue_key != "coinbase") continue;
+
+        adapter::CommonState* state = nullptr;
+        if (v.stream && v.stream->get_adapter_state) {
+            state = static_cast<adapter::CommonState*>(v.stream->get_adapter_state(v.stream));
+        }
+        if (!state) continue;
+
+        size_t total = 0;
+        size_t disabled = 0;
+        size_t sample_count = 0;
+        std::string sample;
+        sample.reserve(params::buffers::TEMP_FORMAT_BUFFER * 2);
+
+        for (const auto &sym : v.instruments) {
+            std::string base, quote;
+            if (!sym_parse(sym, base, quote)) {
+                continue;
+            }
+            if (base != "USDC" && quote != "USDC") {
+                continue;
+            }
+            std::string venue_sym = sym_to_venue(sym, venue_key);
+            const auto* entry = state->sym_cache.lookup(venue_sym);
+            if (!entry) {
+                continue;
+            }
+            const size_t idx = static_cast<size_t>(entry->instrument_id);
+            if (idx >= state->md_diag.size()) {
+                continue;
+            }
+            auto& diag = state->md_diag[idx];
+            ++total;
+
+            uint64_t last_quote = diag.last_quote_ns.load(std::memory_order_relaxed);
+            uint64_t last_l2 = diag.last_l2_ns.load(std::memory_order_relaxed);
+            uint64_t last_trade = diag.last_trade_ns.load(std::memory_order_relaxed);
+            uint64_t last_any = last_quote;
+            if (last_l2 > last_any) last_any = last_l2;
+            if (last_trade > last_any) last_any = last_trade;
+
+            if (last_any > 0) {
+                diag.md_support.store(static_cast<uint8_t>(adapter::MdSupportState::Supported),
+                                      std::memory_order_relaxed);
+                continue;
+            }
+
+            diag.md_support.store(static_cast<uint8_t>(adapter::MdSupportState::Unsupported),
+                                  std::memory_order_relaxed);
+            diag.last_invalid_reason.store(static_cast<uint8_t>(adapter::MdInvalidReason::Unsupported),
+                                           std::memory_order_relaxed);
+            diag.last_invalid_ns.store(now_ns, std::memory_order_relaxed);
+            ++disabled;
+            if (sample_count < params::apps::NO_QUOTE_SAMPLE_LIMIT) {
+                if (!sample.empty()) sample += ", ";
+                sample += sym;
+                ++sample_count;
+            }
+        }
+
+        if (total > 0) {
+            fprintf(stderr,
+                    "⚠️  coinbase md_support: disabled=%zu/%zu usdc_pairs sample=[%s]\n",
+                    disabled, total, sample.c_str());
+        }
+        v.md_support_checked = 1;
+    }
+}
+
+static void log_no_quote_pairs_snapshot(const runtime_ctx *ctx,
+                                        std::vector<VenueCtx> &venues,
+                                        uint64_t now_ns,
+                                        const char *tag,
+                                        bool force) {
+    if (!ctx || !tag) return;
+    for (auto &v : venues) {
+        if (v.connect_ns == 0) continue;
+        if (!force) {
+            if (v.no_quote_logged) continue;
+            if (now_ns - v.connect_ns < params::apps::NO_QUOTE_LOG_DELAY_NS) continue;
+        }
+
+        size_t total = v.instruments.size();
+        size_t missing = 0;
+        size_t unresolved = 0;
+        size_t sample_count = 0;
+        std::string samples;
+        samples.reserve(params::buffers::TEMP_FORMAT_BUFFER * 4);
+        size_t detail_count = 0;
+        std::string details;
+        details.reserve(params::buffers::TEMP_FORMAT_BUFFER * 8);
+        const size_t sample_limit = force ? total : params::apps::NO_QUOTE_SAMPLE_LIMIT;
+        const size_t detail_limit = force ? total : params::apps::NO_QUOTE_DETAIL_LIMIT;
+        size_t missing_any = 0;
+        size_t missing_quote = 0;
+        size_t missing_l2 = 0;
+        size_t missing_trade = 0;
+        size_t start_total = 0;
+        size_t start_missing = 0;
+        std::string missing_any_list;
+        std::string missing_quote_list;
+        std::string missing_l2_list;
+        std::string missing_trade_list;
+        if (force) {
+            missing_any_list.reserve(params::buffers::TEMP_FORMAT_BUFFER * 8);
+            missing_quote_list.reserve(params::buffers::TEMP_FORMAT_BUFFER * 8);
+            missing_l2_list.reserve(params::buffers::TEMP_FORMAT_BUFFER * 8);
+            missing_trade_list.reserve(params::buffers::TEMP_FORMAT_BUFFER * 8);
+        }
+        auto append_sym = [](std::string& out, const std::string& sym) {
+            if (!out.empty()) out += ", ";
+            out += sym;
+        };
+
+        adapter::CommonState* state = nullptr;
+        if (v.stream && v.stream->get_adapter_state) {
+            state = static_cast<adapter::CommonState*>(v.stream->get_adapter_state(v.stream));
+        }
+        const std::string_view venue_key = venue_key_for_symbols(v.name);
+
+        for (const auto &sym : v.instruments) {
+            std::string base, quote;
+            if (!sym_parse(sym, base, quote)) {
+                ++unresolved;
+                continue;
+            }
+            const bool is_start_leg = (!v.start_ccy.empty() &&
+                                       (base == v.start_ccy || quote == v.start_ccy));
+            if (is_start_leg) {
+                ++start_total;
+            }
+            int i0 = runtime_get_ccy_index(ctx, base.c_str());
+            int j0 = runtime_get_ccy_index(ctx, quote.c_str());
+            if (i0 < 0 || j0 < 0) {
+                ++unresolved;
+                continue;
+            }
+            bool seen_quote = false;
+            bool seen_l2 = false;
+            bool seen_trade = false;
+#if ADAPTER_MD_DIAG
+            if (state) {
+                std::string venue_sym = sym_to_venue(sym, venue_key);
+                const auto* entry = state->sym_cache.lookup(venue_sym);
+                if (entry) {
+                    const size_t idx = static_cast<size_t>(entry->instrument_id);
+                    if (idx < state->md_diag.size()) {
+                        const auto& diag = state->md_diag[idx];
+                        seen_quote = (diag.last_quote_ns.load(std::memory_order_relaxed) > 0);
+                        seen_l2 = (diag.last_l2_ns.load(std::memory_order_relaxed) > 0);
+                        seen_trade = (diag.last_trade_ns.load(std::memory_order_relaxed) > 0);
+                    }
+                }
+            }
+#endif
+            const bool seen_any = (seen_quote || seen_l2 || seen_trade);
+            if (!seen_any) {
+                ++missing_any;
+                if (force) append_sym(missing_any_list, sym);
+            }
+            if (!seen_quote) {
+                ++missing_quote;
+                if (force) append_sym(missing_quote_list, sym);
+            }
+            if (!seen_l2) {
+                ++missing_l2;
+                if (force) append_sym(missing_l2_list, sym);
+            }
+            if (!seen_trade) {
+                ++missing_trade;
+                if (force) append_sym(missing_trade_list, sym);
+            }
+            if (runtime_venue_best(ctx, v.id, i0, j0, nullptr, nullptr, nullptr) == 0) {
+                ++missing;
+                if (is_start_leg) {
+                    ++start_missing;
+                }
+                if (sample_count < sample_limit) {
+                    if (!samples.empty()) samples += ", ";
+                    samples += sym;
+                    ++sample_count;
+                }
+                if (detail_count < detail_limit) {
+                    std::string venue_sym = sym_to_venue(sym, venue_key);
+                    const char* reason_str = "unsupported";
+                    uint64_t last_any_ns = 0;
+                    uint8_t sub_ack_mask = 0;
+#if ADAPTER_MD_DIAG
+                    adapter::MdInvalidReason reason = adapter::MdInvalidReason::None;
+                    uint64_t last_quote_ns = 0;
+                    uint64_t last_l2_ns = 0;
+                    uint64_t last_trade_ns = 0;
+                    if (state) {
+                        const auto* entry = state->sym_cache.lookup(venue_sym);
+                        if (!entry) {
+                            reason = adapter::MdInvalidReason::NoSymbolMap;
+                        } else {
+                            const size_t idx = static_cast<size_t>(entry->instrument_id);
+                            if (idx < state->md_diag.size()) {
+                                const auto& diag = state->md_diag[idx];
+                                reason = static_cast<adapter::MdInvalidReason>(
+                                    diag.last_invalid_reason.load(std::memory_order_relaxed));
+                                last_quote_ns = diag.last_quote_ns.load(std::memory_order_relaxed);
+                                last_l2_ns = diag.last_l2_ns.load(std::memory_order_relaxed);
+                                last_trade_ns = diag.last_trade_ns.load(std::memory_order_relaxed);
+                                sub_ack_mask = diag.sub_ack_mask.load(std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                    last_any_ns = last_quote_ns;
+                    if (last_l2_ns > last_any_ns) last_any_ns = last_l2_ns;
+                    if (last_trade_ns > last_any_ns) last_any_ns = last_trade_ns;
+                    reason_str = md_invalid_reason_str(reason);
+#endif
+
+                    double age_s = last_any_ns > 0 ? (double)(now_ns - last_any_ns) / 1e9 : -1.0;
+                    char ack_buf[8];
+                    format_sub_ack_mask(sub_ack_mask, ack_buf, sizeof(ack_buf));
+                    char line[256];
+                    int n = snprintf(line, sizeof(line),
+                                     "    %s (%s) reason=%s age=%.1fs ack=%s\n",
+                                     sym.c_str(),
+                                     venue_sym.c_str(),
+                                     reason_str,
+                                     age_s,
+                                     ack_buf);
+                    if (n > 0) {
+                        size_t add = static_cast<size_t>(std::min(n, (int)sizeof(line) - 1));
+                        details.append(line, add);
+                        ++detail_count;
+                    }
+                }
+            }
+        }
+
+        uint64_t elapsed_sec = (now_ns - v.connect_ns) / params::timing::NS_PER_SEC;
+        if (force) {
+            fprintf(stderr,
+                    "🧩 %s (after %llus) %s (id=%d): missing=%zu/%zu unresolved=%zu start=%s missing_start=%zu/%zu sample=[%s]\n",
+                    tag,
+                    (unsigned long long)elapsed_sec,
+                    v.name.c_str(), v.id,
+                    missing, total, unresolved,
+                    v.start_ccy.empty() ? "-" : v.start_ccy.c_str(),
+                    start_missing, start_total,
+                    samples.c_str());
+        } else {
+            uint64_t delay_sec = params::apps::NO_QUOTE_LOG_DELAY_NS / params::timing::NS_PER_SEC;
+            fprintf(stderr,
+                    "🧩 %s (>= %llus) %s (id=%d): missing=%zu/%zu unresolved=%zu start=%s missing_start=%zu/%zu sample=[%s]\n",
+                    tag,
+                    (unsigned long long)delay_sec,
+                    v.name.c_str(), v.id,
+                    missing, total, unresolved,
+                    v.start_ccy.empty() ? "-" : v.start_ccy.c_str(),
+                    start_missing, start_total,
+                    samples.c_str());
+        }
+        if (!details.empty()) {
+            fprintf(stderr, "🧩 %s-details (%s):\n%s", tag, v.name.c_str(), details.c_str());
+        }
+        if (force) {
+            fprintf(stderr,
+                    "🧩 seen-map (after %llus) %s (id=%d): missing_any=%zu/%zu missing_quote=%zu missing_l2=%zu missing_trades=%zu\n",
+                    (unsigned long long)elapsed_sec,
+                    v.name.c_str(), v.id,
+                    missing_any, total,
+                    missing_quote, missing_l2, missing_trade);
+            if (!missing_any_list.empty()) {
+                fprintf(stderr, "🧩 seen-map-missing_any (%s): [%s]\n",
+                        v.name.c_str(), missing_any_list.c_str());
+            }
+            if (!missing_quote_list.empty()) {
+                fprintf(stderr, "🧩 seen-map-missing_quote (%s): [%s]\n",
+                        v.name.c_str(), missing_quote_list.c_str());
+            }
+            if (!missing_l2_list.empty()) {
+                fprintf(stderr, "🧩 seen-map-missing_l2 (%s): [%s]\n",
+                        v.name.c_str(), missing_l2_list.c_str());
+            }
+            if (!missing_trade_list.empty()) {
+                fprintf(stderr, "🧩 seen-map-missing_trades (%s): [%s]\n",
+                        v.name.c_str(), missing_trade_list.c_str());
+            }
+        }
+        if (!force) {
+            v.no_quote_logged = 1;
+        }
+    }
+}
+
 // Wrapper for connect_venue_stream that passes g_ctx
 static int connect_venue(VenueCtx &v) {
+    if (v.connect_ns == 0) {
+        v.connect_ns = now_ns();
+    }
     return connect_venue_stream(v, g_ctx);
 }
 
@@ -188,6 +891,13 @@ int main(int argc, char *argv[]) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
     install_terminate_handler();
+
+    bool selftest_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--selftest_metrics") == 0) {
+            selftest_only = true;
+        }
+    }
 
     // Initialize CURL globally BEFORE any threads are created
     // This is required for thread-safe CURL operation
@@ -227,6 +937,51 @@ int main(int argc, char *argv[]) {
         bool enabled;
     } async_log_guard{tsc_ok};
 
+    char metrics_reason[128] = {};
+    bool metrics_ok = false;
+    if (tsc_ok) {
+        metrics_ok = metrics_selftest_run(metrics_reason, sizeof(metrics_reason));
+        if (metrics_ok) {
+            metrics_set_valid();
+        } else {
+            metrics_set_invalid(metrics_reason);
+            fprintf(stderr, "ERROR metrics_selftest: %s\n",
+                    metrics_reason[0] ? metrics_reason : "unknown failure");
+        }
+    } else {
+        metrics_set_invalid("TSC init failed");
+    }
+
+    if (selftest_only) {
+        const char* time_source = tsc_available() ? "TSC" : "MONO";
+        const double freq_ghz = tsc_available()
+            ? (double)tsc_frequency_hz() / (double)params::timing::NS_PER_SEC
+            : 0.0;
+        const uint64_t overhead_cycles = tsc_available() ? tsc_overhead_cycles() : 0;
+        const double overhead_ns = tsc_available() ? overhead_cycles * tsc_ns_per_cycle() : 0.0;
+        if (!metrics_ok && metrics_reason[0]) {
+            fprintf(stderr,
+                    "metrics_valid=false reason=%s time_source=%s freq_ghz=%.3f overhead_cycles=%llu overhead_ns=%.2f\n",
+                    metrics_reason,
+                    time_source,
+                    freq_ghz,
+                    (unsigned long long)overhead_cycles,
+                    overhead_ns);
+        } else {
+            fprintf(stderr,
+                    "metrics_valid=%s time_source=%s freq_ghz=%.3f overhead_cycles=%llu overhead_ns=%.2f\n",
+                    metrics_ok ? "true" : "false",
+                    time_source,
+                    freq_ghz,
+                    (unsigned long long)overhead_cycles,
+                    overhead_ns);
+        }
+        return metrics_ok ? 0 : 1;
+    }
+
+    // Ignore startup noise in latency windows (first 10s).
+    stats::metrics_set_warmup_seconds(10);
+
     // Load config - command line arg takes priority over CONFIG_PATH env var
     AppConfig cfg;
     const char *cfg_path = (argc > 1) ? argv[1] : getenv("CONFIG_PATH");
@@ -265,7 +1020,7 @@ int main(int argc, char *argv[]) {
     // HFT BALANCE CACHE + HEALTH & METRICS
     // ==========================================================================
     bootstrap::init_balance_infrastructure(cfg);
-    bootstrap::init_health_metrics(cfg.venues.size());
+    bootstrap::init_health_metrics(cfg.venues.size(), cfg.monitoring);
 
     if (cfg.instruments.empty()) {
         fprintf(stderr, "No instruments found after union of venue lists\n");
@@ -309,6 +1064,36 @@ int main(int argc, char *argv[]) {
     }
     g_use_sync_eval = true;
     fprintf(stderr, "✓ Sync eval (sync-only) (%zu venues)\n", venues.size());
+
+    // ==========================================================================
+    // Preload venue metadata BEFORE runtime creation (used for pruning)
+    // ==========================================================================
+    fprintf(stderr, "⚡ Preloading venue metadata (blocking HTTP ops)...\n");
+    for (auto &v : venues) {
+        std::vector<const char *> syms;
+        for (const auto &s : v.instruments) syms.push_back(s.c_str());
+
+        fprintf(stderr, "   📡 %s: preloading %zu instruments...\n", v.name.c_str(), syms.size());
+        v.stream->preload_metadata(v.stream, syms.data(), syms.size());
+    }
+    fprintf(stderr, "⚡ Venue metadata preload complete\n");
+
+    prune_instruments_from_metadata(venues);
+    if (params::apps::PRUNE_MISSING_PAIRS) {
+        std::vector<std::string> union_list;
+        for (const auto &v : venues) {
+            for (const auto &s : v.instruments) union_list.push_back(s);
+        }
+        cfg.instruments = uniq(union_list);
+        if (cfg.instruments.empty()) {
+            fprintf(stderr, "No instruments left after pruning\n");
+            for (auto &v : venues) v.stream->destroy(v.stream);
+            instrument_registry_destroy(ireg);
+            return 1;
+        }
+        uniq_instr = uniq(cfg.instruments);
+        fprintf(stderr, "✓ Pruned instruments union (%zu)\n", cfg.instruments.size());
+    }
 
     // Create runtime
     std::vector<const char *> instr_ptrs;
@@ -377,22 +1162,6 @@ int main(int argc, char *argv[]) {
 
     // Order events are drained on the trading thread loop (non-blocking).
     order_bus::set_callback(on_order_event_v2, nullptr);
-
-    // ==========================================================================
-    // CRITICAL FIX: Preload venue metadata BEFORE starting IO thread
-    // This performs all blocking HTTP operations (time sync, exchange info, fees)
-    // on the main thread before the io_context starts. This prevents these
-    // blocking calls from freezing the WebSocket event loop.
-    // ==========================================================================
-    fprintf(stderr, "⚡ Preloading venue metadata (blocking HTTP ops)...\n");
-    for (auto &v : venues) {
-        std::vector<const char *> syms;
-        for (const auto &s : v.instruments) syms.push_back(s.c_str());
-
-        fprintf(stderr, "   📡 %s: preloading %zu instruments...\n", v.name.c_str(), syms.size());
-        v.stream->preload_metadata(v.stream, syms.data(), syms.size());
-    }
-    fprintf(stderr, "⚡ Venue metadata preload complete\n");
 
     // ==========================================================================
     // INITIALIZE HFT EXECUTORS (before connecting venues)
@@ -492,6 +1261,15 @@ int main(int argc, char *argv[]) {
     size_t reconciled_ok = 0;
     for (auto &v : venues) {
         bool ok = startup::reconcile_venue(v, require_open_orders);
+#if defined(COINBASE_USOCKET_ONLY)
+        if (ok && !readonly && v.stream && v.stream->get_adapter_state) {
+            auto* state = static_cast<adapter::CommonState*>(v.stream->get_adapter_state(v.stream));
+            if (!state || !state->fees_confirmed.load(std::memory_order_relaxed)) {
+                fprintf(stderr, "⛔ reconcile: %s fees not confirmed; trading disabled\n", v.name.c_str());
+                ok = false;
+            }
+        }
+#endif
         if (ok && !readonly) {
             arb_coordinator_set_trading_enabled(&coord, v.id, true);
             fprintf(stderr, "✅ reconcile: %s enabled for trading\n", v.name.c_str());
@@ -527,7 +1305,7 @@ int main(int argc, char *argv[]) {
     // START METRICS EXPORTER
     // ==========================================================================
     bootstrap::register_standard_metrics();
-    bootstrap::start_metrics_server();
+    bootstrap::start_metrics_server(cfg.monitoring);
 
     // Main loop - poll for results and print stats
     uint64_t last_stats_print = now_ns();
@@ -923,44 +1701,15 @@ int main(int argc, char *argv[]) {
             }
             last_pair_arb_signals_dropped = pair_arb_signals_dropped;
 
-            // Latency stats
-            uint64_t lat_count = g_latency_count.load(std::memory_order_relaxed);
-            uint64_t lat_sum = g_latency_sum_ns.load(std::memory_order_relaxed);
-            uint64_t lat_min = g_latency_min_ns.load(std::memory_order_relaxed);
-            uint64_t lat_max = g_latency_max_ns.load(std::memory_order_relaxed);
-            double lat_avg = lat_count > 0 ? (double)lat_sum / lat_count : 0.0;
+            // Exact latency windows (raw samples, exact percentiles)
+            LatencyWindowStats rx_parsed = latency_window_stats(LatencyMetricId::RxToParsed);
+            LatencyWindowStats parsed_eval = latency_window_stats(LatencyMetricId::ParsedToEval);
+            LatencyWindowStats parsed_signal = latency_window_stats(LatencyMetricId::ParsedToSignal);
+            LatencyWindowStats rx_signal = latency_window_stats(LatencyMetricId::RxToSignal);
 
             uint64_t edge_buckets[EDGE_BUCKETS];
             for (int b = 0; b < EDGE_BUCKETS; ++b) {
                 edge_buckets[b] = g_edge_buckets[b].load(std::memory_order_relaxed);
-            }
-
-            // Calculate p50/p99 approximations from buckets
-            static constexpr int N_BUCKETS = params::tuning::LATENCY_BUCKET_COUNT;
-            uint64_t buckets[N_BUCKETS];
-            for (int b = 0; b < N_BUCKETS; ++b) buckets[b] = g_latency_buckets[b].load(std::memory_order_relaxed);
-            uint64_t bucket_total = 0;
-            for (int b = 0; b < N_BUCKETS; ++b) bucket_total += buckets[b];
-
-            // Find p50 and p99 bucket thresholds (use params + UINT64_MAX sentinel)
-            static const uint64_t bucket_thresh[] = {
-                params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[0],
-                params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[1],
-                params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[2],
-                params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[3],
-                params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[4],
-                params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[5],
-                params::tuning::LATENCY_BUCKET_THRESHOLDS_NS[6],
-                UINT64_MAX  // Sentinel for everything beyond last threshold
-            };
-            uint64_t p50_ns = 0, p99_ns = 0;
-            uint64_t cumsum = 0;
-            const uint64_t p50_target = (bucket_total * params::tuning::PERCENTILE_P50) / params::tuning::PERCENTILE_P100;
-            const uint64_t p99_target = (bucket_total * params::tuning::PERCENTILE_P99) / params::tuning::PERCENTILE_P100;
-            for (int b = 0; b < N_BUCKETS; ++b) {
-                cumsum += buckets[b];
-                if (p50_ns == 0 && cumsum >= p50_target) p50_ns = bucket_thresh[b];
-                if (p99_ns == 0 && cumsum >= p99_target) p99_ns = bucket_thresh[b];
             }
 
             fprintf(stderr, "📊 HFT Stats: evals=%llu tri_opps=%llu (raw=%llu drop=%llu) pair_opps=%llu | quotes=%llu (invalid=%llu)\n",
@@ -981,11 +1730,12 @@ int main(int argc, char *argv[]) {
             engine_stats_t eng_stats{};
             runtime_engine_stats(g_ctx, &eng_stats);
             uint64_t ingest_dropped = runtime_ingest_dropped(g_ctx);
-            fprintf(stderr, "⚙️  Engine: ticks=%llu drop=%llu results=%llu drop=%llu | ring_hi tick=%llu result=%llu | stale=%llu ingest_drop=%llu\n",
+            fprintf(stderr, "⚙️  Engine: ticks=%llu drop=%llu results=%llu drop=%llu routes_checked=%llu | ring_hi tick=%llu result=%llu | stale=%llu ingest_drop=%llu\n",
                     (unsigned long long)eng_stats.ticks_received,
                     (unsigned long long)eng_stats.ticks_dropped,
                     (unsigned long long)eng_stats.results_emitted,
                     (unsigned long long)eng_stats.results_dropped,
+                    (unsigned long long)eng_stats.routes_checked,
                     (unsigned long long)eng_stats.tick_ring_highwater,
                     (unsigned long long)eng_stats.result_ring_highwater,
                     (unsigned long long)eng_stats.stale_ticks_seen,
@@ -1003,29 +1753,76 @@ int main(int argc, char *argv[]) {
             }
             fprintf(stderr, "\n");
 
+            const bool metrics_ok = metrics_valid();
+            const char* time_source = tsc_available() ? "TSC" : "MONO";
+            char freq_buf[24];
+            char overhead_cycles_buf[24];
+            char overhead_ns_buf[24];
+            if (tsc_available()) {
+                snprintf(freq_buf, sizeof(freq_buf), "%.3f",
+                              (double)tsc_frequency_hz() / (double)params::timing::NS_PER_SEC);
+                snprintf(overhead_cycles_buf, sizeof(overhead_cycles_buf), "%llu",
+                              (unsigned long long)tsc_overhead_cycles());
+                snprintf(overhead_ns_buf, sizeof(overhead_ns_buf), "%.2f",
+                              tsc_overhead_cycles() * tsc_ns_per_cycle());
+            } else {
+                snprintf(freq_buf, sizeof(freq_buf), "N/A");
+                snprintf(overhead_cycles_buf, sizeof(overhead_cycles_buf), "N/A");
+                snprintf(overhead_ns_buf, sizeof(overhead_ns_buf), "N/A");
+            }
+            const char* reason = metrics_invalid_reason();
+            const char* overhead_applied = (metrics_ok && tsc_available()) ? "true" : "false";
+            if (!metrics_ok && reason && *reason) {
+                fprintf(stderr,
+                        "🧭 Metrics: valid=false time_source=%s freq_ghz=%s overhead_cycles=%s overhead_ns=%s overhead_applied=%s reason=%s\n",
+                        time_source,
+                        freq_buf,
+                        overhead_cycles_buf,
+                        overhead_ns_buf,
+                        overhead_applied,
+                        reason);
+            } else {
+                fprintf(stderr,
+                        "🧭 Metrics: valid=%s time_source=%s freq_ghz=%s overhead_cycles=%s overhead_ns=%s overhead_applied=%s\n",
+                        metrics_ok ? "true" : "false",
+                        time_source,
+                        freq_buf,
+                        overhead_cycles_buf,
+                        overhead_ns_buf,
+                        overhead_applied);
+            }
+
             // IO context heartbeat and venue last-quote age for debugging
             uint64_t hb_count = g_ioc_heartbeat.load(std::memory_order_relaxed);
             uint64_t hb_last = g_ioc_last_heartbeat_ns.load(std::memory_order_relaxed);
-            // Safe subtraction: avoid underflow when last > now (clock drift, NTP adjustment)
-            uint64_t hb_age_ms = (hb_last > 0 && now >= hb_last) ? (now - hb_last) / NS_PER_MS : params::timing::MAX_SENTINEL_AGE_MS;
+            if (!metrics_ok) {
+                fprintf(stderr, "🔧 IO heartbeat: count=%llu age_ms=INVALID | quote_age_ms: INVALID\n",
+                        (unsigned long long)hb_count);
+            } else {
+                uint64_t metrics_now = metrics_now_ns();
+                // Safe subtraction: avoid underflow when last > now
+                uint64_t hb_age_ms = (hb_last > 0 && metrics_now >= hb_last)
+                    ? (metrics_now - hb_last) / NS_PER_MS
+                    : params::timing::MAX_SENTINEL_AGE_MS;
 
-            // Calculate age since last quote per venue (in ms)
-            // Safe subtraction: avoid underflow when last > now
-            auto quote_age_ms = [now](int venue_id) -> uint64_t {
-                uint64_t last = g_last_quote_time[venue_id].load(std::memory_order_relaxed);
-                return (last > 0 && now >= last) ? (now - last) / NS_PER_MS : params::timing::MAX_SENTINEL_AGE_MS;
-            };
+                auto quote_age_ms = [metrics_now](int venue_id) -> uint64_t {
+                    uint64_t last = g_last_quote_time[venue_id].load(std::memory_order_relaxed);
+                    return (last > 0 && metrics_now >= last)
+                        ? (metrics_now - last) / NS_PER_MS
+                        : params::timing::MAX_SENTINEL_AGE_MS;
+                };
 
-            fprintf(stderr, "🔧 IO heartbeat: count=%llu age=%llums | quote_age:",
-                    (unsigned long long)hb_count,
-                    (unsigned long long)hb_age_ms);
-            for (const auto &v : venues) {
-                if (v.id < 0 || v.id >= MAX_VENUE_STATS) continue;
-                fprintf(stderr, " %s=%llums",
-                        v.name.c_str(),
-                        (unsigned long long)quote_age_ms(v.id));
+                fprintf(stderr, "🔧 IO heartbeat: count=%llu age_ms=%llums | quote_age_ms:",
+                        (unsigned long long)hb_count,
+                        (unsigned long long)hb_age_ms);
+                for (const auto &v : venues) {
+                    if (v.id < 0 || v.id >= MAX_VENUE_STATS) continue;
+                    fprintf(stderr, " %s=%llums",
+                            v.name.c_str(),
+                            (unsigned long long)quote_age_ms(v.id));
+                }
+                fprintf(stderr, "\n");
             }
-            fprintf(stderr, "\n");
 
             fprintf(stderr, "⚠️  Stale results per venue:");
             for (const auto &v : venues) {
@@ -1047,12 +1844,38 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "📘 Order journal: dropped=%llu\n",
                     (unsigned long long)order_journal_drop);
 
-            fprintf(stderr, "⏱️  Latency: avg=%.0fns p50<=%lluns p99<=%lluns | min=%lluns max=%lluns\n",
-                    lat_avg,
-                    (unsigned long long)p50_ns,
-                    (unsigned long long)p99_ns,
-                    (unsigned long long)(lat_min == UINT64_MAX ? 0 : lat_min),
-                    (unsigned long long)lat_max);
+            auto print_latency_window = [&](const char* name, const LatencyWindowStats& s) {
+                if (!metrics_ok) {
+                    fprintf(stderr, "%s: INVALID | n=%llu drop=%llu units=ns\n",
+                            name,
+                            (unsigned long long)s.count,
+                            (unsigned long long)s.dropped);
+                    return;
+                }
+                if (s.count == 0) {
+                    fprintf(stderr, "%s: avg=N/A p50=N/A p90=N/A p99=N/A p99.9=N/A | min=N/A max=N/A | n=0 drop=%llu units=ns\n",
+                            name,
+                            (unsigned long long)s.dropped);
+                    return;
+                }
+                fprintf(stderr,
+                        "%s: avg=%.0fns p50=%lluns p90=%lluns p99=%lluns p99.9=%lluns | min=%lluns max=%lluns | n=%llu drop=%llu units=ns\n",
+                        name,
+                        s.avg_ns,
+                        (unsigned long long)s.p50_ns,
+                        (unsigned long long)s.p90_ns,
+                        (unsigned long long)s.p99_ns,
+                        (unsigned long long)s.p999_ns,
+                        (unsigned long long)s.min_ns,
+                        (unsigned long long)s.max_ns,
+                        (unsigned long long)s.count,
+                        (unsigned long long)s.dropped);
+            };
+
+            print_latency_window("⏱️  RX->PARSED_ARRAY", rx_parsed);
+            print_latency_window("⏱️  PARSED_ARRAY->EVAL_DONE", parsed_eval);
+            print_latency_window("⏱️  PARSED_ARRAY->SIGNAL_READY", parsed_signal);
+            print_latency_window("⏱️  RX->SIGNAL_READY", rx_signal);
             fprintf(stderr, "🧮 Edge buckets (bps): <0=%llu 0-1=%llu 1-5=%llu 5-10=%llu 10-25=%llu 25-50=%llu 50-100=%llu 100-500=%llu >=500=%llu\n",
                     (unsigned long long)edge_buckets[0],
                     (unsigned long long)edge_buckets[1],
@@ -1166,6 +1989,14 @@ int main(int argc, char *argv[]) {
                 }
             }
 
+            if (cfg.print_leg_details) {
+                log_triangle_route_prices(g_ctx);
+            }
+
+            log_triangle_missing_summary(g_ctx);
+            mark_usdc_md_unsupported(venues, now);
+            log_no_quote_pairs_snapshot(g_ctx, venues, now, "no-quote-yet", false);
+
             last_stats_print = now;
         }
 
@@ -1202,6 +2033,7 @@ int main(int argc, char *argv[]) {
     }
 
     fprintf(stderr, "🔄 Shutting down gracefully...\n");
+    log_no_quote_pairs_snapshot(g_ctx, venues, now_ns(), "no-quote-final", true);
 
     if (stage_thread_started && stage_thread.joinable()) {
         stage_thread.join();

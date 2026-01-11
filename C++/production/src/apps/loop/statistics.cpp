@@ -6,6 +6,7 @@
 #include "core/config/params.h"
 #include <cstdio>
 #include <algorithm>
+#include <cmath>
 
 namespace stats {
 
@@ -25,6 +26,17 @@ std::atomic<uint64_t> g_latency_count{0};
 alignas(params::tuning::CACHE_LINE) std::atomic<uint64_t> g_latency_max_ns{0};
 alignas(params::tuning::CACHE_LINE) std::atomic<uint64_t> g_latency_min_ns{UINT64_MAX};
 std::atomic<uint64_t> g_latency_buckets[params::tuning::LATENCY_BUCKET_COUNT] = {};
+
+std::atomic<uint64_t> g_e2e_latency_sum_ns{0};
+std::atomic<uint64_t> g_e2e_latency_count{0};
+alignas(params::tuning::CACHE_LINE) std::atomic<uint64_t> g_e2e_latency_max_ns{0};
+alignas(params::tuning::CACHE_LINE) std::atomic<uint64_t> g_e2e_latency_min_ns{UINT64_MAX};
+std::atomic<uint64_t> g_e2e_latency_buckets[params::tuning::LATENCY_BUCKET_COUNT] = {};
+
+LatencyRing g_latency_rx_to_parsed{};
+LatencyRing g_latency_parsed_to_eval{};
+LatencyRing g_latency_parsed_to_signal{};
+LatencyRing g_latency_rx_to_signal{};
 
 std::atomic<uint64_t> g_loop_count{0};
 std::atomic<uint64_t> g_loop_total_ns{0};
@@ -50,6 +62,12 @@ std::atomic<uint64_t> g_ioc_last_heartbeat_ns{0};
 
 std::atomic<uint64_t> g_pair_arb_found{0};
 
+std::atomic<bool> g_metrics_valid{true};
+std::atomic<bool> g_metrics_selftest_ran{false};
+static char g_metrics_invalid_reason[128] = "";
+static std::atomic_flag g_metrics_invalid_logged = ATOMIC_FLAG_INIT;
+static std::atomic<uint64_t> g_metrics_warmup_until_tsc{0};
+
 // T3 Fast Path metrics
 std::atomic<uint64_t> g_t3_signals_verified{0};
 std::atomic<uint64_t> g_t3_signals_rejected{0};
@@ -62,6 +80,86 @@ std::atomic<uint64_t> g_t3_queue_depth_max{0};
 
 int g_venue_index_by_id[MAX_VENUE_STATS];
 std::vector<VenueRouteStats> g_route_stats_by_venue;
+
+// =============================================================================
+// Exact latency window helpers
+// =============================================================================
+
+static inline size_t percentile_index(size_t count, double p) {
+    if (count == 0) return 0;
+    const double rank = std::ceil(p * static_cast<double>(count));
+    size_t idx = static_cast<size_t>(rank);
+    if (idx == 0) return 0;
+    if (idx > count) idx = count;
+    return idx - 1;
+}
+
+LatencyWindowStats compute_latency_stats_from_samples(const uint64_t* samples, size_t count) {
+    LatencyWindowStats out{};
+    out.count = count;
+    if (count == 0 || !samples) return out;
+
+    std::vector<uint64_t> vals;
+    vals.reserve(count);
+    __uint128_t sum = 0;
+    uint64_t min_v = UINT64_MAX;
+    uint64_t max_v = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const uint64_t v = samples[i];
+        vals.push_back(v);
+        sum += v;
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+    }
+    std::sort(vals.begin(), vals.end());
+
+    out.min_ns = (min_v == UINT64_MAX) ? 0 : min_v;
+    out.max_ns = max_v;
+    out.avg_ns = static_cast<double>(sum) / static_cast<double>(count);
+
+    out.p50_ns = vals[percentile_index(count, 0.50)];
+    out.p90_ns = vals[percentile_index(count, 0.90)];
+    out.p99_ns = vals[percentile_index(count, 0.99)];
+    out.p999_ns = vals[percentile_index(count, 0.999)];
+    return out;
+}
+
+LatencyWindowStats latency_window_stats(LatencyMetricId id) {
+    const LatencyRing* ring = nullptr;
+    switch (id) {
+        case LatencyMetricId::RxToParsed: ring = &g_latency_rx_to_parsed; break;
+        case LatencyMetricId::ParsedToEval: ring = &g_latency_parsed_to_eval; break;
+        case LatencyMetricId::ParsedToSignal: ring = &g_latency_parsed_to_signal; break;
+        case LatencyMetricId::RxToSignal: ring = &g_latency_rx_to_signal; break;
+        default: return {};
+    }
+    const uint64_t end = ring->write_pos.load(std::memory_order_relaxed);
+    const uint64_t count = end < LatencyRing::kCapacity ? end : LatencyRing::kCapacity;
+    LatencyWindowStats out{};
+    out.count = count;
+    out.dropped = end > LatencyRing::kCapacity ? (end - LatencyRing::kCapacity) : 0;
+    if (count == 0) return out;
+
+    std::vector<uint64_t> samples;
+    samples.reserve(static_cast<size_t>(count));
+    const uint64_t start = end - count;
+    for (uint64_t i = start; i < end; ++i) {
+        const size_t idx = static_cast<size_t>(i % LatencyRing::kCapacity);
+        samples.push_back(ring->samples[idx].load(std::memory_order_relaxed));
+    }
+
+    out = compute_latency_stats_from_samples(samples.data(), samples.size());
+    out.count = count;
+    out.dropped = end > LatencyRing::kCapacity ? (end - LatencyRing::kCapacity) : 0;
+    return out;
+}
+
+void reset_latency_windows_for_test() {
+    g_latency_rx_to_parsed.write_pos.store(0, std::memory_order_relaxed);
+    g_latency_parsed_to_eval.write_pos.store(0, std::memory_order_relaxed);
+    g_latency_parsed_to_signal.write_pos.store(0, std::memory_order_relaxed);
+    g_latency_rx_to_signal.write_pos.store(0, std::memory_order_relaxed);
+}
 
 // =============================================================================
 // Helper Functions
@@ -136,6 +234,9 @@ void init_route_stats(runtime_ctx* ctx, const std::vector<VenueCtx>& venues) {
         }
 
         vstats.total_routes = n_routes;
+        if (n_routes > 0 && mid_end) {
+            vstats.route_mid_end.assign(mid_end, mid_end + (size_t)n_routes * 2);
+        }
         int count = std::min(n_routes, (int)MAX_ROUTE_STATS);
         vstats.stats_len = (size_t)count;
         if (count > 0) {
@@ -162,6 +263,61 @@ void init_route_stats(runtime_ctx* ctx, const std::vector<VenueCtx>& venues) {
         if (v.id >= 0 && v.id < MAX_VENUE_STATS)
             g_venue_index_by_id[v.id] = idx;
     }
+}
+
+void metrics_set_valid() {
+    g_metrics_valid.store(true, std::memory_order_relaxed);
+    g_metrics_selftest_ran.store(true, std::memory_order_relaxed);
+    g_metrics_invalid_reason[0] = '\0';
+}
+
+void metrics_set_invalid(const char* reason) {
+    g_metrics_valid.store(false, std::memory_order_relaxed);
+    g_metrics_selftest_ran.store(true, std::memory_order_relaxed);
+    if (reason && *reason) {
+        std::snprintf(g_metrics_invalid_reason, sizeof(g_metrics_invalid_reason), "%s", reason);
+    } else {
+        g_metrics_invalid_reason[0] = '\0';
+    }
+    if (!g_metrics_invalid_logged.test_and_set()) {
+        if (reason && *reason) {
+            std::fprintf(stderr, "ERROR metrics_invalid: %s\n", reason);
+        } else {
+            std::fprintf(stderr, "ERROR metrics_invalid: unknown\n");
+        }
+    }
+}
+
+const char* metrics_invalid_reason() {
+    return g_metrics_invalid_reason;
+}
+
+void metrics_set_warmup_seconds(uint64_t seconds) {
+    if (seconds == 0 || !tsc_available()) {
+        g_metrics_warmup_until_tsc.store(0, std::memory_order_relaxed);
+        return;
+    }
+    const uint64_t freq_hz = tsc_frequency_hz();
+    if (freq_hz == 0) {
+        g_metrics_warmup_until_tsc.store(0, std::memory_order_relaxed);
+        return;
+    }
+    const uint64_t now = tsc_cycles();
+    const __uint128_t cycles = static_cast<__uint128_t>(seconds) * freq_hz;
+    const uint64_t add = cycles > UINT64_MAX ? UINT64_MAX : static_cast<uint64_t>(cycles);
+    const uint64_t until = (UINT64_MAX - now < add) ? UINT64_MAX : (now + add);
+    g_metrics_warmup_until_tsc.store(until, std::memory_order_relaxed);
+}
+
+bool metrics_warmup_complete() {
+    const uint64_t until = g_metrics_warmup_until_tsc.load(std::memory_order_relaxed);
+    if (until == 0) return true;
+    const uint64_t now = tsc_cycles();
+    if (now >= until) {
+        g_metrics_warmup_until_tsc.store(0, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
 }
 
 StageSnapshot capture_stage_snapshot() {

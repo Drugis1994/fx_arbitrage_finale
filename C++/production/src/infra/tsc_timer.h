@@ -41,7 +41,7 @@ extern "C" {
  * Initialize TSC timer (calibrate frequency against wall clock).
  *
  * Must be called once at startup before using other functions.
- * Calibration takes ~100ms to ensure accuracy.
+ * Calibration takes ~250ms to ensure accuracy.
  *
  * Returns:
  * - 0 on success
@@ -137,16 +137,22 @@ extern uint64_t g_tsc_ns_per_cycle_q32;
 
 /**
  * Inline TSC read (~2-3ns vs ~5ns for tsc_now())
- * Direct asm, no function call overhead.
+ * Serialized read to prevent reordering around timestamp capture.
  */
 [[gnu::always_inline]] inline uint64_t tsc_cycles() {
 #if defined(__x86_64__) || defined(_M_X64)
     uint32_t lo, hi;
-    __asm__ __volatile__ ("rdtscp" : "=a"(lo), "=d"(hi) :: "rcx");
+    __asm__ __volatile__ (
+        "lfence\n\t"
+        "rdtscp\n\t"
+        "lfence\n\t"
+        : "=a"(lo), "=d"(hi)
+        :
+        : "rcx", "memory");
     return ((uint64_t)hi << 32) | lo;
 #elif defined(__aarch64__) || defined(_M_ARM64)
     uint64_t val;
-    __asm__ __volatile__ ("mrs %0, cntvct_el0" : "=r"(val));
+    __asm__ __volatile__ ("isb\n\tmrs %0, cntvct_el0" : "=r"(val) :: "memory");
     return val;
 #endif
 }
@@ -156,9 +162,11 @@ extern uint64_t g_tsc_ns_per_cycle_q32;
  * ~2ns (integer shift) vs ~5ns (float multiply in tsc_to_ns)
  */
 [[gnu::always_inline]] inline uint64_t tsc_to_ns_fast(uint64_t cycles) {
-    // Q32.32 fixed-point: multiply then shift right 32 bits
-    // Handles up to ~4 billion nanoseconds (~4 seconds) without overflow
-    return (cycles * g_tsc_ns_per_cycle_q32) >> 32;
+    // Q32.32 fixed-point: 128-bit multiply then shift right 32 bits.
+    // Avoids overflow for long-running uptime.
+    __uint128_t prod = static_cast<__uint128_t>(cycles) *
+                       static_cast<__uint128_t>(g_tsc_ns_per_cycle_q32);
+    return static_cast<uint64_t>(prod >> 32);
 }
 
 /**

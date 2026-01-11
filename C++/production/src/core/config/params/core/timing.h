@@ -26,7 +26,7 @@ namespace timing {
     constexpr uint64_t DECISION_MIN_NS       = 1'000'000ULL;      // 1 ms min interval
     constexpr uint64_t MIN_INTERVAL_NS       = 1'000'000'000ULL;  // 1s min interval for certain ops; LEGACY / UNUSED
     constexpr uint64_t MD_RESYNC_THROTTLE_NS = 1'000'000'000ULL;  // 1s min between book resync requests
-    constexpr uint64_t TSC_CALIBRATION_NS    = 100'000'000ULL;    // 100ms TSC frequency calibration
+    constexpr uint64_t TSC_CALIBRATION_NS    = 250'000'000ULL;    // 250ms TSC frequency calibration
 
     // Quote freshness (milliseconds)
     constexpr double MAX_SNAP_AGE_MS         = 100.0;   // Max alder på snapshot

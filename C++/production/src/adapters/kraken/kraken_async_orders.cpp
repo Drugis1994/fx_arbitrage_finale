@@ -3,11 +3,12 @@
 
 #include "kraken_adapter.h"
 #include "./kraken_ws_output.h"
-#include "parsing/json_helpers.h"
-#include "http/rest_helpers.h"
+#include "common/utilities/lock_free_pool.h"
 #include "config/params.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
+
+#include <cstdio>
 
 namespace adapter {
 
@@ -42,36 +43,7 @@ void KrakenAdapter::on_disconnect() {
         ws_out_.reset();
     }
     ws_out_enabled_.store(false, std::memory_order_relaxed);
-}
-
-// =============================================================================
-// WebSocket Fill Parsing
-// =============================================================================
-
-bool KrakenAdapter::parse_ws_fill(const std::string& response, const std::string& kr_sym,
-                                   const char* side, venue_fill_t* out) {
-    auto j = json_helpers::try_parse(response);
-    if (!j || !j->contains("success") || !(*j)["success"].get<bool>()) {
-        return false;
-    }
-
-    if (!j->contains("result")) {
-        return false;
-    }
-
-    auto& result = (*j)["result"];
-    out->venue_id = state_.venue_id;
-    if (result.contains("order_id")) {
-        rest_helpers::safe_strcpy(out->order_id, result["order_id"].get<std::string>());
-    }
-    rest_helpers::safe_strcpy(out->symbol, kr_sym);
-    rest_helpers::safe_strcpy(out->side, side);
-    out->ts_local = tsc_cycles();
-
-    // Note: Kraken WS API add_order response doesn't include fill details
-    // We assume IOC orders fill immediately at the limit price
-    // For accurate fill info, would need to subscribe to executions channel
-    return true;
+    ws_reconcile_cancel_sent_.store(false, std::memory_order_relaxed);
 }
 
 // =============================================================================
@@ -82,11 +54,25 @@ struct KrakenAsyncOrderContext {
     async_order_t* order;
     on_async_order_cb callback;
     void* user;
-    std::string kr_sym;
-    std::string side;
+    char symbol[params::buffers::PAIR_STR_SIZE];
+    char side[params::buffers::VENUE_SIDE_BUFFER_SIZE];
     double price;
     double qty;
+    bool from_pool;
 };
+
+static adapter::LockFreePool<KrakenAsyncOrderContext, params::adapters::ASYNC_ORDER_CONTEXT_POOL_SIZE> s_ctx_pool;
+
+static KrakenAsyncOrderContext* acquire_ctx() {
+    auto [ctx, pooled] = s_ctx_pool.acquire();
+    ctx->from_pool = pooled;
+    return ctx;
+}
+
+static void release_ctx(KrakenAsyncOrderContext* ctx) {
+    if (!ctx) return;
+    s_ctx_pool.release(ctx, ctx->from_pool);
+}
 
 // =============================================================================
 // Async Market Order
@@ -108,8 +94,22 @@ async_order_t* KrakenAdapter::place_market_async_impl(const char* symbol, const 
     std::string kr_sym = symbol_to_venue(symbol);
 
     // Get current price from book (needed for IOC order)
+    // HOT PATH: Use lock-free O(1) book access via instrument_id
     double ref_price = 0.0;
-    {
+    const auto* cache_entry = state_.sym_cache.lookup(kr_sym);
+    if (cache_entry && cache_entry->instrument_id >= 0) {
+        // Lock-free path: O(1) array lookup
+        hft::HftOrderBook* book = state_.get_book_fast(cache_entry->instrument_id);
+        if (book && book->is_ready()) {
+            const auto& snap = book->front();
+            if (strcmp(side, "buy") == 0 && !snap.asks_empty()) {
+                ref_price = snap.best_ask();
+            } else if (strcmp(side, "sell") == 0 && !snap.bids_empty()) {
+                ref_price = snap.best_bid();
+            }
+        }
+    } else {
+        // Fallback: hash lookup (cold path for unmapped symbols)
         std::lock_guard<std::mutex> lock(state_.books_mtx);
         auto it = state_.books.find(kr_sym);
         if (it != state_.books.end() && it->second && it->second->is_ready()) {
@@ -137,66 +137,28 @@ async_order_t* KrakenAdapter::place_market_async_impl(const char* symbol, const 
     order->submit_time_ns = tsc_cycles();
     order->user_data = user;
 
-    // Create context for callback
-    auto* ctx = new KrakenAsyncOrderContext{order, cb, user, kr_sym, side, ref_price, size};
+    // Create context for callback (lock-free pool, heap fallback)
+    KrakenAsyncOrderContext* ctx = acquire_ctx();
+    ctx->order = order;
+    ctx->callback = cb;
+    ctx->user = user;
+    std::snprintf(ctx->symbol, sizeof(ctx->symbol), "%s", kr_sym.c_str());
+    std::snprintf(ctx->side, sizeof(ctx->side), "%s", side);
+    ctx->price = ref_price;
+    ctx->qty = size;
 
     // Submit to WS API (non-blocking)
     // Kraken uses "buy"/"sell" directly (not uppercase)
     ws_out_->place_market_order(kr_sym, side, size, ref_price,
-        [this, ctx](bool success, const std::string& response) {
-            // This callback runs on IO thread
-            const int64_t ts_local = mono_ns_fast();
-            ctx->order->complete_time_ns = ts_local;
-
-            char client_id[params::buffers::PAIR_STR_SIZE];
-            snprintf(client_id, sizeof(client_id), "%llu", (unsigned long long)ctx->order->id);
-
-            OrderEvent ev{};
-            ev.venue_id = state_.venue_id;
-            ev.ts_ns_local = ts_local;
-            ev.client_order_id = client_id;
-            ev.symbol = ctx->kr_sym;
-            ev.side = (ctx->side.size() > 0 && (ctx->side[0] == 'b' || ctx->side[0] == 'B')) ? 1 :
-                      (ctx->side.size() > 0 && (ctx->side[0] == 's' || ctx->side[0] == 'S')) ? -1 : 0;
-            ev.symbol = ctx->kr_sym;
-            ev.side = (ctx->side.size() > 0 && (ctx->side[0] == 'b' || ctx->side[0] == 'B')) ? 1 :
-                      (ctx->side.size() > 0 && (ctx->side[0] == 's' || ctx->side[0] == 'S')) ? -1 : 0;
-
-            bool have_fill = false;
-            if (success && parse_ws_fill(response, ctx->kr_sym, ctx->side.c_str(), &ctx->order->fill)) {
-                if (ctx->order->fill.order_id[0]) {
-                    ev.venue_order_id = ctx->order->fill.order_id;
-                }
-                have_fill = (ctx->order->fill.size > 0.0 && ctx->order->fill.price > 0.0);
-                if (have_fill) {
-                    async_order_status_update(ctx->order, ASYNC_ORDER_FILLED);
-                    ws_orders_sent_.fetch_add(1, std::memory_order_relaxed);
-                    ev.type = OrderEventType::FILLED;
-                    ev.filled_qty = ctx->order->fill.size;
-                    ev.avg_price = ctx->order->fill.price;
-                    ev.last_fill_qty = ctx->order->fill.size;
-                    ev.last_fill_price = ctx->order->fill.price;
-                    ev.cumulative_quote = ctx->order->fill.size * ctx->order->fill.price;
-                    log_event("kraken", "async_fill", "id=%s price=%.8f size=%.8f",
-                              ctx->order->fill.order_id, ctx->order->fill.price, ctx->order->fill.size);
-                } else {
-                    ev.type = OrderEventType::ACKED;
-                }
+                                order, cb, user,
+        [ctx](bool success, const std::string& response) {
+            if (success) {
+                log_event("kraken", "async_ack", "sym=%s side=%s qty=%.8f",
+                          ctx->symbol, ctx->side, ctx->qty);
             } else {
-                ctx->order->error_msg = "WS API order failed or no fill";
-                async_order_status_update(ctx->order, ASYNC_ORDER_REJECTED);
-                ev.type = OrderEventType::REJECTED;
-                ev.error_code = -1;
                 log_event("kraken", "async_reject", "response=%s", response.c_str());
             }
-
-            queue_order_event(ev);
-
-            if (ctx->callback && async_order_status_load(ctx->order) != ASYNC_ORDER_PENDING) {
-                ctx->callback(ctx->order, ctx->user);
-            }
-
-            delete ctx;
+            release_ctx(ctx);
         });
 
     log_event("kraken", "async_submit", "id=%llu sym=%s side=%s qty=%.8f price=%.8f",
@@ -235,58 +197,27 @@ async_order_t* KrakenAdapter::place_ioc_async_impl(const char* symbol, const cha
     order->submit_time_ns = tsc_cycles();
     order->user_data = user;
 
-    // Create context for callback
-    auto* ctx = new KrakenAsyncOrderContext{order, cb, user, kr_sym, side, price, size};
+    // Create context for callback (lock-free pool, heap fallback)
+    KrakenAsyncOrderContext* ctx = acquire_ctx();
+    ctx->order = order;
+    ctx->callback = cb;
+    ctx->user = user;
+    std::snprintf(ctx->symbol, sizeof(ctx->symbol), "%s", kr_sym.c_str());
+    std::snprintf(ctx->side, sizeof(ctx->side), "%s", side);
+    ctx->price = price;
+    ctx->qty = size;
 
     // Submit to WS API (non-blocking)
     ws_out_->place_ioc_order(kr_sym, side, size, price,
-        [this, ctx](bool success, const std::string& response) {
-            const int64_t ts_local = mono_ns_fast();
-            ctx->order->complete_time_ns = ts_local;
-
-            char client_id[params::buffers::PAIR_STR_SIZE];
-            snprintf(client_id, sizeof(client_id), "%llu", (unsigned long long)ctx->order->id);
-
-            OrderEvent ev{};
-            ev.venue_id = state_.venue_id;
-            ev.ts_ns_local = ts_local;
-            ev.client_order_id = client_id;
-
-            bool have_fill = false;
-            if (success && parse_ws_fill(response, ctx->kr_sym, ctx->side.c_str(), &ctx->order->fill)) {
-                if (ctx->order->fill.order_id[0]) {
-                    ev.venue_order_id = ctx->order->fill.order_id;
-                }
-                have_fill = (ctx->order->fill.size > 0.0 && ctx->order->fill.price > 0.0);
-                if (have_fill) {
-                    async_order_status_update(ctx->order, ASYNC_ORDER_FILLED);
-                    ws_orders_sent_.fetch_add(1, std::memory_order_relaxed);
-                    ev.type = OrderEventType::FILLED;
-                    ev.filled_qty = ctx->order->fill.size;
-                    ev.avg_price = ctx->order->fill.price;
-                    ev.last_fill_qty = ctx->order->fill.size;
-                    ev.last_fill_price = ctx->order->fill.price;
-                    ev.cumulative_quote = ctx->order->fill.size * ctx->order->fill.price;
-                    log_event("kraken", "async_ioc_fill", "id=%s price=%.8f size=%.8f",
-                              ctx->order->fill.order_id, ctx->order->fill.price, ctx->order->fill.size);
-                } else {
-                    ev.type = OrderEventType::ACKED;
-                }
+                             order, cb, user,
+        [ctx](bool success, const std::string& response) {
+            if (success) {
+                log_event("kraken", "async_ioc_ack", "sym=%s side=%s qty=%.8f",
+                          ctx->symbol, ctx->side, ctx->qty);
             } else {
-                ctx->order->error_msg = "WS API IOC failed or no fill";
-                async_order_status_update(ctx->order, ASYNC_ORDER_REJECTED);
-                ev.type = OrderEventType::REJECTED;
-                ev.error_code = -1;
                 log_event("kraken", "async_ioc_reject", "response=%s", response.c_str());
             }
-
-            queue_order_event(ev);
-
-            if (ctx->callback && async_order_status_load(ctx->order) != ASYNC_ORDER_PENDING) {
-                ctx->callback(ctx->order, ctx->user);
-            }
-
-            delete ctx;
+            release_ctx(ctx);
         });
 
     log_event("kraken", "async_ioc_submit", "id=%llu sym=%s side=%s qty=%.8f price=%.8f",

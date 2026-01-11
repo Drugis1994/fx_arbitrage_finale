@@ -29,6 +29,9 @@ struct VenueCtx {
     venue_stream_t *stream;
     std::vector<std::string> instruments;
     VenueFees fee_config;  // Per-venue fee config (0 = auto-fetch from API)
+    uint64_t connect_ns{0};
+    uint8_t no_quote_logged{0};
+    uint8_t md_support_checked{0};
 };
 
 // =============================================================================
@@ -50,6 +53,7 @@ struct VenueRouteStats {
     size_t stats_len{0};
     std::unique_ptr<RouteStats[]> stats;
     std::vector<std::string> names;
+    std::vector<int> route_mid_end; // [mid_i0, end_i0] per route (size = total_routes * 2)
 };
 
 struct StageSnapshot {

@@ -1,10 +1,22 @@
 // apps/init/venue_init.cpp - Venue initialization implementation
 #include "venue_init.h"
 #include "../events/order_state.h"
+#if defined(COINBASE_USOCKET_ONLY)
+#include "coinbase_adapter.h"
+#elif defined(BINANCE_SBE_USOCKET_ONLY)
+#include "binance_sbe_adapter.h"
+#elif defined(OKX_USOCKET_ONLY)
+#include "okx_adapter.h"
+#elif defined(DISABLE_KRAKEN)
+#include "binance_adapter.h"
+#include "coinbase_adapter.h"
+#include "okx_adapter.h"
+#else
 #include "binance_adapter.h"
 #include "kraken_adapter.h"
 #include "coinbase_adapter.h"
 #include "okx_adapter.h"
+#endif
 #include "core/config/params.h"
 #include "utils/logger.h"
 #include <algorithm>
@@ -28,6 +40,37 @@ int order_side_from_str(const char* side) {
 }
 
 venue_stream_t* create_stream(const std::string& type, const venue_config_t* cfg) {
+#if defined(COINBASE_USOCKET_ONLY)
+    if (type == "coinbase_usocket" || type == "coinbase_native" || type == "coinbase") {
+        return coinbase_stream_create(cfg);
+    }
+    return nullptr;
+#elif defined(BINANCE_SBE_USOCKET_ONLY)
+    if (type == "binance_sbe" || type == "binance_sbe_native") {
+        return binance_sbe_stream_create(cfg);
+    }
+    return nullptr;
+#elif defined(OKX_USOCKET_ONLY)
+    if (type == "okx_native" || type == "okx") {
+        return okx_stream_create(cfg);
+    }
+    return nullptr;
+#elif defined(DISABLE_KRAKEN)
+    if (type == "binance_native" || type == "binance") {
+        return binance_stream_create(cfg);
+    }
+    if (type == "kraken_native" || type == "kraken") {
+        log_warn("venue_init", "kraken_disabled", "Kraken adapter disabled in this build");
+        return nullptr;
+    }
+    if (type == "coinbase_native" || type == "coinbase") {
+        return coinbase_stream_create(cfg);
+    }
+    if (type == "okx_native" || type == "okx") {
+        return okx_stream_create(cfg);
+    }
+    return nullptr;
+#else
     if (type == "binance_native" || type == "binance") {
         return binance_stream_create(cfg);
     }
@@ -41,6 +84,7 @@ venue_stream_t* create_stream(const std::string& type, const venue_config_t* cfg
         return okx_stream_create(cfg);
     }
     return nullptr;
+#endif
 }
 
 int connect_venue_stream(VenueCtx& v, runtime_ctx* ctx) {
@@ -50,7 +94,12 @@ int connect_venue_stream(VenueCtx& v, runtime_ctx* ctx) {
     // Set runtime context for zero-string hot path (resolves indices during connect)
     v.stream->set_runtime_ctx(v.stream, ctx);
 
-    int channels = CHANNEL_QUOTES | CHANNEL_DEPTH | CHANNEL_ORDERS;
+    int channels = CHANNEL_QUOTES | CHANNEL_TRADES | CHANNEL_DEPTH | CHANNEL_ORDERS;
+    if (v.name == "coinbase") {
+        // Coinbase ticker can include extra products; keep ticker+L2 to ensure data flow, filter by sym_cache.
+        channels = CHANNEL_QUOTES | CHANNEL_TRADES | CHANNEL_DEPTH | CHANNEL_ORDERS;
+        fprintf(stderr, "⚡ Coinbase WS: level2 + ticker + trades (market_trades on)\n");
+    }
     int rc = v.stream->connect(v.stream, syms.data(), syms.size(), channels);
     if (rc == 0) {
         printf("🟢 Streaming started for venue %s (id=%d)\n", v.name.c_str(), v.id);

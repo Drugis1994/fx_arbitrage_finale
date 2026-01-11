@@ -21,30 +21,48 @@ KrakenWsOut::~KrakenWsOut() {
     stop();
 }
 
-void KrakenWsOut::ensure_ioc() {
-    if (ioc_) return;
-    ioc_ = std::make_unique<boost::asio::io_context>();
-    work_ = std::make_unique<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>>(
-        ioc_->get_executor());
-    io_thread_ = std::thread([this]() {
-        // Best-effort CPU pinning: IO threads use roles 3+ (E-cores on Apple Silicon)
-        int role = s_io_thread_role.fetch_add(1, std::memory_order_relaxed);
-        cpu_pin_latency_critical(role);
+void KrakenWsOut::run_loop() {
+    // Best-effort CPU pinning: IO threads use roles 3+ (E-cores on Apple Silicon)
+    int role = s_io_thread_role.fetch_add(1, std::memory_order_relaxed);
+    cpu_pin_latency_critical(role);
 
-        running_.store(true, std::memory_order_relaxed);
-        try {
-            ioc_->run();
-        } catch (const std::exception& e) {
-            log_event("kraken", "ws_out_ioc_error", "%s", e.what());
+    running_.store(true, std::memory_order_relaxed);
+    while (!stop_.load(std::memory_order_relaxed)) {
+        std::function<void()> task;
+        {
+            std::unique_lock<std::mutex> lock(task_mtx_);
+            task_cv_.wait(lock, [this]() {
+                return stop_.load(std::memory_order_relaxed) || !tasks_.empty();
+            });
+            if (stop_.load(std::memory_order_relaxed)) {
+                break;
+            }
+            task = std::move(tasks_.front());
+            tasks_.pop_front();
         }
-        running_.store(false, std::memory_order_relaxed);
-    });
+        if (task) {
+            task();
+        }
+    }
+    running_.store(false, std::memory_order_relaxed);
+}
+
+void KrakenWsOut::enqueue_task(std::function<void()> fn) {
+    if (!fn) return;
+    {
+        std::lock_guard<std::mutex> lock(task_mtx_);
+        tasks_.push_back(std::move(fn));
+    }
+    task_cv_.notify_one();
 }
 
 void KrakenWsOut::start() {
     if (api_) return;
-    ensure_ioc();
-    api_ = std::make_unique<KrakenWsApi>(*ioc_, api_key_, api_secret_, rest_url_);
+    if (!io_thread_.joinable()) {
+        stop_.store(false, std::memory_order_relaxed);
+        io_thread_ = std::thread([this]() { run_loop(); });
+    }
+    api_ = std::make_unique<KrakenWsApi>(api_key_, api_secret_, rest_url_);
     api_->set_venue_id(venue_id_);
     api_->connect();
 }
@@ -53,17 +71,18 @@ void KrakenWsOut::stop() {
     if (api_) {
         api_->disconnect();
     }
-    if (ioc_) {
-        work_.reset();
-        ioc_->stop();
-    }
+    stop_.store(true, std::memory_order_relaxed);
+    task_cv_.notify_all();
     if (io_thread_.joinable()) {
         io_thread_.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(task_mtx_);
+        tasks_.clear();
     }
     if (api_) {
         api_.reset();
     }
-    ioc_.reset();
     running_.store(false, std::memory_order_relaxed);
 }
 
@@ -80,7 +99,37 @@ void KrakenWsOut::place_market_order(const std::string& symbol,
         if (cb) cb(false, "ws_out not initialized");
         return;
     }
-    api_->place_market_order(symbol, side, quantity, aggressive_price, std::move(cb));
+    enqueue_task([this, symbol, side, quantity, aggressive_price, cb = std::move(cb)]() mutable {
+        if (!api_) {
+            if (cb) cb(false, "ws_out not initialized");
+            return;
+        }
+        api_->place_market_order(symbol, side, quantity, aggressive_price, std::move(cb));
+    });
+}
+
+void KrakenWsOut::place_market_order(const std::string& symbol,
+                                     const std::string& side,
+                                     double quantity,
+                                     double aggressive_price,
+                                     async_order_t* async_order,
+                                     on_async_order_cb async_cb,
+                                     void* async_user,
+                                     KrakenWsApi::OrderCallback cb) {
+    if (!api_) {
+        if (cb) cb(false, "ws_out not initialized");
+        return;
+    }
+    enqueue_task([this, symbol, side, quantity, aggressive_price,
+                  async_order, async_cb, async_user,
+                  cb = std::move(cb)]() mutable {
+        if (!api_) {
+            if (cb) cb(false, "ws_out not initialized");
+            return;
+        }
+        api_->place_market_order(symbol, side, quantity, aggressive_price,
+                                 async_order, async_cb, async_user, std::move(cb));
+    });
 }
 
 void KrakenWsOut::place_ioc_order(const std::string& symbol,
@@ -92,7 +141,87 @@ void KrakenWsOut::place_ioc_order(const std::string& symbol,
         if (cb) cb(false, "ws_out not initialized");
         return;
     }
-    api_->place_ioc_order(symbol, side, quantity, price, std::move(cb));
+    enqueue_task([this, symbol, side, quantity, price, cb = std::move(cb)]() mutable {
+        if (!api_) {
+            if (cb) cb(false, "ws_out not initialized");
+            return;
+        }
+        api_->place_ioc_order(symbol, side, quantity, price, std::move(cb));
+    });
+}
+
+void KrakenWsOut::place_ioc_order(const std::string& symbol,
+                                  const std::string& side,
+                                  double quantity,
+                                  double price,
+                                  async_order_t* async_order,
+                                  on_async_order_cb async_cb,
+                                  void* async_user,
+                                  KrakenWsApi::OrderCallback cb) {
+    if (!api_) {
+        if (cb) cb(false, "ws_out not initialized");
+        return;
+    }
+    enqueue_task([this, symbol, side, quantity, price,
+                  async_order, async_cb, async_user,
+                  cb = std::move(cb)]() mutable {
+        if (!api_) {
+            if (cb) cb(false, "ws_out not initialized");
+            return;
+        }
+        api_->place_ioc_order(symbol, side, quantity, price,
+                              async_order, async_cb, async_user, std::move(cb));
+    });
+}
+
+bool KrakenWsOut::wait_for_balances_snapshot(int timeout_ms) {
+    if (!api_) return false;
+    if (api_->reconcile_error(nullptr) != kraken::ws::ReconcileError::None) {
+        return false;
+    }
+    const bool ok = api_->wait_for_balances_snapshot(timeout_ms);
+    if (!ok) {
+        api_->note_snapshot_timeout("balances");
+    }
+    return ok;
+}
+
+bool KrakenWsOut::wait_for_executions_snapshot(int timeout_ms) {
+    if (!api_) return false;
+    if (api_->reconcile_error(nullptr) != kraken::ws::ReconcileError::None) {
+        return false;
+    }
+    const bool ok = api_->wait_for_executions_snapshot(timeout_ms);
+    if (!ok) {
+        api_->note_snapshot_timeout("executions");
+    }
+    return ok;
+}
+
+size_t KrakenWsOut::copy_balances(venue_balance_t* out, size_t max) {
+    return api_ ? api_->copy_balances(out, max) : 0;
+}
+
+size_t KrakenWsOut::copy_open_orders(venue_order_t* out, size_t max) {
+    return api_ ? api_->copy_open_orders(out, max) : 0;
+}
+
+kraken::ws::ReconcileError KrakenWsOut::reconcile_error(std::string* detail) const {
+    return api_ ? api_->reconcile_error(detail) : kraken::ws::ReconcileError::WsConnectFailed;
+}
+
+void KrakenWsOut::cancel_all_orders() {
+    if (!api_) return;
+    enqueue_task([this]() {
+        if (api_) api_->cancel_all_orders();
+    });
+}
+
+void KrakenWsOut::cancel_all_orders_after_once(int timeout_sec) {
+    if (!api_ || timeout_sec <= 0) return;
+    enqueue_task([this, timeout_sec]() {
+        if (api_) api_->cancel_all_orders_after_once(timeout_sec);
+    });
 }
 
 } // namespace adapter

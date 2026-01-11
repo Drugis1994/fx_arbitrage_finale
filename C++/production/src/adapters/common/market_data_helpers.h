@@ -32,7 +32,7 @@ namespace md {
 //   quote.ts_local = tsc_cycles();
 //   adapter.state_.cb_quote(&quote, adapter.state_.cb_quote_user);
 
-// Timestamp batching: pass ts_ns=0 to call mono_ns() internally, or pass pre-computed timestamp
+// Timestamp batching: pass ts_ns=0 to call tsc_cycles() internally, or pass pre-computed timestamp
 template<typename Adapter>
 [[gnu::always_inline]]
 inline void emit_quote(Adapter& adapter,
@@ -79,7 +79,7 @@ inline void emit_quote(Adapter& adapter,
 //   trade.ts_local = tsc_cycles();
 //   adapter.state_.cb_trade(&trade, adapter.state_.cb_trade_user);
 
-// Timestamp batching: pass ts_ns=0 to call mono_ns() internally, or pass pre-computed timestamp
+// Timestamp batching: pass ts_ns=0 to call tsc_cycles() internally, or pass pre-computed timestamp
 template<typename Adapter>
 [[gnu::always_inline]]
 inline void emit_trade(Adapter& adapter,
@@ -125,7 +125,7 @@ inline void emit_trade(Adapter& adapter,
 //       adapter.state_.cb_quote(&quote, adapter.state_.cb_quote_user);
 //   }
 
-// Timestamp batching: pass ts_ns=0 to call mono_ns() internally, or pass pre-computed timestamp
+// Timestamp batching: pass ts_ns=0 to call tsc_cycles() internally, or pass pre-computed timestamp
 template<typename Adapter, typename Book>
 [[gnu::always_inline]]
 inline bool emit_quote_from_book(Adapter& adapter,

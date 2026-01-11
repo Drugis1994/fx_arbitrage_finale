@@ -7,6 +7,7 @@
 
 #include "okx_ws_output.h"
 #include "parsing/fast_parser.h"
+#include "utils/timer.h"
 
 #include <ctime>
 #include <cstdio>
@@ -29,6 +30,7 @@ bool OkxWsOutput::connect_impl() {
 
     ws_->set_venue_id(okx_config_.venue_id);
     ws_->set_ping_interval(okx_config_.ping_interval_sec);
+    ws_->set_app_ping_payload("ping");
     ws_->set_compression_enabled(true);  // OKX supports permessage-deflate
     ws_->set_on_connect([this]() { handle_ws_connect(); });
 
@@ -75,11 +77,15 @@ std::string OkxWsOutput::place_market_order_impl(const char* symbol, const char*
     pending.submit_time_ns = tsc_cycles();
     add_pending(client_id, std::move(pending));
 
-    // OKX order format - fast snprintf
+    const uint64_t exp_time_ms = timer::wall_ms() + static_cast<uint64_t>(okx_config_.order_expire_ms);
+
+    // OKX order format - expTime at TOP LEVEL per OKX docs (not inside args!)
+    // See: https://www.okx.com/docs-v5/en/#order-book-trading-trade-ws-place-order
     char buf[params::buffers::WS_OUTPUT_BUFFER_SIZE];
     int len = snprintf(buf, sizeof(buf),
-        R"({"id":"%s","op":"order","args":[{"instId":"%s","tdMode":"cash","side":"%s","ordType":"market","sz":"%.*f","clOrdId":"%s"}]})",
-        client_id.c_str(), symbol, side, params::buffers::DEFAULT_QTY_PRECISION, qty, client_id.c_str());
+        R"({"id":"%s","op":"order","expTime":"%llu","args":[{"instId":"%s","tdMode":"cash","side":"%s","ordType":"market","sz":"%.*f","clOrdId":"%s"}]})",
+        client_id.c_str(), (unsigned long long)exp_time_ms,
+        symbol, side, params::buffers::DEFAULT_QTY_PRECISION, qty, client_id.c_str());
 
     ws_->send(std::string(buf, len));
     return client_id;
@@ -116,11 +122,14 @@ std::string OkxWsOutput::place_limit_order_impl(const char* symbol, const char* 
     if (strcmp(tif, "IOC") == 0) ord_type = "ioc";
     else if (strcmp(tif, "FOK") == 0) ord_type = "fok";
 
-    // Fast snprintf
+    const uint64_t exp_time_ms = timer::wall_ms() + static_cast<uint64_t>(okx_config_.order_expire_ms);
+
+    // expTime at TOP LEVEL per OKX docs (not inside args!)
     char buf[params::buffers::WS_OUTPUT_BUFFER_SIZE];
     int len = snprintf(buf, sizeof(buf),
-        R"({"id":"%s","op":"order","args":[{"instId":"%s","tdMode":"cash","side":"%s","ordType":"%s","sz":"%.*f","px":"%.*f","clOrdId":"%s"}]})",
-        client_id.c_str(), symbol, side, ord_type,
+        R"({"id":"%s","op":"order","expTime":"%llu","args":[{"instId":"%s","tdMode":"cash","side":"%s","ordType":"%s","sz":"%.*f","px":"%.*f","clOrdId":"%s"}]})",
+        client_id.c_str(), (unsigned long long)exp_time_ms,
+        symbol, side, ord_type,
         params::buffers::DEFAULT_QTY_PRECISION, qty,
         params::buffers::DEFAULT_PRICE_PRECISION, price, client_id.c_str());
 

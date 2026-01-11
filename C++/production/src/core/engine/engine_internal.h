@@ -194,6 +194,7 @@ struct engine_t {
     uint64_t result_rb_highwater{0};
     uint64_t venue_rejections{0};
     uint64_t stale_ticks_seen{0};
+    uint64_t routes_checked{0};
     // NOTE: Sync/async modes are mutually exclusive - no concurrent writes
 
     // Fee configuration

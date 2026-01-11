@@ -154,6 +154,7 @@ namespace tuning {
     // Buckets: <50ns, <100ns, <250ns, <500ns, <1µs, <5µs, <10µs, >=10µs
     constexpr uint64_t LATENCY_BUCKET_THRESHOLDS_NS[] = {50, 100, 250, 500, 1000, 5000, 10000};
     constexpr int LATENCY_BUCKET_COUNT = 8;
+    constexpr size_t LATENCY_SAMPLE_WINDOW = 100000;  // Raw sample window for exact percentiles
 
     // Tick latency histogram buckets (nanoseconds) for metrics_exporter
     // Buckets: <50ns, <100ns, <200ns, <500ns, <1µs, <2µs, <5µs, <10µs, >=10µs

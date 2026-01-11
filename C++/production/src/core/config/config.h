@@ -20,7 +20,8 @@ inline TradingMode parse_trading_mode(const std::string& s) {
         lower.push_back(static_cast<char>(std::tolower(c)));
     if (lower == "production" || lower == "prod" || lower == "live" || lower == "mainnet")
         return TradingMode::PRODUCTION;
-    if (lower == "readonly" || lower == "read-only")
+    if (lower == "readonly" || lower == "read-only" ||
+        lower == "dry-run" || lower == "dryrun" || lower == "dry_run")
         return TradingMode::READONLY;
     return TradingMode::READONLY;  // Default to readonly for safety
 }
@@ -43,6 +44,8 @@ struct VenueConfig
     std::string api_passphrase;
     std::string ed25519_private_key;  // For Binance Ed25519 signing (faster than HMAC)
     bool use_fix{false};              // Use FIX API for order execution (Binance only, requires Ed25519)
+    bool single_ws{false};            // Use a single WS connection for market+user (Coinbase)
+    bool ws_compression{false};       // permessage-deflate (default off for HFT)
     std::string instruments_file; // per-venue availability list (authoritative)
     std::vector<std::string> instruments; // canonical list from file or inline
     bool instruments_explicit{false};
@@ -52,6 +55,7 @@ struct VenueConfig
     int time_sync_interval_ms{params::timing::TIME_SYNC_INTERVAL_MS};
     bool log_time_drift{false};
     bool use_depth{false};
+    int order_expire_ms{0};
     long stale_timeout_ms{params::timing::STALE_TIMEOUT_MS}; // consider feed stale after this
     // Risk overrides per venue (0 means inherit global or no limit)
     double max_notional_per_leg{0.0};

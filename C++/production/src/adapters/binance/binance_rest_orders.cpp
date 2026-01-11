@@ -21,6 +21,35 @@
 using namespace simdjson;
 
 namespace adapter {
+namespace {
+constexpr size_t kMaxHttpBodyLogBytes = 160;
+
+std::string http_body_prefix(const std::string& body) {
+    if (body.empty()) return {};
+    size_t len = body.size();
+    if (len > kMaxHttpBodyLogBytes) len = kMaxHttpBodyLogBytes;
+    std::string prefix = body.substr(0, len);
+    for (char& c : prefix) {
+        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+    }
+    return prefix;
+}
+
+void log_http_failure(const char* event, int curl_ret, const HttpResponse& resp) {
+    if (curl_ret != 0) {
+        log_warn("binance", event, "curl_ret=%d", curl_ret);
+        return;
+    }
+    if (resp.status != params::http::STATUS_OK) {
+        std::string prefix = http_body_prefix(resp.body);
+        if (!prefix.empty()) {
+            log_warn("binance", event, "status=%ld body_prefix=%s", resp.status, prefix.c_str());
+        } else {
+            log_warn("binance", event, "status=%ld", resp.status);
+        }
+    }
+}
+}  // namespace
 
 // =============================================================================
 // REST Trading
@@ -37,13 +66,12 @@ int BinanceAdapter::place_market_rest(const std::string& bn_sym, const char* sid
         params::venues::binance::RECV_WINDOW_MS, (unsigned long long)ts);
     if (qlen < 0 || qlen >= (int)sizeof(query)) return -1;  // Buffer overflow protection
 
-    std::string sig = sign_query(std::string(query, qlen));
-    qlen += snprintf(query + qlen, sizeof(query) - qlen, "&signature=%s", sig.c_str());
+    std::string signed_query = build_signed_query(std::string_view(query, qlen));
 
     char url[params::buffers::URL_BUFFER_SIZE];
-    snprintf(url, sizeof(url), "%s/api/v3/order?%s", state_.rest_url.c_str(), query);
+    snprintf(url, sizeof(url), "%s/api/v3/order?%s", state_.rest_url.c_str(), signed_query.c_str());
     if (order_payload_log::enabled()) {
-        std::string redacted = order_payload_log::redact_query_params(std::string_view(query, qlen),
+        std::string redacted = order_payload_log::redact_query_params(signed_query,
                                                                       {"signature"});
         std::string payload = std::string("/api/v3/order?") + redacted;
         order_payload_log::log("binance", "rest", payload, "market");
@@ -94,24 +122,20 @@ int BinanceAdapter::place_market_prebuilt(PrebuiltOrder* order, double qty,
     // 2. Assemble query with quantity and timestamp (~20ns)
     order->assemble(qty, ts);
 
-    // 3. Get query as string_view for signing
-    std::string_view query = order->query_for_signing();
-
-    // 4. Sign query (~50ns HMAC, zero allocation)
-    std::string_view sig = sign_query_view(query);
-
-    // 5. Append signature to query buffer (~10ns)
-    order->append_signature(sig);
+    // 3. Build signed query (percent-encoded + signature) without allocation
+    std::string_view signed_query = build_signed_query_view(order->query_for_signing());
+    if (signed_query.empty()) return -1;
 
     // 6. Build URL (still uses snprintf - could optimize later)
     char url[params::buffers::URL_BUFFER_SIZE];
-    snprintf(url, sizeof(url), "%s/api/v3/order?%s",
-             state_.rest_url.c_str(), order->query_buf);
+    snprintf(url, sizeof(url), "%s/api/v3/order?%.*s",
+             state_.rest_url.c_str(),
+             static_cast<int>(signed_query.size()),
+             signed_query.data());
 
     // 7. Optional: log payload (disabled in production)
     if (order_payload_log::enabled()) {
-        std::string_view full_query = order->full_query();
-        std::string redacted = order_payload_log::redact_query_params(full_query, {"signature"});
+        std::string redacted = order_payload_log::redact_query_params(signed_query, {"signature"});
         std::string payload = std::string("/api/v3/order?") + redacted;
         order_payload_log::log("binance", "rest_prebuilt", payload, "market");
     }
@@ -135,7 +159,7 @@ int BinanceAdapter::place_market_prebuilt(PrebuiltOrder* order, double qty,
     int64_t order_id = 0;
     if (!doc["orderId"].get_int64().get(order_id))
         snprintf(out->order_id, sizeof(out->order_id), "%lld", (long long)order_id);
-    rest_helpers::safe_strcpy(out->symbol, std::string(order->symbol));
+    rest_helpers::safe_strcpy(out->symbol, order->symbol);
     rest_helpers::safe_strcpy(out->side, order->side);
 
     std::string_view exec_qty_sv, cum_quote_sv;
@@ -205,7 +229,9 @@ int BinanceAdapter::place_market_impl(const char* symbol, const char* side,
         if (rc == 0) {
             out->venue_id = state_.venue_id;
             strncpy(out->symbol, bn_sym.c_str(), sizeof(out->symbol) - 1);
+            out->symbol[sizeof(out->symbol) - 1] = '\0';
             strncpy(out->side, side, sizeof(out->side) - 1);
+            out->side[sizeof(out->side) - 1] = '\0';
             out->ts_local = tsc_cycles();
             log_event("binance", "fix_order_ack", "qty=%.8f px=%.8f", out->size, out->price);
             return 0;
@@ -273,13 +299,12 @@ int BinanceAdapter::place_limit_impl(const char* symbol, const char* side,
         params::venues::binance::RECV_WINDOW_MS, (unsigned long long)ts);
     if (qlen < 0 || qlen >= (int)sizeof(query)) return -1;
 
-    std::string sig = sign_query(std::string(query, qlen));
-    qlen += snprintf(query + qlen, sizeof(query) - qlen, "&signature=%s", sig.c_str());
+    std::string signed_query = build_signed_query(std::string_view(query, qlen));
 
     char url[params::buffers::URL_BUFFER_SIZE];
-    snprintf(url, sizeof(url), "%s/api/v3/order?%s", state_.rest_url.c_str(), query);
+    snprintf(url, sizeof(url), "%s/api/v3/order?%s", state_.rest_url.c_str(), signed_query.c_str());
     if (order_payload_log::enabled()) {
-        std::string redacted = order_payload_log::redact_query_params(std::string_view(query, qlen),
+        std::string redacted = order_payload_log::redact_query_params(signed_query,
                                                                       {"signature"});
         std::string payload = std::string("/api/v3/order?") + redacted;
         order_payload_log::log("binance", "rest", payload, "limit");
@@ -335,13 +360,12 @@ int BinanceAdapter::place_limit_tif_rest(const std::string& bn_sym, const char* 
         params::venues::binance::RECV_WINDOW_MS, (unsigned long long)ts);
     if (qlen < 0 || qlen >= (int)sizeof(query)) return -1;
 
-    std::string sig = sign_query(std::string(query, qlen));
-    qlen += snprintf(query + qlen, sizeof(query) - qlen, "&signature=%s", sig.c_str());
+    std::string signed_query = build_signed_query(std::string_view(query, qlen));
 
     char url[params::buffers::URL_BUFFER_SIZE];
-    snprintf(url, sizeof(url), "%s/api/v3/order?%s", state_.rest_url.c_str(), query);
+    snprintf(url, sizeof(url), "%s/api/v3/order?%s", state_.rest_url.c_str(), signed_query.c_str());
     if (order_payload_log::enabled()) {
-        std::string redacted = order_payload_log::redact_query_params(std::string_view(query, qlen),
+        std::string redacted = order_payload_log::redact_query_params(signed_query,
                                                                       {"signature"});
         std::string payload = std::string("/api/v3/order?") + redacted;
         order_payload_log::log("binance", "rest", payload, tif);
@@ -416,7 +440,9 @@ int BinanceAdapter::place_ioc_impl(const char* symbol, const char* side,
         if (rc == 0) {
             out->venue_id = state_.venue_id;
             strncpy(out->symbol, bn_sym.c_str(), sizeof(out->symbol) - 1);
+            out->symbol[sizeof(out->symbol) - 1] = '\0';
             strncpy(out->side, side, sizeof(out->side) - 1);
+            out->side[sizeof(out->side) - 1] = '\0';
             out->ts_local = tsc_cycles();
             log_event("binance", "fix_ioc_ack", "qty=%.8f px=%.8f", out->size, out->price);
             return 0;
@@ -445,17 +471,19 @@ int BinanceAdapter::place_fok_impl(const char* symbol, const char* side,
 
 int BinanceAdapter::get_balances_impl(venue_balance_t* out, size_t max, size_t* n) {
     std::lock_guard<std::mutex> rest_lock(rest_mutex_);  // REST Safety Contract
+    uint64_t ts = server_time_ms();
     char query_buf[params::buffers::TEMP_FORMAT_BUFFER];
-    snprintf(query_buf, sizeof(query_buf), "timestamp=%llu", (unsigned long long)timer::wall_ms());
-    std::string query = query_buf;
-    std::string sig = sign_query(query);
-    query += "&signature=" + sig;
+    snprintf(query_buf, sizeof(query_buf), "recvWindow=%d&timestamp=%llu",
+             params::venues::binance::RECV_WINDOW_MS, (unsigned long long)ts);
+    std::string signed_query = build_signed_query(query_buf);
 
-    std::string url = state_.rest_url + "/api/v3/account?" + query;
+    std::string url = state_.rest_url + "/api/v3/account?" + signed_query;
     std::vector<std::string> headers = {api_header_};
 
     HttpResponse resp;
-    if (!http_helpers::check_http_result(http_get(url.c_str(), headers, resp), resp)) {
+    int ret = http_get(url.c_str(), headers, resp);
+    if (!http_helpers::check_http_result(ret, resp)) {
+        log_http_failure("balances_failed", ret, resp);
         return rest_helpers::clear_count_and_fail(n);
     }
 
@@ -477,7 +505,7 @@ int BinanceAdapter::get_balances_impl(venue_balance_t* out, size_t max, size_t* 
             out[count].venue_id = state_.venue_id;
             std::string_view asset_sv;
             if (!b["asset"].get_string().get(asset_sv)) {
-                rest_helpers::safe_strcpy(out[count].currency, std::string(asset_sv));
+                rest_helpers::safe_strcpy(out[count].currency, asset_sv);
             }
             out[count].free = free;
             out[count].locked = locked;
@@ -526,10 +554,9 @@ int BinanceAdapter::cancel_order_impl(const char* order_id) {
         "symbol=%s&orderId=%s&recvWindow=%d&timestamp=%llu",
         symbol.c_str(), oid.c_str(), params::venues::binance::RECV_WINDOW_MS, (unsigned long long)ts);
     if (qlen < 0 || qlen >= (int)sizeof(query)) return -1;
-    std::string sig = sign_query(std::string(query, qlen));
-    qlen += snprintf(query + qlen, sizeof(query) - qlen, "&signature=%s", sig.c_str());
+    std::string signed_query = build_signed_query(std::string_view(query, qlen));
 
-    std::string url = state_.rest_url + "/api/v3/order?" + std::string(query, qlen);
+    std::string url = state_.rest_url + "/api/v3/order?" + signed_query;
     std::vector<std::string> headers = {api_header_};
 
     HttpResponse resp;
@@ -541,17 +568,19 @@ int BinanceAdapter::cancel_order_impl(const char* order_id) {
 
 int BinanceAdapter::get_open_orders_impl(venue_order_t* out, size_t max, size_t* n) {
     std::lock_guard<std::mutex> rest_lock(rest_mutex_);  // REST Safety Contract
+    uint64_t ts = server_time_ms();
     char query_buf[params::buffers::TEMP_FORMAT_BUFFER];
-    snprintf(query_buf, sizeof(query_buf), "timestamp=%llu", (unsigned long long)timer::wall_ms());
-    std::string query = query_buf;
-    std::string sig = sign_query(query);
-    query += "&signature=" + sig;
+    snprintf(query_buf, sizeof(query_buf), "recvWindow=%d&timestamp=%llu",
+             params::venues::binance::RECV_WINDOW_MS, (unsigned long long)ts);
+    std::string signed_query = build_signed_query(query_buf);
 
-    std::string url = state_.rest_url + "/api/v3/openOrders?" + query;
+    std::string url = state_.rest_url + "/api/v3/openOrders?" + signed_query;
     std::vector<std::string> headers = {api_header_};
 
     HttpResponse resp;
-    if (!http_helpers::check_http_result(http_get(url.c_str(), headers, resp), resp)) {
+    int ret = http_get(url.c_str(), headers, resp);
+    if (!http_helpers::check_http_result(ret, resp)) {
+        log_http_failure("open_orders_failed", ret, resp);
         return rest_helpers::clear_count_and_fail(n);
     }
 
@@ -574,9 +603,9 @@ int BinanceAdapter::get_open_orders_impl(venue_order_t* out, size_t max, size_t*
         snprintf(out[count].order_id, sizeof(out[count].order_id), "%lld", (long long)order_id);
 
         std::string_view sv;
-        if (!o["symbol"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].symbol, std::string(sv));
-        if (!o["side"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].side, std::string(sv));
-        if (!o["status"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].status, std::string(sv));
+        if (!o["symbol"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].symbol, sv);
+        if (!o["side"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].side, sv);
+        if (!o["status"].get_string().get(sv)) rest_helpers::safe_strcpy(out[count].status, sv);
 
         out[count].price = fast_json::dom_get_double_str(o, "price");
         out[count].size = fast_json::dom_get_double_str(o, "origQty");

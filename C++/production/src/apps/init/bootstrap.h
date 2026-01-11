@@ -36,14 +36,14 @@ bool init_balance_infrastructure(const AppConfig& cfg);
 
 // Initialize health checker and metrics exporter
 // n_venues: number of venues for health monitoring
-void init_health_metrics(size_t n_venues);
+void init_health_metrics(size_t n_venues, const MonitoringConfig& monitoring);
 
 // Register standard metrics with the exporter
 void register_standard_metrics();
 
 // Start metrics HTTP server
 // Returns true on success
-bool start_metrics_server();
+bool start_metrics_server(const MonitoringConfig& monitoring);
 
 // =============================================================================
 // Venue Creation

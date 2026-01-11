@@ -51,6 +51,7 @@ extern "C"
         uint64_t result_ring_highwater;
         uint64_t venue_rejections;     // Ticks rejected due to venue mismatch (single-venue mode)
         uint64_t stale_ticks_seen;     // Results where data exceeded stale threshold
+        uint64_t routes_checked;       // Total routes evaluated (checked), includes non-profitable
     } engine_stats_t;
 
     // Read telemetry counters (lock-free snapshots).

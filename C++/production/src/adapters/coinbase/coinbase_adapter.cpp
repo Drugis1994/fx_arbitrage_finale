@@ -11,6 +11,7 @@
 #include "http/http_helpers.h"
 #include "http/rest_helpers.h"
 #include "order_event_bus.h"
+#include "adapters/common/adapter_utils.h"
 #include "utils/logger.h"
 #include "utils/timer.h"
 #include "utils/units.h"
@@ -18,8 +19,10 @@
 #include "./coinbase_ws_input.h"
 #include "./coinbase_ws_output.h"
 #include <nlohmann/json.hpp>
+#include <algorithm>
+#include <charconv>
+#include <cstring>
 #include <random>
-#include <unordered_set>
 
 using json = nlohmann::json;
 
@@ -82,32 +85,97 @@ static bool parse_json_double_field(const json& obj, const char* key, double* ou
     return false;
 }
 
-bool CoinbaseAdapter::check_sequence(std::string_view channel, int64_t seq) {
-    if (seq < 0) return true;
-    std::string key(channel);
-    bool gap = false;
-    {
-        std::lock_guard<std::mutex> lock(seq_mtx_);
-        auto it = seq_last_.find(key);
-        if (it == seq_last_.end()) {
-            seq_last_.emplace(std::move(key), seq);
-            return true;
-        }
-        if (it->second >= 0 && seq != it->second + 1) {
-            gap = true;
-        }
-        it->second = seq;
+static constexpr int64_t kSeqUnset = -1;
+
+void CoinbaseAdapter::reset_md_sequence_state() {
+    if (!md_seq_last_.empty()) {
+        std::fill(md_seq_last_.begin(), md_seq_last_.end(), kSeqUnset);
     }
-    if (gap) {
-        log_warn("coinbase", "seq_gap", "channel=%.*s seq=%lld",
-                 (int)channel.size(), channel.data(),
-                 (long long)seq);
-        if (channel == "level2" || channel == "l2_data") {
-            request_book_resync("coinbase_seq_gap");
+    if (!md_seq_gap_.empty()) {
+        std::fill(md_seq_gap_.begin(), md_seq_gap_.end(), 0);
+    }
+}
+
+bool CoinbaseAdapter::md_gap_active(int32_t instrument_id) const noexcept {
+    if (instrument_id < 0 || md_seq_gap_.empty()) return false;
+    const size_t idx = static_cast<size_t>(instrument_id);
+    if (idx >= md_seq_gap_.size()) return false;
+    return md_seq_gap_[idx] != 0;
+}
+
+void CoinbaseAdapter::clear_md_gap(int32_t instrument_id) noexcept {
+    if (instrument_id < 0 || md_seq_gap_.empty()) return;
+    const size_t idx = static_cast<size_t>(instrument_id);
+    if (idx >= md_seq_gap_.size()) return;
+    md_seq_gap_[idx] = 0;
+}
+
+bool CoinbaseAdapter::check_md_sequence(int32_t instrument_id, int64_t seq,
+                                        std::string_view product_id,
+                                        std::string_view channel,
+                                        bool is_snapshot) {
+    if (instrument_id < 0 || md_seq_last_.empty()) return true;
+    const size_t idx = static_cast<size_t>(instrument_id);
+    if (idx >= md_seq_last_.size() || idx >= md_seq_gap_.size()) return true;
+
+    int64_t& last = md_seq_last_[idx];
+    if (is_snapshot) {
+        last = (seq >= 0) ? seq : kSeqUnset;
+        return true;
+    }
+    if (seq < 0) return true;
+    if (last < 0) {
+        last = seq;
+        return true;
+    }
+
+    const int64_t expected = last + 1;
+    last = seq;
+    if (seq != expected) {
+        if (!md_seq_gap_[idx]) {
+            md_seq_gap_[idx] = 1;
+            log_warn("coinbase", "seq_gap", "channel=%.*s product=%.*s expected=%lld seq=%lld",
+                     (int)channel.size(), channel.data(),
+                     (int)product_id.size(), product_id.data(),
+                     (long long)expected, (long long)seq);
+            hft::HftOrderBook* book_ptr = state_.get_book_fast(instrument_id);
+            if (!book_ptr && !product_id.empty()) [[unlikely]] {
+                std::lock_guard<std::mutex> lock(state_.books_mtx);
+                book_ptr = &state_.get_or_create_book(product_id);
+            }
+            if (book_ptr) {
+                book_ptr->clear();
+            }
+            request_level2_resync(product_id);
         }
         return false;
     }
     return true;
+}
+
+void CoinbaseAdapter::request_level2_resync(std::string_view product_id) {
+    if (!state_.ws_client || product_id.empty()) return;
+    if ((state_.subscribed_channels & CHANNEL_DEPTH) == 0) return;
+    if (!state_.ws_connected.load(std::memory_order_relaxed)) return;
+
+    const bool use_ws_auth = (ec_key_ && !state_.api_key.empty());
+
+    auto make_msg = [&](const char* type) {
+        json msg;
+        msg["type"] = type;
+        msg["channel"] = "level2";
+        msg["product_ids"] = json::array({std::string(product_id)});
+        if (use_ws_auth) {
+            std::string jwt = create_ws_jwt();
+            if (!jwt.empty()) {
+                msg["jwt"] = jwt;
+            }
+        }
+        return msg.dump();
+    };
+
+    state_.ws_client->send(make_msg("unsubscribe"));
+    state_.ws_client->send(make_msg("subscribe"));
 }
 
 // =============================================================================
@@ -180,6 +248,9 @@ void CoinbaseAdapter::configure_ws_client(WsClientAsync& client) {
 }
 
 int CoinbaseAdapter::connect_impl(const char** symbols, size_t n_symbols, int channels) {
+    md_seq_last_.assign(n_symbols, kSeqUnset);
+    md_seq_gap_.assign(n_symbols, 0);
+
     int rc = BaseAdapter<CoinbaseAdapter>::connect_impl(symbols, n_symbols, channels);
     if (rc != 0) return rc;
 
@@ -220,12 +291,63 @@ std::string CoinbaseAdapter::create_jwt(const std::string& method, const std::st
     return auth::create_cdp_jwt(ec_key_, state_.api_key, state_.rest_url, method, path);
 }
 
+std::string CoinbaseAdapter::create_ws_jwt() {
+    if (!ec_key_ || state_.api_key.empty()) return "";
+    // WS JWT: no method/path (no uri claim) per CDP docs.
+    return auth::create_cdp_jwt(ec_key_, state_.api_key, state_.rest_url);
+}
+
+void CoinbaseAdapter::on_ws_connected() {
+    reset_md_sequence_state();
+
+    if (!state_.ws_client) return;
+
+    std::vector<std::string> symbols;
+    {
+        std::lock_guard<std::mutex> lock(state_.sub_mtx);
+        symbols.reserve(state_.subscribed_symbols.size());
+        for (const auto& sym : state_.subscribed_symbols) {
+            symbols.push_back(sym);
+        }
+    }
+    if (symbols.empty()) return;
+
+    std::string sub_payload = build_subscribe_payload(symbols, state_.subscribed_channels);
+    if (sub_payload.empty()) return;
+
+    size_t start = 0;
+    size_t end = sub_payload.find('\n');
+    bool first = true;
+    while (end != std::string::npos) {
+        std::string msg = sub_payload.substr(start, end - start);
+        if (!msg.empty()) {
+            if (first) {
+                state_.ws_client->set_write_payload(msg);
+                first = false;
+            } else {
+                state_.ws_client->add_write_payload(msg);
+            }
+        }
+        start = end + 1;
+        end = sub_payload.find('\n', start);
+    }
+    std::string remaining = sub_payload.substr(start);
+    if (!remaining.empty()) {
+        if (first) {
+            state_.ws_client->set_write_payload(remaining);
+        } else {
+            state_.ws_client->add_write_payload(remaining);
+        }
+    }
+}
+
 // =============================================================================
 // WebSocket URL & Subscribe Payload
 // =============================================================================
 
 std::string CoinbaseAdapter::build_subscribe_payload(const std::vector<std::string>& symbols, int channels) {
     std::vector<std::string> product_ids;
+    product_ids.reserve(symbols.size());
     for (const auto& sym : symbols) {
         product_ids.push_back(symbol_to_venue(sym));
     }
@@ -238,26 +360,33 @@ std::string CoinbaseAdapter::build_subscribe_payload(const std::vector<std::stri
         chunks.emplace_back(product_ids.begin() + i, product_ids.begin() + end);
     }
 
-    // CDP Advanced Trade subscription - need multiple subscribe messages
-    // First: heartbeats channel (REQUIRED to keep connection alive!)
-    auto make_sub = [&](const char* channel, const std::vector<std::string>& ids) {
+    const bool use_ws_auth = (ec_key_ && !state_.api_key.empty());
+    auto make_sub = [&](const char* channel, const std::vector<std::string>* ids) {
         json sub;
         sub["type"] = "subscribe";
-        sub["product_ids"] = ids;
         sub["channel"] = channel;
-        std::string jwt = create_jwt("", "");
-        if (!jwt.empty()) {
-            sub["jwt"] = jwt;
+        if (ids && !ids->empty()) {
+            sub["product_ids"] = *ids;
+        }
+        if (use_ws_auth) {
+            std::string jwt = create_ws_jwt();
+            if (!jwt.empty()) {
+                sub["jwt"] = jwt;
+            } else {
+                log_event("coinbase", "public_ws_jwt_failed", "channel=%s", channel);
+            }
         }
         return sub.dump();
     };
 
     std::vector<std::string> messages;
+    messages.reserve(1 + chunks.size() * 3);
+    // Heartbeats: subscribe once per connection, no product_ids (per CDP docs)
+    messages.push_back(make_sub("heartbeats", nullptr));
     for (const auto& ids : chunks) {
-        messages.push_back(make_sub("heartbeats", ids));
-        if (channels & CHANNEL_QUOTES) messages.push_back(make_sub("ticker", ids));
-        if (channels & CHANNEL_TRADES) messages.push_back(make_sub("market_trades", ids));
-        if (channels & CHANNEL_DEPTH) messages.push_back(make_sub("l2_data", ids));
+        if (channels & CHANNEL_QUOTES) messages.push_back(make_sub("ticker", &ids));
+        if (channels & CHANNEL_TRADES) messages.push_back(make_sub("market_trades", &ids));
+        if (channels & CHANNEL_DEPTH) messages.push_back(make_sub("level2", &ids));
     }
 
     std::string result;
@@ -269,9 +398,8 @@ std::string CoinbaseAdapter::build_subscribe_payload(const std::vector<std::stri
 }
 
 std::string CoinbaseAdapter::build_user_subscribe_payload(const std::vector<std::string>& symbols) {
-    std::string jwt = create_jwt("", "");
-    if (jwt.empty()) {
-        log_event("coinbase", "user_ws_jwt_failed", "empty JWT");
+    if (!ec_key_ || state_.api_key.empty()) {
+        log_event("coinbase", "user_ws_jwt_failed", "missing CDP credentials");
         return "";
     }
 
@@ -284,7 +412,12 @@ std::string CoinbaseAdapter::build_user_subscribe_payload(const std::vector<std:
     json hb;
     hb["type"] = "subscribe";
     hb["channel"] = "heartbeats";
-    hb["jwt"] = jwt;
+    std::string hb_jwt = create_ws_jwt();
+    if (hb_jwt.empty()) {
+        log_event("coinbase", "user_ws_jwt_failed", "heartbeats JWT empty");
+        return "";
+    }
+    hb["jwt"] = hb_jwt;
 
     json user;
     user["type"] = "subscribe";
@@ -292,7 +425,12 @@ std::string CoinbaseAdapter::build_user_subscribe_payload(const std::vector<std:
     if (!product_ids.empty()) {
         user["product_ids"] = product_ids;
     }
-    user["jwt"] = jwt;
+    std::string user_jwt = create_ws_jwt();
+    if (user_jwt.empty()) {
+        log_event("coinbase", "user_ws_jwt_failed", "user JWT empty");
+        return "";
+    }
+    user["jwt"] = user_jwt;
 
     std::string result = hb.dump();
     result += '\n';
@@ -306,6 +444,132 @@ void CoinbaseAdapter::start_user_ws(const std::vector<std::string>& symbols) {
 
 void CoinbaseAdapter::stop_user_ws() {
     CoinbaseWsOut::stop(*this);
+}
+
+// =============================================================================
+// Pending order ring helpers
+// =============================================================================
+
+CoinbaseAdapter::RequestId CoinbaseAdapter::next_request_id() {
+    uint64_t seq = pending_request_id_.fetch_add(1, std::memory_order_relaxed);
+    if (seq == 0 || seq == kVenueIndexTombstone) {
+        seq = pending_request_id_.fetch_add(1, std::memory_order_relaxed);
+    }
+    RequestId out{};
+    out.seq = seq;
+    auto res = std::to_chars(out.buf, out.buf + sizeof(out.buf) - 1, seq);
+    out.len = static_cast<size_t>(res.ptr - out.buf);
+    out.buf[out.len] = '\0';
+    return out;
+}
+
+bool CoinbaseAdapter::add_pending(uint64_t seq, PendingAsyncOrder&& order) {
+    if (seq == 0) return false;
+    PendingSlot& slot = pending_ring_[seq & kPendingRingMask];
+    if (slot.seq != 0) return false;
+    slot.order = std::move(order);
+    slot.seq = seq;
+    return true;
+}
+
+CoinbaseAdapter::PendingSlot* CoinbaseAdapter::find_pending_slot(uint64_t seq) {
+    if (seq == 0) return nullptr;
+    PendingSlot& slot = pending_ring_[seq & kPendingRingMask];
+    if (slot.seq != seq) return nullptr;
+    return &slot;
+}
+
+bool CoinbaseAdapter::remove_pending(uint64_t seq, PendingAsyncOrder& out) {
+    PendingSlot* slot = find_pending_slot(seq);
+    if (!slot) return false;
+    if (slot->order.venue_order_id[0] != '\0') {
+        venue_index_erase(slot->order.venue_order_id);
+    }
+    out = std::move(slot->order);
+    slot->seq = 0;
+    slot->order.callback = nullptr;
+    slot->order.order = nullptr;
+    slot->order.user = nullptr;
+    slot->order.client_order_id[0] = '\0';
+    slot->order.venue_order_id[0] = '\0';
+    slot->order.symbol[0] = '\0';
+    slot->order.side[0] = '\0';
+    slot->order.ref_price = 0.0;
+    slot->order.qty = 0.0;
+    slot->order.deadline_ns = 0;
+    return true;
+}
+
+bool CoinbaseAdapter::venue_index_insert(std::string_view key, uint64_t seq) {
+    if (key.empty()) return false;
+    if (key.size() >= sizeof(VenueIndexEntry::key)) return false;
+    uint64_t hash = fnv1a_hash(key.data(), key.size());
+    size_t start = static_cast<size_t>(hash) & kVenueIndexMask;
+    size_t first_tombstone = kVenueIndexSize;
+    for (size_t i = 0; i < kVenueIndexSize; ++i) {
+        size_t idx = (start + i) & kVenueIndexMask;
+        VenueIndexEntry& entry = venue_index_[idx];
+        if (entry.seq == 0) {
+            size_t target = (first_tombstone != kVenueIndexSize) ? first_tombstone : idx;
+            VenueIndexEntry& dst = venue_index_[target];
+            dst.seq = seq;
+            dst.hash = hash;
+            dst.key_len = static_cast<uint16_t>(key.size());
+            std::memcpy(dst.key, key.data(), key.size());
+            dst.key[key.size()] = '\0';
+            return true;
+        }
+        if (entry.seq == kVenueIndexTombstone) {
+            if (first_tombstone == kVenueIndexSize) first_tombstone = idx;
+            continue;
+        }
+        if (entry.hash == hash && entry.key_len == key.size() &&
+            std::memcmp(entry.key, key.data(), key.size()) == 0) {
+            entry.seq = seq;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool CoinbaseAdapter::venue_index_find(std::string_view key, uint64_t& seq_out) const {
+    if (key.empty()) return false;
+    if (key.size() >= sizeof(VenueIndexEntry::key)) return false;
+    uint64_t hash = fnv1a_hash(key.data(), key.size());
+    size_t start = static_cast<size_t>(hash) & kVenueIndexMask;
+    for (size_t i = 0; i < kVenueIndexSize; ++i) {
+        size_t idx = (start + i) & kVenueIndexMask;
+        const VenueIndexEntry& entry = venue_index_[idx];
+        if (entry.seq == 0) return false;
+        if (entry.seq == kVenueIndexTombstone) continue;
+        if (entry.hash == hash && entry.key_len == key.size() &&
+            std::memcmp(entry.key, key.data(), key.size()) == 0) {
+            seq_out = entry.seq;
+            return true;
+        }
+    }
+    return false;
+}
+
+void CoinbaseAdapter::venue_index_erase(std::string_view key) {
+    if (key.empty()) return;
+    if (key.size() >= sizeof(VenueIndexEntry::key)) return;
+    uint64_t hash = fnv1a_hash(key.data(), key.size());
+    size_t start = static_cast<size_t>(hash) & kVenueIndexMask;
+    for (size_t i = 0; i < kVenueIndexSize; ++i) {
+        size_t idx = (start + i) & kVenueIndexMask;
+        VenueIndexEntry& entry = venue_index_[idx];
+        if (entry.seq == 0) return;
+        if (entry.seq == kVenueIndexTombstone) continue;
+        if (entry.hash == hash && entry.key_len == key.size() &&
+            std::memcmp(entry.key, key.data(), key.size()) == 0) {
+            entry.seq = kVenueIndexTombstone;
+            entry.hash = 0;
+            entry.key_len = 0;
+            entry.key[0] = '\0';
+            return;
+        }
+    }
 }
 
 // =============================================================================
@@ -338,11 +602,9 @@ void CoinbaseAdapter::stop_rest_order_worker() {
         bool found = false;
         {
             std::lock_guard<std::mutex> lock(pending_orders_mtx_);
-            auto it = pending_orders_.find(task.client_order_id);
-            if (it != pending_orders_.end()) {
-                pending = std::move(it->second);
-                pending_orders_.erase(it);
-                found = true;
+            uint64_t seq = 0;
+            if (fast_parse::parse_uint64(task.client_order_id, seq)) {
+                found = remove_pending(seq, pending);
             }
         }
         if (!found || !pending.order) continue;
@@ -495,15 +757,20 @@ void CoinbaseAdapter::rest_order_worker() {
         bool pending_found = false;
         {
             std::lock_guard<std::mutex> lock(pending_orders_mtx_);
-            auto it = pending_orders_.find(task.client_order_id);
-            if (it != pending_orders_.end()) {
-                if (!resp.order_id.empty()) {
-                    it->second.venue_order_id = resp.order_id;
-                }
-                pending = it->second;
-                pending_found = true;
-                if (!resp.ok || resp.have_fill || !user_ws_connected_.load(std::memory_order_relaxed)) {
-                    pending_orders_.erase(it);
+            uint64_t seq = 0;
+            if (fast_parse::parse_uint64(task.client_order_id, seq)) {
+                PendingSlot* slot = find_pending_slot(seq);
+                if (slot) {
+                    if (!resp.order_id.empty() && slot->order.venue_order_id[0] == '\0') {
+                        rest_helpers::safe_strcpy(slot->order.venue_order_id, resp.order_id);
+                        venue_index_insert(slot->order.venue_order_id, slot->seq);
+                    }
+                    pending_found = true;
+                    if (!resp.ok || resp.have_fill || !user_ws_connected_.load(std::memory_order_relaxed)) {
+                        remove_pending(seq, pending);
+                    } else {
+                        pending = slot->order;
+                    }
                 }
             }
         }

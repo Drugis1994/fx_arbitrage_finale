@@ -1,0 +1,7 @@
+#!venue_id: 4
+#!start_ccy: USDC
+#!name: coinbase
+
+BTC/USDC
+ETH/BTC
+ETH/USDC

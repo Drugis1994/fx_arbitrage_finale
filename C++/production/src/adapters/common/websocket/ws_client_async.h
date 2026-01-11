@@ -1,10 +1,12 @@
 #pragma once
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
-#include <functional>
-#include <atomic>
-#include <mutex>
-#include <memory>
 #include <vector>
 #include <deque>
 #include <boost/beast/core.hpp>
@@ -15,6 +17,7 @@
 #include <boost/asio/strand.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include "ws_constants.h"
+#include "core/config/params.h"
 
 // Async WebSocket client with optimizations:
 // 1. Non-blocking async I/O (no 5s timeout blocking)
@@ -114,14 +117,25 @@ public:
     using SendCb = std::function<void(bool success)>;
     void send_async(std::string msg, SendCb on_done = nullptr);
 
+    // Send string_view using pooled buffer (avoids std::string allocation)
+    // Falls back to std::string path if too large or pool exhausted.
+    bool send_view(std::string_view msg, SendCb on_done = nullptr);
+
 private:
     using WriteCb = std::function<void(boost::beast::error_code)>;
     struct WriteReq {
-        std::string msg;
         WriteCb cb;
+        std::string msg;
+        uint16_t pool_slot{0};
+        uint16_t pool_len{0};
+        bool from_pool{false};
     };
 
     void do_send(const std::string& msg, SendCb on_done);
+    void enqueue_write_pool(uint16_t slot, uint16_t len, WriteCb cb);
+    void clear_write_queue();
+    int acquire_pool_slot() noexcept;
+    void release_pool_slot(uint16_t slot) noexcept;
     void do_resolve();
     void on_resolve(boost::beast::error_code ec,
                     boost::asio::ip::tcp::resolver::results_type results);
@@ -181,6 +195,8 @@ private:
     size_t sub_send_idx_{0};                 // Current subscription being sent
     std::deque<WriteReq> write_queue_;
     bool write_in_flight_{false};
+    bool in_flight_from_pool_{false};
+    uint16_t in_flight_pool_slot_{0};
 
     std::atomic<bool> running_{false};
     int ping_interval_sec_{0};
@@ -197,4 +213,15 @@ private:
 
     // Per-connection read counter for diagnostics
     std::atomic<uint64_t> read_count_{0};
+
+    static constexpr size_t kSendPoolSlots = params::buffers::WS_SEND_POOL_SLOTS;
+    static constexpr size_t kSendPoolBufSize = params::buffers::WS_OUTPUT_BUFFER_SIZE;
+    static_assert(kSendPoolSlots > 0 && kSendPoolSlots <= 64, "send pool slots must be 1..64");
+
+    struct alignas(params::tuning::CACHE_LINE) SendPoolSlot {
+        char data[kSendPoolBufSize];
+    };
+
+    std::array<SendPoolSlot, kSendPoolSlots> send_pool_{};
+    std::atomic<uint64_t> send_pool_free_mask_{0};
 };

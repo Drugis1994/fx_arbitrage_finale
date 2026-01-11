@@ -27,7 +27,7 @@ struct alignas(params::tuning::CACHE_LINE) OkxPrebuiltOrder {
     uint8_t prefix_len;
 
     // Pre-built JSON suffix: "}
-    char suffix[4];
+    char suffix[32];
     uint8_t suffix_len;
 
     // Order metadata
@@ -45,9 +45,9 @@ struct alignas(params::tuning::CACHE_LINE) OkxPrebuiltOrder {
     void init(const char* okx_symbol, const char* side_str,
               int precision, double step, double min_not = 0.0);
 
-    // Assemble JSON body with quantity
+    // Assemble JSON body with quantity and expTime (ms)
     // Returns: body length
-    int assemble(double qty);
+    int assemble(double qty, uint64_t exp_time_ms);
 
     // Get assembled body as string_view for signing
     std::string_view body_for_signing() const {

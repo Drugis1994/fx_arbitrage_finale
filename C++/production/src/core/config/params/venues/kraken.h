@@ -15,11 +15,15 @@ namespace venues {
         constexpr int RATE_LIMIT             = 1;
         constexpr int RATE_BURST             = 2;
         constexpr int WS_RATE_PER_SEC        = 10;       // WS message rate limit
+        // REST polling throttles (Kraken limits are strict)
+        constexpr int BALANCE_POLL_MIN_MS   = 5000;
+        constexpr int OPEN_ORDERS_POLL_MIN_MS = 5000;
         // API timing
         constexpr int STALE_TIMEOUT_MS       = 5000;
         constexpr int TOKEN_EXPIRE_SEC       = 900;      // 15 min WS token
-        constexpr int TOKEN_REFRESH_MIN      = 14;       // Refresh at 14 min (1 min before expiry)
+        constexpr int TOKEN_REFRESH_MIN      = 12;       // Refresh at 12 min (80% TTL, safer margin)
         constexpr int TOKEN_RETRY_SEC        = 60;       // Retry token fetch after failure
+        constexpr int WS_RECONCILE_TIMEOUT_MS = 5000;    // WS snapshot wait (balances/orders)
         // WebSocket
         constexpr int WS_PING_SEC            = 30;
         constexpr int WS_API_MAX_RETRIES     = 0;        // 0 = infinite retries for WS API
